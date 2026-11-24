@@ -76,7 +76,10 @@ UMA_NEUTRAL_BACKBONE_KEYS = ("composition_dropout",)
 UMA_GPU_FREE_MEMORY_FRACTION = 0.7
 UMA_GPU_RESERVE_BYTES = 256 * 2**20
 UMA_GPU_PROBE_ROWS = 4
-UMA_CPU_MAX_BATCH_ATOMS = 2048
+# Without an explicit max_gpu_memory, a process never grows beyond this fraction
+# of the device memory that was free when its calculator was built.
+UMA_GPU_DEFAULT_CAP_FRACTION = 0.9
+UMA_CPU_MAX_BATCH_UNITS = 32768
 UMA_CPU_HESSIAN_ROWS = 16
 
 
@@ -244,25 +247,28 @@ class UMACalculator(FAIRChemCalculator):
         """
         try:
             return load_predict_unit(checkpoint_path, **kwargs)
-        except Exception as native_error:
-            try:
-                compat_path = UMACalculator._prepare_compat_checkpoint(checkpoint_name, checkpoint_path)
-                predictor = load_predict_unit(compat_path, **kwargs)
-            except Exception as compat_error:
-                raise RuntimeError(
-                    f"FAIR-Chem {FAIRCHEM_VERSION} cannot load UMA checkpoint {checkpoint_path!r} "
-                    f"natively ({type(native_error).__name__}: {native_error}) or through MAPLE's "
-                    f"neutral compatibility copy ({type(compat_error).__name__}: {compat_error}). "
-                    "Install a FAIR-Chem release that supports this checkpoint."
-                ) from compat_error
-            warnings.warn(
-                f"UMA checkpoint {checkpoint_path!r} is loaded through MAPLE's compatibility copy "
-                f"{compat_path!r}; only {UMA_NEUTRAL_TOP_LEVEL_KEYS + UMA_NEUTRAL_BACKBONE_KEYS} and "
-                "identity dataset mappings were rewritten.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return predictor
+        except Exception as error:
+            # Keep the message only; the traceback would pin the failed load in memory.
+            native_error = f"{type(error).__name__}: {error}"
+        gc.collect()
+        try:
+            compat_path = UMACalculator._prepare_compat_checkpoint(checkpoint_name, checkpoint_path)
+            predictor = load_predict_unit(compat_path, **kwargs)
+        except Exception as compat_error:
+            raise RuntimeError(
+                f"FAIR-Chem {FAIRCHEM_VERSION} cannot load UMA checkpoint {checkpoint_path!r} "
+                f"natively ({native_error}) or through MAPLE's neutral compatibility copy "
+                f"({type(compat_error).__name__}: {compat_error}). "
+                "Install a FAIR-Chem release that supports this checkpoint."
+            ) from compat_error
+        warnings.warn(
+            f"UMA checkpoint {checkpoint_path!r} is loaded through MAPLE's compatibility copy "
+            f"{compat_path!r}; only {UMA_NEUTRAL_TOP_LEVEL_KEYS + UMA_NEUTRAL_BACKBONE_KEYS} and "
+            "identity dataset mappings were rewritten.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return predictor
 
     @staticmethod
     def _prepare_compat_checkpoint(checkpoint_name: str, checkpoint_path: str) -> str:
@@ -325,7 +331,8 @@ class UMACalculator(FAIRChemCalculator):
             size = str(size).lower()
         checkpoint = UMA_MODELS_MAP.get(size, size) if size else UMA_MODELS_MAP.get(model, UMA_DEFAULT_SIZE)
         hessian_chunk = self._parse_positive(hessian_chunk, "hessian_chunk", integer=True)
-        max_gpu_memory = self._parse_positive(max_gpu_memory, "max_gpu_memory", integer=False)
+        gpu_cap_off = max_gpu_memory is not None and str(max_gpu_memory).strip().lower() in {"off", "none", "false"}
+        max_gpu_memory = None if gpu_cap_off else self._parse_positive(max_gpu_memory, "max_gpu_memory", integer=False)
 
         if task is not None:
             task = str(task).lower()
@@ -358,25 +365,49 @@ class UMACalculator(FAIRChemCalculator):
         self._predictor_unit = predictor
         self._auto_task = task is None
         self._hessian_chunk = hessian_chunk
-        self.hessian = "analytic"
+        self.hessian = self._default_hessian_mode(predictor.inference_settings, predictor.direct_forces, task)
 
-        # Learned peak-memory coefficients (bytes); see _gpu_budget().
-        self._bytes_per_atom = None
-        self._bytes_per_hessian_row = {}
+        # Learned peak-memory coefficients (bytes per graph unit, see
+        # _graph_units) and the largest graphs they were measured on.
+        self._bytes_per_unit = None
+        self._max_units_seen = 0
+        self._bytes_per_row_unit = None
+        self._max_hessian_units = 0
         self._max_gpu_bytes = None
         # FAIR-Chem runs on the current CUDA device; torch.cuda memory queries
         # need its explicit index.
         self._cuda_index = torch.cuda.current_device() if self.device.type == "cuda" else None
-        if max_gpu_memory is not None and self._cuda_index is not None:
+        if self._cuda_index is not None and not gpu_cap_off:
             total = torch.cuda.get_device_properties(self._cuda_index).total_memory
-            self._max_gpu_bytes = min(float(max_gpu_memory) * 2**30, float(total))
-            # Hard per-process cap: this process raises OOM instead of growing
-            # into memory that concurrent GPU jobs need.
-            torch.cuda.set_per_process_memory_fraction(self._max_gpu_bytes / total, self._cuda_index)
+            if max_gpu_memory is None:
+                free, _total = torch.cuda.mem_get_info(self._cuda_index)
+                cap = UMA_GPU_DEFAULT_CAP_FRACTION * free
+            else:
+                cap = min(float(max_gpu_memory) * 2**30, float(total))
+            # Hard per-process cap (process-wide; excludes the CUDA context):
+            # this process raises OOM instead of growing into memory that
+            # concurrent GPU jobs need. Set max_gpu_memory=<GiB> for shared GPUs.
+            self._max_gpu_bytes = cap
+            torch.cuda.set_per_process_memory_fraction(cap / total, self._cuda_index)
+        elif self._cuda_index is None and max_gpu_memory is not None:
+            warnings.warn("UMA option max_gpu_memory applies to CUDA only; ignored on CPU.",
+                          RuntimeWarning, stacklevel=2)
 
         # Shared helper sets self.solvent_correction (and self.chargecalc when
         # applicable); identical contract to CalcABC.implicit_solv_init.
         init_implicit_solvent(self, implicit, solvent, self.device)
+
+    @staticmethod
+    def _default_hessian_mode(settings, direct_forces: bool, task) -> str:
+        """Analytic second derivatives are validated for conservative-force UMA
+        with default inference on molecules (task omol). Compiled/TF32/merged-MOLE
+        inference, direct-force checkpoints and explicitly periodic tasks keep
+        central differences unless hessian= is set explicitly."""
+        if settings.compile or settings.tf32 or settings.merge_mole or direct_forces:
+            return "numerical"
+        if task is not None and task in PERIODIC_UMA_TASKS:
+            return "numerical"
+        return "analytic"
 
     @staticmethod
     def _parse_positive(value, name, *, integer):
@@ -488,10 +519,11 @@ class UMACalculator(FAIRChemCalculator):
     def get_hessian(self, atoms: Atoms, delta: float = 0.002) -> np.ndarray:
         """Cartesian Hessian of the UMA energy in Hartree/Å².
 
-        `hessian="analytic"` (default) differentiates the energy twice by
-        autograd; `hessian="numerical"` uses central differences of UMA forces
-        with step `delta` (Å), evaluated through the batched force path. Both
-        modes zero the rows and columns of FixAtoms-constrained atoms.
+        `hessian="analytic"` differentiates the energy twice by autograd (default
+        for molecular, conservative-force UMA with default inference);
+        `hessian="numerical"` uses central differences of UMA forces with step
+        `delta` (Å), evaluated through the batched force path. Both modes zero
+        the rows and columns of FixAtoms-constrained atoms.
         """
         if self.hessian == "numerical":
             return numerical_hessian_from_atoms(self, atoms, delta)
@@ -502,16 +534,17 @@ class UMACalculator(FAIRChemCalculator):
         except Exception as error:
             if not _oom(error):
                 raise
-            # Even a one-row block did not fit. Central differences need only
-            # one batched force evaluation at a time, so fall back loudly.
-            self._release_memory()
-            warnings.warn(
-                "UMA analytic Hessian ran out of memory with a one-row block; "
-                f"using numerical central differences (delta={delta} Å) for this structure.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return numerical_hessian_from_atoms(self, atoms, delta)
+        # Out of memory in the forward pass or with a one-row block. Leaving the
+        # handler first drops the traceback that pins the failed graph; central
+        # differences then need only one batched force evaluation at a time.
+        self._release_memory()
+        warnings.warn(
+            "UMA analytic Hessian ran out of memory (forward pass or one-row block); "
+            f"using numerical central differences (delta={delta} Å) for this structure.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return numerical_hessian_from_atoms(self, atoms, delta)
 
     # ------------------------------------------------------------------
     # Batched energies and forces (MAPLE batch protocol, calculator/_batch.py)
@@ -537,6 +570,34 @@ class UMACalculator(FAIRChemCalculator):
         self.predictor.validate_atoms_data(member, self.task_name)
         return member
 
+    def _graph_units(self, atoms: Atoms) -> int:
+        """Atoms plus directed neighbour pairs inside the model cutoff.
+
+        Activation memory of the message-passing graph scales with this count,
+        so learned memory coefficients transfer between system sizes better
+        than per-atom ones (edges per atom grow with molecular size).
+        """
+        backbone = self._predictor_unit.model.module.backbone
+        cutoff = float(getattr(backbone, "cutoff", 6.0))
+        if not np.any(atoms.pbc) and len(atoms) <= 1000:
+            positions = atoms.positions
+            distances = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=-1)
+            neighbours = ((distances < cutoff).sum(axis=1) - 1).astype(int)
+        else:
+            from ase.neighborlist import neighbor_list
+
+            neighbours = np.bincount(neighbor_list("i", atoms, cutoff), minlength=len(atoms))
+        max_neighbors = getattr(backbone, "max_neighbors", None)
+        if max_neighbors:
+            neighbours = np.minimum(neighbours, int(max_neighbors))
+        return len(atoms) + int(neighbours.sum())
+
+    @staticmethod
+    def _isolated_atom(atoms: Atoms) -> bool:
+        # FAIR-Chem predicts non-periodic single atoms through a separate path
+        # that requires them to be batched alone.
+        return len(atoms) == 1 and not np.any(atoms.pbc)
+
     def _calculate_batch(self, atoms_list, properties):
         """Energies (Hartree) and forces (Hartree/Å) of many structures per forward pass.
 
@@ -554,16 +615,26 @@ class UMACalculator(FAIRChemCalculator):
             # merged composition per prediction; keep per-structure evaluation.
             return NotImplemented
         members = [self._member_atoms(atoms) for atoms in atoms_list]
+        units = [self._graph_units(member) for member in members]
         energies, forces = [None] * len(members), [None] * len(members)
         start, cap = 0, len(members)
         while start < len(members):
-            size = self._members_per_pass(members, start, cap)
+            size = self._members_per_pass(members, units, start, cap)
+            out_of_memory = False
             try:
-                chunk_energies, chunk_forces = self._predict_members(members[start:start + size])
+                chunk_energies, chunk_forces = self._predict_members(
+                    members[start:start + size], units[start:start + size])
             except Exception as error:
                 if not _oom(error) or size == 1:
                     raise
+                out_of_memory = True
+            if out_of_memory:
+                # Released only after the handler, when the traceback no longer
+                # pins the failed pass's activations.
                 self._release_memory()
+                if self.device.type == "cuda":
+                    failed = sum(units[start:start + size])
+                    self._bytes_per_unit = max(self._bytes_per_unit or 0.0, self._gpu_budget() / failed)
                 cap = max(1, size // 2)
                 continue
             energies[start:start + size] = chunk_energies
@@ -578,23 +649,29 @@ class UMACalculator(FAIRChemCalculator):
             result["forces"] = forces
         return result
 
-    def _members_per_pass(self, members, start: int, cap: int) -> int:
-        """Members for the next forward pass: atom budget on CPU, learned bytes/atom on CUDA."""
+    def _members_per_pass(self, members, units, start: int, cap: int) -> int:
+        """Members for the next forward pass: unit budget on CPU, learned bytes/unit on CUDA."""
+        if self._isolated_atom(members[start]):
+            return 1
         if self.device.type == "cuda":
-            if self._bytes_per_atom is None:
-                return 1  # probe pass; measures the per-atom peak memory
-            limit_atoms = self._gpu_budget() / self._bytes_per_atom
+            if self._bytes_per_unit is None or units[start] > 1.2 * self._max_units_seen:
+                return 1  # probe pass for an unseen system size
+            limit = self._gpu_budget() / self._bytes_per_unit
         else:
-            limit_atoms = UMA_CPU_MAX_BATCH_ATOMS
-        size, atoms_used = 0, 0
-        for member in members[start:start + cap]:
-            if size and atoms_used + len(member) > limit_atoms:
+            limit = UMA_CPU_MAX_BATCH_UNITS
+        size, used = 0, 0
+        for index in range(start, min(start + cap, len(members))):
+            if size and (
+                used + units[index] > limit
+                or self._isolated_atom(members[index])
+                or (self.device.type == "cuda" and units[index] > 1.2 * self._max_units_seen)
+            ):
                 break
             size += 1
-            atoms_used += len(member)
+            used += units[index]
         return max(size, 1)
 
-    def _predict_members(self, members):
+    def _predict_members(self, members, units):
         """One FAIR-Chem predict() over a batch; returns Hartree energies and forces."""
         batch = atomicdata_list_to_batch([self.a2g(member) for member in members])
         # FAIR-Chem moves the weights to the device on its first prediction; a
@@ -609,8 +686,8 @@ class UMACalculator(FAIRChemCalculator):
         del prediction
         if cuda:
             peak = torch.cuda.max_memory_allocated(self._cuda_index) - baseline
-            per_atom = peak / sum(len(member) for member in members)
-            self._bytes_per_atom = max(self._bytes_per_atom or 0.0, per_atom)
+            self._bytes_per_unit = max(self._bytes_per_unit or 0.0, peak / sum(units))
+            self._max_units_seen = max(self._max_units_seen, max(units))
         offsets = np.cumsum([0] + [len(member) for member in members])
         return (
             [float(energy) for energy in energies],
@@ -628,35 +705,45 @@ class UMACalculator(FAIRChemCalculator):
         rounding error of finite differences. Rows are evaluated in blocks: one
         reverse pass per unit vector e_r, vectorised with torch.vmap
         (`autograd.grad(..., is_grads_batched=True)`). Block sizes follow measured
-        memory use and halve on out-of-memory; see `_hessian_rows`.
+        memory use and halve on out-of-memory; see `_hessian_rows`. The result is
+        symmetrised, like the finite-difference Hessian, before FixAtoms rows and
+        columns are zeroed.
         """
         reject_implicit_solvent_derivatives(self, ["hessian"])
-        settings = self._predictor_unit.inference_settings
+        unit = self._predictor_unit
+        settings = unit.inference_settings
         if settings.compile or settings.tf32 or settings.merge_mole:
             raise NotImplementedError(
                 "Analytic UMA Hessians are validated only for inference=default "
                 "(no compile, TF32 or merged MOLE experts); use hessian=numerical "
                 "with inference=turbo."
             )
+        if unit.direct_forces:
+            raise NotImplementedError(
+                "This UMA checkpoint predicts forces directly; their Jacobian is not the "
+                "Hessian of its energy head. Use hessian=numerical."
+            )
         member = self._member_atoms(atoms)
         n_coord = 3 * len(member)
-        if len(member) == 1:
-            # An isolated atom's energy does not depend on its position.
-            hessian = np.zeros((3, 3))
-        else:
-            gradient = positions = None
-            try:
-                gradient, positions = self._energy_gradient_graph(member)
-                hessian = self._hessian_rows(gradient, positions, n_coord, len(member)) * EV2HARTREE
-            finally:
-                del gradient, positions
-                self._release_memory()
         fixed = {
             int(index)
             for constraint in atoms.constraints
             if isinstance(constraint, FixAtoms)
             for index in constraint.get_indices()
         }
+        if len(member) == 1:
+            # An isolated atom's energy does not depend on its position.
+            hessian = np.zeros((3, 3))
+        else:
+            rows = [3 * i + k for i in range(len(member)) if i not in fixed for k in range(3)]
+            gradient = positions = None
+            try:
+                gradient, positions = self._energy_gradient_graph(member)
+                hessian = self._hessian_rows(gradient, positions, n_coord, self._graph_units(member), rows)
+            finally:
+                del gradient, positions
+                self._release_memory()
+            hessian = 0.5 * (hessian + hessian.T) * EV2HARTREE
         for index in fixed:
             # Same convention as the finite-difference helper in _batch.py.
             hessian[3 * index:3 * index + 3] = 0.0
@@ -714,70 +801,85 @@ class UMACalculator(FAIRChemCalculator):
         (gradient,) = torch.autograd.grad(energy.sum(), positions, create_graph=True)
         return gradient.reshape(-1), positions
 
-    def _hessian_rows(self, gradient, positions, n_coord: int, n_atoms: int) -> np.ndarray:
-        """All rows of ∂(∂E/∂x)/∂x in eV/Å², in memory-bounded vmap blocks."""
-        hessian = np.empty((n_coord, n_coord))
+    def _hessian_rows(self, gradient, positions, n_coord: int, units: int, rows) -> np.ndarray:
+        """Rows `rows` of ∂(∂E/∂x)/∂x in eV/Å² (other rows zero), in memory-bounded vmap blocks."""
+        hessian = np.zeros((n_coord, n_coord))
         cuda = self.device.type == "cuda"
         vmapped = True
-        row = 0
-        block = self._hessian_block_size(n_coord, n_atoms)
-        while row < n_coord:
-            size = min(block, n_coord - row)
+        done = 0
+        block = self._hessian_block_size(len(rows), units)
+        while done < len(rows):
+            size = min(block, len(rows) - done)
+            index = rows[done:done + size]
+            failure = None
             try:
                 if cuda:
                     torch.cuda.reset_peak_memory_stats(self._cuda_index)
                     baseline = torch.cuda.memory_allocated(self._cuda_index)
-                values = self._hessian_block(gradient, positions, row, size, vmapped)
+                values = self._hessian_block(gradient, positions, index, vmapped)
             except Exception as error:
                 if _oom(error):
-                    self._release_memory()
                     if size == 1:
                         raise
-                    if cuda:
-                        # Never plan this many rows again for this system size.
-                        self._bytes_per_hessian_row[n_atoms] = max(
-                            self._bytes_per_hessian_row.get(n_atoms, 0.0), self._gpu_budget() / (size - 1))
-                    block = max(1, size // 2)
-                    continue
-                if vmapped and isinstance(error, RuntimeError):
-                    # An operator without a vmap rule: one reverse pass per row.
+                    failure = "out of memory"
+                elif vmapped and isinstance(error, RuntimeError):
+                    failure = f"{type(error).__name__}: {error}"
+                else:
+                    raise
+            if failure == "out of memory":
+                # After the handler, so the failed block's buffers are unpinned.
+                self._release_memory()
+                block = max(1, size // 2)
+                if self._hessian_chunk is not None:
                     warnings.warn(
-                        f"UMA analytic Hessian falls back to row-by-row autograd: {error}",
+                        f"UMA hessian_chunk={self._hessian_chunk} does not fit in memory; using {block}.",
                         RuntimeWarning,
                         stacklevel=2,
                     )
-                    vmapped, block = False, 1
-                    continue
-                raise
-            hessian[row:row + size] = values
-            row += size
+                    self._hessian_chunk = block
+                elif cuda:
+                    # Never plan this many rows again for a graph this large.
+                    self._bytes_per_row_unit = max(
+                        self._bytes_per_row_unit or 0.0, self._gpu_budget() / ((size - 1) * units))
+                continue
+            if failure is not None:
+                # An operator without a vmap rule: one reverse pass per row.
+                warnings.warn(
+                    f"UMA analytic Hessian falls back to row-by-row autograd: {failure}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                vmapped, block = False, 1
+                continue
+            hessian[index] = values
+            done += size
             if cuda and vmapped and self._hessian_chunk is None:
                 peak = torch.cuda.max_memory_allocated(self._cuda_index) - baseline
-                self._bytes_per_hessian_row[n_atoms] = max(
-                    self._bytes_per_hessian_row.get(n_atoms, 0.0), peak / size)
-                block = self._hessian_block_size(n_coord, n_atoms)
+                self._bytes_per_row_unit = max(self._bytes_per_row_unit or 0.0, peak / (size * units))
+                self._max_hessian_units = max(self._max_hessian_units, units)
+                block = self._hessian_block_size(len(rows), units)
         return hessian
 
-    def _hessian_block_size(self, n_coord: int, n_atoms: int) -> int:
+    def _hessian_block_size(self, n_rows: int, units: int) -> int:
         if self._hessian_chunk is not None:
-            return min(self._hessian_chunk, n_coord)
+            return min(self._hessian_chunk, n_rows)
         if self.device.type != "cuda":
-            return min(UMA_CPU_HESSIAN_ROWS, n_coord)
-        per_row = self._bytes_per_hessian_row.get(n_atoms)
-        if not per_row:
-            return min(UMA_GPU_PROBE_ROWS, n_coord)  # probe block; measures bytes/row
-        return int(min(n_coord, max(1, self._gpu_budget() // per_row)))
+            return min(UMA_CPU_HESSIAN_ROWS, n_rows)
+        if self._bytes_per_row_unit is None or units > 1.2 * self._max_hessian_units:
+            return min(UMA_GPU_PROBE_ROWS, n_rows)  # probe block for an unseen graph size
+        return int(min(n_rows, max(1, self._gpu_budget() // (self._bytes_per_row_unit * units))))
 
     @staticmethod
-    def _hessian_block(gradient, positions, row: int, size: int, vmapped: bool) -> np.ndarray:
-        """Rows row..row+size-1 of the Hessian (eV/Å²) as float64."""
+    def _hessian_block(gradient, positions, index, vmapped: bool) -> np.ndarray:
+        """Hessian rows `index` (eV/Å²) as float64, one vmapped reverse pass or one row."""
+        size = len(index)
         if vmapped:
             basis = torch.zeros((size, gradient.numel()), dtype=gradient.dtype, device=gradient.device)
-            basis[torch.arange(size), torch.arange(row, row + size)] = 1.0
+            basis[torch.arange(size), torch.as_tensor(index)] = 1.0
             (values,) = torch.autograd.grad(
                 gradient, positions, grad_outputs=basis, retain_graph=True, is_grads_batched=True)
         else:
-            (values,) = torch.autograd.grad(gradient[row], positions, retain_graph=True)
+            (values,) = torch.autograd.grad(gradient[index[0]], positions, retain_graph=True)
         return values.reshape(size, -1).detach().cpu().numpy().astype(np.float64)
 
     def _gpu_budget(self) -> float:

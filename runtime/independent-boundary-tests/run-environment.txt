@@ -1,0 +1,14 @@
+cwd=/home/axie/MAPLE/MAPLE-pure-mace-polar-v1
+python=/home/axie/miniconda3/envs/maple/bin/python
+PYTHONDONTWRITEBYTECODE=1
+CUDA_VISIBLE_DEVICES=
+MAPLE_ROUTE2_REAL_MACEPOL=0
+TMPDIR=/dev/shm/maple-route2-full-acceptance-20261108
+OMP_NUM_THREADS=1
+MKL_NUM_THREADS=1
+OPENBLAS_NUM_THREADS=1
+NUMEXPR_NUM_THREADS=1
+MAPLE_REPO_ROOT=/home/axie/MAPLE/MAPLE-pure-mace-polar-v1
+source_head=43b591bba1597c8440c96474a0fd5f3a19bb0b62
+source_test_sha256=6b1d502fea27a4da3ac6f30aa273bcae29e9cda65cb1caf65296cfa75e67134e
+red_log_sha256=a67028dae255214b4b13059f006efe793b0da51c68480ed2ec4911d7c0b86275

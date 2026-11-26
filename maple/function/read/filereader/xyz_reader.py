@@ -1,6 +1,7 @@
 # xyz_reader.py
 
 import os
+from pathlib import Path
 from typing import List, Optional, Tuple
 from ase import Atoms
 import numpy as np
@@ -165,7 +166,7 @@ class XYZReader:
         Atoms: ASE Atoms object parsed from the file, with charge/mult in .info dict.
     """
 
-    def __new__(cls, file_path: str, charge: Optional[int] = None, mult: Optional[int] = None, base_dir: Optional[str] = None) -> Atoms:
+    def __new__(cls, file_path: str, charge: Optional[int] = None, mult: Optional[int] = None, base_dir: Optional[str] = None, *, snapshot_data: bytes | None = None) -> Atoms:
         # Parse input string if charge and mult not explicitly provided
         if charge is None and mult is None:
             parsed_path, parsed_charge, parsed_mult = _parse_charge_mult(file_path)
@@ -182,11 +183,16 @@ class XYZReader:
 
         # Try exact path; if missing, attempt case-insensitive lookup
         resolved = _case_insensitive_lookup(file_path)
-        if not os.path.exists(resolved):
+        if snapshot_data is None and not os.path.exists(resolved):
             raise FileNotFoundError(f"XYZ file not found: {file_path}")
 
-        with open(resolved, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_lines = f.readlines()
+        raw_lines = (
+            snapshot_data.decode("utf-8", errors="ignore").splitlines(keepends=True)
+            if snapshot_data is not None
+            else Path(resolved).read_text(
+                encoding="utf-8", errors="ignore"
+            ).splitlines(keepends=True)
+        )
 
         # Strip only trailing newlines; keep possible internal spaces
         lines = [ln.rstrip('\r\n') for ln in raw_lines]

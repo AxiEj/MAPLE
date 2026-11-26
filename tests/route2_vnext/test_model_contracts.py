@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
-import ast
 from pathlib import Path
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
@@ -643,14 +645,80 @@ def test_variational_tier_defaults_false_and_requires_every_gate_and_optimizer_a
         ModelCapabilityDeclaration(True, True, True)
 
 
+def _check_model_import_boundary(source: str) -> None:
+    script = """
+import importlib.abc
+import sys
+
+optional_roots = {
+    "torch", "mace", "graph_longrange", "aimnet2calc", "pyscf", "pyddx", "fairchem",
+}
+assert not optional_roots.intersection(name.split(".")[0] for name in sys.modules)
+
+class RuntimeBlocker(importlib.abc.MetaPathFinder):
+    def __init__(self):
+        self.attempts = []
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in optional_roots:
+            self.attempts.append(fullname)
+            raise ModuleNotFoundError("Blocked optional runtime: " + fullname, name=fullname)
+
+blocker = RuntimeBlocker()
+sys.meta_path.insert(0, blocker)
+"""
+    result = subprocess.run(
+        (sys.executable, "-c", script + textwrap.dedent(source)),
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_model_contract_module_does_not_import_optional_model_runtimes():
-    root = Path(__file__).parents[2] / "maple" / "solvation" / "models"
-    imported_roots: set[str] = set()
-    for path in root.glob("*.py"):
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported_roots.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported_roots.add(node.module.split(".")[0])
-    assert not ({"ase", "torch", "mace", "aimnet", "pyscf"} & imported_roots)
+    _check_model_import_boundary("""
+        import maple.solvation.models as models
+
+        assert models.ModelDomain.__name__ == "ModelDomain"
+        assert models.SoluteModelBundle.__name__ == "SoluteModelBundle"
+        assert callable(models.build_official_mace_polar_1_m_adapter)
+        assert blocker.attempts == []
+        assert not optional_roots.intersection(name.split(".")[0] for name in sys.modules)
+    """)
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["torch", "maple.solvation.models.runtime.analytic_gaussian_multipole"],
+    ids=["direct-runtime", "transitive-runtime"],
+)
+def test_model_import_boundary_detects_eager_runtime_imports(module):
+    _check_model_import_boundary(f"""
+        import importlib
+
+        try:
+            importlib.import_module({module!r})
+        except ModuleNotFoundError as exc:
+            assert exc.name == "torch"
+        else:
+            raise AssertionError("An eager runtime import escaped the boundary")
+        assert blocker.attempts == ["torch"]
+    """)
+
+
+def test_model_runtime_is_required_only_when_public_builder_is_called():
+    _check_model_import_boundary("""
+        from maple.solvation.models import build_official_mace_polar_1_m_adapter
+
+        assert blocker.attempts == []
+        try:
+            build_official_mace_polar_1_m_adapter()
+        except ModuleNotFoundError as exc:
+            assert exc.name == "torch"
+        else:
+            raise AssertionError("The runtime builder succeeded without Torch")
+        assert blocker.attempts == ["torch"]
+    """)

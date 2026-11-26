@@ -86,15 +86,21 @@ class MOL2Reader:
         base_dir: Optional[str] = None,
         *,
         validate_charge: bool = False,
+        snapshot_data: bytes | None = None,
     ) -> Atoms:
         path = Path(file_path).expanduser()
         if not path.is_absolute() and base_dir is not None:
             path = Path(base_dir) / path
         path = path.resolve()
-        if not path.is_file():
+        if snapshot_data is None and not path.is_file():
             raise FileNotFoundError(f"MOL2 file not found: {path}")
 
-        sections = _sections(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        text = (
+            snapshot_data.decode("utf-8", errors="replace")
+            if snapshot_data is not None
+            else path.read_text(encoding="utf-8", errors="replace")
+        )
+        sections = _sections(text.splitlines())
         molecule = [line.strip() for line in sections.get("MOLECULE", []) if line.strip()]
         atom_lines = [line for line in sections.get("ATOM", []) if line.strip()]
         bond_lines = [line for line in sections.get("BOND", []) if line.strip()]

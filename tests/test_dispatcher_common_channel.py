@@ -30,6 +30,10 @@ from maple.function.dispatcher.channel import (
     SPShape,
     ThresholdPolicy,
 )
+
+
+def test_route2_collection_is_a_closed_single_point_shape() -> None:
+    assert SPShape("collection") is SPShape.COLLECTION
 from maple.function.route2_smd_profiles import Route2WorkflowCapability
 
 
@@ -117,6 +121,48 @@ def test_closed_request_records_have_only_the_approved_fields():
     ]
     with pytest.raises(AttributeError):
         setattr(_resolved(CanonicalFamily.ORDINARY), "sp_shape", SPShape.SINGLE)
+
+
+def test_collection_resolves_before_image_checks_with_registered_authority():
+    import maple.function.calculator.route2._mace_polar_torch_calculator as calculator_module
+
+    from maple.function.calculator.route2._mace_polar_torch_calculator import (
+        RegisteredSPCollectionCalculatorFactory,
+    )
+
+    authority = object.__new__(RegisteredSPCollectionCalculatorFactory)
+    object.__setattr__(authority, "_pes_factory", object())
+    object.__setattr__(
+        authority,
+        "_registration_token",
+        calculator_module._REGISTERED_COLLECTION_CALCULATOR_FACTORY_TOKEN,
+    )
+    object.__setattr__(
+        authority,
+        "record",
+        SimpleNamespace(
+            profile="pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v4"
+        ),
+    )
+    params = {"mode": "collection", "verbose": 1}
+
+    request = channel.resolve_dispatch_request(
+        object(),
+        "sp",
+        params,
+        collection_authority=authority,
+    )
+    channel.preflight_dispatch_request(
+        request,
+        object(),
+        params,
+        collection_authority=authority,
+    )
+
+    assert request.family_policy.family is CanonicalFamily.TORCH_V4
+    assert request.family_policy.reporting is ReportingMode.WORKFLOW
+    assert request.sp_shape is SPShape.COLLECTION
+    assert request.normalized_request.method == "collection"
 
 
 @pytest.mark.parametrize("family", tuple(CanonicalFamily))

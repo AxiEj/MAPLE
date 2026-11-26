@@ -26,6 +26,7 @@ class engine():
         # 5: ts
 
         self.calulator = None
+        self.collection_context = None
 
         self.d4 = False
         # DFT-D4 dispersion correction
@@ -73,9 +74,55 @@ class engine():
         try:
             self._input_reader(input_file_name, output_file_name)
 
-            self._mlp_initiator(self.model, self.device)
+            if self.collection_context is not None:
+                from .dispatcher.sp.collection import (
+                    preflight_sp_collection_frames_before_seed,
+                )
 
-            if isinstance(self.atoms, Atoms):
+                preflight_sp_collection_frames_before_seed(
+                    self.collection_context
+                )
+
+            try:
+                self._mlp_initiator(self.model, self.device)
+            except Exception as exc:
+                if self.collection_context is None:
+                    raise
+                from .dispatcher.sp.collection import (
+                    fail_sp_collection_before_evaluation,
+                )
+
+                raise fail_sp_collection_before_evaluation(
+                    self.collection_context, exc
+                ) from None
+
+            if self.collection_context is not None:
+                from .calculator.route2._mace_polar_torch_calculator import (
+                    PureMACEPolarTorchCalculator,
+                    RegisteredSPCollectionCalculatorFactory,
+                )
+                from .dispatcher.sp.collection import (
+                    fail_sp_collection_before_evaluation,
+                )
+
+                seed = self.calulator
+                try:
+                    if type(seed) is not PureMACEPolarTorchCalculator:
+                        raise TypeError(
+                            "SP collection seed is not the canonical Torch calculator."
+                        )
+                    authority = RegisteredSPCollectionCalculatorFactory.from_seed(seed)
+                except Exception as exc:
+                    self.calulator = None
+                    seed = None
+                    raise fail_sp_collection_before_evaluation(
+                        self.collection_context, exc
+                    ) from exc
+                self.collection_context.authority = authority
+                self.calulator = None
+                seed = None
+                self.extra = {"sp_collection_context": self.collection_context}
+            elif isinstance(self.atoms, Atoms):
                 self.atoms.calc = self.calulator
             elif isinstance(self.atoms, Molecules):
                 # For Molecules object, set calculator for all atoms in multiatoms
@@ -87,17 +134,45 @@ class engine():
                     atom.calc = self.calulator
 
             # Self.atoms printing
-            self._jobtype_dispatcher(
-                self.commandcontrol,
-                self.jobtype,
-                self.atoms,
-                self.output,
-                extra=self.extra,
+            try:
+                result = self._jobtype_dispatcher(
+                    self.commandcontrol,
+                    self.jobtype,
+                    self.atoms,
+                    self.output,
+                    extra=self.extra,
+                )
+            except Exception as exc:
+                from .dispatcher.sp.collection import SPCollectionFailure
+
+                if self.collection_context is None or isinstance(
+                    exc, SPCollectionFailure
+                ):
+                    raise
+                from .dispatcher.sp.collection import (
+                    fail_sp_collection_before_evaluation,
+                )
+
+                raise fail_sp_collection_before_evaluation(
+                    self.collection_context, exc
+                ) from None
+
+            if self.collection_context is None:
+                timer.print_summary(self.output)
+                return None
+            return result
+        except Exception as exc:
+            from .dispatcher.sp.collection import SPCollectionFailure
+            from .read.command_control import (
+                is_resolved_collection_parse_failure,
             )
 
-            timer.print_summary(self.output)
-        except Exception as exc:
-            self._append_error_if_missing(self.output or fallback_output, exc)
+            if not isinstance(
+                exc, SPCollectionFailure
+            ) and not is_resolved_collection_parse_failure(exc) and not bool(
+                getattr(exc, "_maple_legacy_output_initialization_failed", False)
+            ):
+                self._append_error_if_missing(self.output or fallback_output, exc)
             raise
 
     def _input_reader(self, input_file_name:str, output_file_name:str=None) -> Atoms:
@@ -127,6 +202,7 @@ class engine():
                 self.extra = {'scan': reader.scan_constraints}
             
             self.commandcontrol = reader.command_control
+            self.collection_context = reader.collection_context
             
             # Explicit Solvation Treatment
             if self.commandcontrol.get('solv', {}).get('explicit', None) is not None:
@@ -182,10 +258,14 @@ class engine():
                             d4=self.d4, implicit=implicit_method, solvent=solvent,
                             model_options=self.model_options,
                             solvation_options=self.commandcontrol.get('solv', {}),
-                            charge_options=self.commandcontrol.get('charge', {}))
+                            charge_options=self.commandcontrol.get('charge', {}),
+                            log_sink=(
+                                self.collection_context.output_owner.write_log
+                                if self.collection_context is not None else None
+                            ))
             self.calulator = setcalculator.set_calculator()
     
-    def _jobtype_dispatcher(self, commandcontrol, jobtype:int, atoms:Union[Atoms, Molecules, List[Atoms]], output:str, extra:dict=None) -> None:
+    def _jobtype_dispatcher(self, commandcontrol, jobtype:int, atoms:Union[Atoms, Molecules, List[Atoms]], output:str, extra:dict=None) -> object:
         """
             This function dispatches the job type.
 
@@ -200,5 +280,5 @@ class engine():
         """
         with timer("Job Dispatching"):
             dispatcher = Dispatcher()
-            dispatcher(commandcontrol, jobtype, atoms, output, extra)
+            return dispatcher(commandcontrol, jobtype, atoms, output, extra)
     

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import hashlib
+from pathlib import Path
+from typing import TypeGuard
 
 import numpy as np
-from ase.calculators.calculator import all_changes
+from ase.calculators.calculator import Calculator, all_changes
 
 from maple.function.calculator.calculator_base import CalcABC, ResultComposition
 from maple.function.calculator.extra_correction.implicit.route2_domain import (
@@ -34,6 +37,8 @@ from maple.solvation.models.base import (
 )
 
 _TEST_PES_FACTORY_TOKEN = object()
+_COLLECTION_PES_FACTORY_TOKEN = object()
+_REGISTERED_COLLECTION_CALCULATOR_FACTORY_TOKEN = object()
 _TORCH_PROFILE_NAMES = frozenset(
     {
         PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V3_PROFILE,
@@ -45,6 +50,18 @@ _TORCH_PROFILE_NAMES = frozenset(
 
 
 _IDENTIFIED_HESSIAN_TOKEN = object()
+
+
+def is_registered_sp_collection_authority(
+    value: object,
+) -> TypeGuard["RegisteredSPCollectionCalculatorFactory"]:
+    """Return whether value is the sealed calculator-layer collection authority."""
+
+    return bool(
+        type(value) is RegisteredSPCollectionCalculatorFactory
+        and getattr(value, "_registration_token", None)
+        is _REGISTERED_COLLECTION_CALCULATOR_FACTORY_TOKEN
+    )
 
 
 class _IdentifiedAnalyticHessianEvaluation:
@@ -129,6 +146,7 @@ class PureMACEPolarTorchCalculator(CalcABC):
     SUPPORTS_CHARGE_MULT = True
     SUPPORTED_HESSIAN_MODES = ("analytic",)
     RESULT_COMPOSITION = ResultComposition.COMPLETE_TOTAL_PES
+    get_spin_polarized = Calculator._deprecated_get_spin_polarized
 
     def __init__(
         self,
@@ -140,6 +158,8 @@ class PureMACEPolarTorchCalculator(CalcABC):
         profile_spec: Route2SMDProfileSpec,
         _testing_pes: object | None = None,
         _testing_token: object | None = None,
+        _registered_collection_pes: object | None = None,
+        _registered_collection_token: object | None = None,
     ) -> None:
         super().__init__()
         normalized_device = _normalize_torch_device(device)
@@ -173,7 +193,16 @@ class PureMACEPolarTorchCalculator(CalcABC):
         )
         if _testing_pes is not None and _testing_token is not _TEST_PES_FACTORY_TOKEN:
             raise ValueError("test PES injection is not a public construction path.")
-        if _testing_pes is None:
+        if (
+            _registered_collection_pes is not None
+            and _registered_collection_token is not _COLLECTION_PES_FACTORY_TOKEN
+        ):
+            raise ValueError(
+                "collection PES injection is not a public construction path."
+            )
+        if _testing_pes is not None and _registered_collection_pes is not None:
+            raise ValueError("Torch calculator accepts exactly one private PES path.")
+        if _testing_pes is None and _registered_collection_pes is None:
             from maple.solvation.experimental.mace_polar_torch import (
                 build_smd_mace_polar_torch_pes,
             )
@@ -184,8 +213,12 @@ class PureMACEPolarTorchCalculator(CalcABC):
                 device=normalized_device,
                 profile=profile_spec.name,
             )
-        else:
+        elif _testing_pes is not None:
             pes = _testing_pes
+        else:
+            pes = _registered_collection_pes
+        if pes is None:
+            raise RuntimeError("Torch calculator PES construction returned no PES.")
         if getattr(pes, "scalar_contract_id", None) != profile_spec.scalar_contract_id:
             raise ValueError(
                 "Torch PES does not implement the profile scalar contract."
@@ -232,6 +265,26 @@ class PureMACEPolarTorchCalculator(CalcABC):
             profile_spec=profile_spec,
             _testing_pes=pes,
             _testing_token=_TEST_PES_FACTORY_TOKEN,
+        )
+
+    @classmethod
+    def _from_registered_collection_pes(
+        cls,
+        *,
+        atoms,
+        solvent: str,
+        pes: object,
+        device: object,
+        profile_spec: Route2SMDProfileSpec,
+    ) -> "PureMACEPolarTorchCalculator":
+        return cls(
+            atoms=atoms,
+            solvent=solvent,
+            device=device,
+            model="macepolm",
+            profile_spec=profile_spec,
+            _registered_collection_pes=pes,
+            _registered_collection_token=_COLLECTION_PES_FACTORY_TOKEN,
         )
 
     @property
@@ -511,6 +564,269 @@ class PureMACEPolarTorchCalculator(CalcABC):
             return hvp.reshape(-1), forces.reshape(-1), energy
 
 
+@dataclass(frozen=True, slots=True)
+class SPCollectionSeedRecipe:
+    """Invariant registered identity retained after the seed is released."""
+
+    model: str
+    solvent: str
+    device: str
+    dtype: str
+    profile: str
+    scalar_contract_id: str
+    provider_id: str
+    model_provider_id: str
+    model_profile_id: str
+    model_configuration_sha256: str
+    checkpoint_sha256: str
+    continuum_lmax: int
+    continuum_n_lebedev: int
+    continuum_dielectric: float
+    continuum_eta: float
+    continuum_max_dense_bytes: int
+    continuum_solve_residual_tolerance: float
+    continuum_topology_margin: float
+    continuum_settings_sha256: str
+    cds_settings: tuple[tuple[str, str], ...]
+    cds_settings_sha256: str
+    source_configuration_epoch: str
+    adapter_production: bool
+    adapter_sealed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectedChildIdentity:
+    """Complete preflight identity for exactly one collection frame."""
+
+    ordered_symbols: tuple[str, ...]
+    exact_masses_amu: tuple[float, ...]
+    charge: int
+    multiplicity: int
+    model_input_sha256: str
+    solvent: str
+    profile: str
+    scalar_contract_id: str
+    device: str
+    dtype: str
+    provider_id: str
+    model_provider_id: str
+    model_profile_id: str
+    model_configuration_sha256: str
+    checkpoint_sha256: str
+    ddpcm_configuration_sha256: str
+    cds_configuration_sha256: str
+    pes_configuration_sha256: str
+    source_configuration_epoch: str
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+        }
+
+
+class RegisteredSPCollectionCalculatorFactory:
+    """Sealed authority that creates one independent CalcABC child at a time."""
+
+    __slots__ = ("_pes_factory", "_registration_token", "record")
+
+    def __init__(
+        self,
+        pes_factory: object,
+        record: SPCollectionSeedRecipe,
+        *,
+        _token: object | None = None,
+    ) -> None:
+        if _token is not _REGISTERED_COLLECTION_CALCULATOR_FACTORY_TOKEN:
+            raise ValueError(
+                "Registered collection factories require a verified seed."
+            )
+        object.__setattr__(self, "_pes_factory", pes_factory)
+        object.__setattr__(self, "_registration_token", _token)
+        object.__setattr__(self, "record", record)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("Registered collection factories are immutable.")
+
+    @classmethod
+    def from_seed(
+        cls, seed: PureMACEPolarTorchCalculator
+    ) -> "RegisteredSPCollectionCalculatorFactory":
+        if type(seed) is not PureMACEPolarTorchCalculator:
+            raise TypeError(
+                "SP collection requires the canonical Torch calculator seed."
+            )
+        profile = seed.profile_spec
+        if profile.name not in {
+            PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
+            PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
+        }:
+            raise ValueError("SP collection is registered only for Route-2 V4.")
+        from maple.solvation.experimental.mace_polar_torch import (
+            MACEPolarTorchPES,
+            RegisteredMACEPolarTorchPESFactory,
+        )
+        import maple.solvation.experimental.mace_polar_torch as pes_module
+
+        seed_pes = seed.pes
+        if not isinstance(seed_pes, MACEPolarTorchPES):
+            raise TypeError("SP collection seed has an invalid PES type.")
+        pes_factory = RegisteredMACEPolarTorchPESFactory.from_seed_pes(seed_pes)
+        source = pes_factory.record
+        pes_module_path = pes_module.__file__
+        if pes_module_path is None:
+            raise RuntimeError("Torch PES source path is unavailable.")
+        source_epoch = hashlib.sha256(
+            Path(__file__).read_bytes() + Path(pes_module_path).read_bytes()
+        ).hexdigest()
+        record = SPCollectionSeedRecipe(
+            model=seed.model,
+            solvent=seed.solvent,
+            device=seed.device,
+            dtype=source.computation_dtype,
+            profile=profile.name,
+            scalar_contract_id=str(profile.scalar_contract_id),
+            provider_id=source.provider_id,
+            model_provider_id=source.model_provider_id,
+            model_profile_id=source.model_profile_id,
+            model_configuration_sha256=source.model_configuration_sha256,
+            checkpoint_sha256=source.checkpoint_sha256,
+            continuum_lmax=source.continuum_lmax,
+            continuum_n_lebedev=source.continuum_n_lebedev,
+            continuum_dielectric=source.continuum_dielectric,
+            continuum_eta=source.continuum_eta,
+            continuum_max_dense_bytes=source.continuum_max_dense_bytes,
+            continuum_solve_residual_tolerance=(
+                source.continuum_solve_residual_tolerance
+            ),
+            continuum_topology_margin=source.continuum_topology_margin,
+            continuum_settings_sha256=source.continuum_settings_sha256,
+            cds_settings=source.cds_settings,
+            cds_settings_sha256=source.cds_settings_sha256,
+            source_configuration_epoch=source_epoch,
+            adapter_production=source.adapter_production,
+            adapter_sealed=source.adapter_sealed,
+        )
+        return cls(
+            pes_factory,
+            record,
+            _token=_REGISTERED_COLLECTION_CALCULATOR_FACTORY_TOKEN,
+        )
+
+    def _child(self, atoms) -> PureMACEPolarTorchCalculator:
+        from maple.solvation.experimental.mace_polar_torch import MACEPolarTorchPES
+
+        pes = self._pes_factory.build(tuple(atoms.get_chemical_symbols()))
+        child = PureMACEPolarTorchCalculator._from_registered_collection_pes(
+            atoms=atoms,
+            solvent=self.record.solvent,
+            pes=pes,
+            device=self.record.device,
+            profile_spec=route2_smd_profile_spec(self.record.profile),
+        )
+        child_pes = child.pes
+        if not isinstance(child_pes, MACEPolarTorchPES):
+            raise RuntimeError("SP collection child has an invalid PES type.")
+        if child_pes.model is not self._pes_factory.adapter:
+            raise RuntimeError(
+                "SP collection child did not retain the sealed adapter."
+            )
+        return child
+
+    def _identity(
+        self, atoms, child: PureMACEPolarTorchCalculator
+    ) -> ExpectedChildIdentity:
+        validated = child._validate_atoms(atoms)
+        charge, multiplicity = model_charge_and_multiplicity(atoms)
+        pes = child.pes
+        from maple.solvation.experimental.mace_polar_torch import MACEPolarTorchPES
+        from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
+        from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+
+        if not isinstance(pes, MACEPolarTorchPES):
+            raise RuntimeError("SP collection child has an invalid PES type.")
+        if not isinstance(pes.continuum, TorchDDPCM) or not isinstance(
+            pes.solvent_term, TorchLegacySMDCDS
+        ):
+            raise RuntimeError("SP collection child components have invalid types.")
+        return ExpectedChildIdentity(
+            ordered_symbols=tuple(atoms.get_chemical_symbols()),
+            exact_masses_amu=tuple(float(value) for value in atoms.get_masses()),
+            charge=charge,
+            multiplicity=multiplicity,
+            model_input_sha256=validated[0],
+            solvent=self.record.solvent,
+            profile=self.record.profile,
+            scalar_contract_id=self.record.scalar_contract_id,
+            device=self.record.device,
+            dtype=self.record.dtype,
+            provider_id=self.record.provider_id,
+            model_provider_id=self.record.model_provider_id,
+            model_profile_id=self.record.model_profile_id,
+            model_configuration_sha256=self.record.model_configuration_sha256,
+            checkpoint_sha256=self.record.checkpoint_sha256,
+            ddpcm_configuration_sha256=pes.continuum.configuration_sha256(),
+            cds_configuration_sha256=pes.solvent_term.configuration_sha256(),
+            pes_configuration_sha256=validated[1],
+            source_configuration_epoch=self.record.source_configuration_epoch,
+        )
+
+    def preflight(self, atoms) -> ExpectedChildIdentity:
+        validate_route2_domain(
+            atoms,
+            allow_charged=pure_macepolar_allows_charged(
+                route2_smd_profile_spec(self.record.profile)
+            ),
+        )
+        charge, multiplicity = model_charge_and_multiplicity(atoms)
+        try:
+            expected = self._pes_factory.expected_configuration(
+                tuple(atoms.get_chemical_symbols())
+            )
+        except Exception as exc:
+            from maple.function.dispatcher.sp.collection import (
+                SPCollectionGlobalPreflightError,
+            )
+            message = str(exc)
+            exc.__traceback__ = None
+            exc.__cause__ = None
+            exc.__context__ = None
+            raise SPCollectionGlobalPreflightError(message) from None
+        return ExpectedChildIdentity(
+            ordered_symbols=tuple(atoms.get_chemical_symbols()),
+            exact_masses_amu=tuple(float(value) for value in atoms.get_masses()),
+            charge=charge,
+            multiplicity=multiplicity,
+            model_input_sha256=model_input_sha256(atoms),
+            solvent=self.record.solvent,
+            profile=self.record.profile,
+            scalar_contract_id=self.record.scalar_contract_id,
+            device=self.record.device,
+            dtype=self.record.dtype,
+            provider_id=self.record.provider_id,
+            model_provider_id=self.record.model_provider_id,
+            model_profile_id=self.record.model_profile_id,
+            model_configuration_sha256=self.record.model_configuration_sha256,
+            checkpoint_sha256=self.record.checkpoint_sha256,
+            ddpcm_configuration_sha256=expected.ddpcm_configuration_sha256,
+            cds_configuration_sha256=expected.cds_configuration_sha256,
+            pes_configuration_sha256=expected.pes_configuration_sha256,
+            source_configuration_epoch=self.record.source_configuration_epoch,
+        )
+
+    def build(self, atoms) -> PureMACEPolarTorchCalculator:
+        return self._child(atoms)
+
+    def verify(
+        self,
+        atoms,
+        child: PureMACEPolarTorchCalculator,
+        expected: ExpectedChildIdentity,
+    ) -> None:
+        if self._identity(atoms, child) != expected:
+            raise RuntimeError("SP collection child identity drifted from preflight.")
+
+
 def is_pure_mace_polar_torch_calculator(calculator: object) -> bool:
     """Return whether *calculator* is the exact canonical v3 Torch facade."""
 
@@ -547,7 +863,11 @@ def is_pure_mace_polar_torch_calculator(calculator: object) -> bool:
 
 
 __all__ = [
+    "ExpectedChildIdentity",
     "PureMACEPolarTorchCalculator",
+    "RegisteredSPCollectionCalculatorFactory",
+    "SPCollectionSeedRecipe",
+    "is_registered_sp_collection_authority",
     "is_pure_mace_polar_torch_calculator",
     "is_identified_hessian_evaluation",
 ]

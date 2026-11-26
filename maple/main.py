@@ -133,7 +133,17 @@ Examples:
         print(f"\nCalculation completed successfully!")
         print(f"Output written to: {output_file}")
     except Exception as e:
-        _log_error_to_output(output_file, f"Error during calculation: {e}", e)
+        from maple.function.dispatcher.sp.collection import SPCollectionFailure
+        from maple.function.read.command_control import (
+            is_resolved_collection_parse_failure,
+        )
+
+        if not isinstance(e, SPCollectionFailure) and not (
+            is_resolved_collection_parse_failure(e)
+        ) and not bool(
+            getattr(e, "_maple_legacy_output_initialization_failed", False)
+        ):
+            _log_error_to_output(output_file, f"Error during calculation: {e}", e)
         print(f"Error during calculation: {e}", file=sys.stderr)
         traceback.print_exc()
         sys.exit(1)

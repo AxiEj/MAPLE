@@ -11,11 +11,15 @@ from typing import Protocol, cast
 from maple.function.calculator.route2 import (
     is_pure_mace_polar_workflow_calculator,
 )
+from maple.function.calculator.route2._mace_polar_torch_calculator import (
+    is_registered_sp_collection_authority,
+)
 from maple.function.route2_smd_profiles import (
     FrequencyMethodRequest,
     Route2SMDProfileSpec,
     Route2WorkflowCapability,
     normalize_frequency_method_request,
+    route2_smd_profile_spec,
     route2_workflow_capability_for_params,
 )
 
@@ -66,6 +70,7 @@ class SPShape(Enum):
     LEGACY = "legacy"
     SINGLE = "single"
     BATCH = "batch"
+    COLLECTION = "collection"
 
 
 class ThresholdPolicy(Enum):
@@ -150,6 +155,8 @@ def resolve_dispatch_request(
     atoms: object,
     jobtype: str,
     params: Mapping[str, object],
+    *,
+    collection_authority: object | None = None,
 ) -> ResolvedDispatchRequest:
     if "channel" in params:
         raise ValueError("Dispatcher channel selection is internal.")
@@ -157,6 +164,30 @@ def resolve_dispatch_request(
         task = DispatchTask(str(jobtype).strip().lower())
     except ValueError as exc:
         raise ValueError(f"Unsupported dispatch task: {jobtype}") from exc
+
+    collection_requested = (
+        task is DispatchTask.SP
+        and str(params.get("mode", "single")).strip().lower() == "collection"
+    )
+    if collection_requested:
+        if not is_registered_sp_collection_authority(collection_authority):
+            raise ValueError(
+                "SP collection requires registered calculator-layer authority."
+            )
+        record = collection_authority.record
+        profile = route2_smd_profile_spec(record.profile)
+        capability = route2_workflow_capability_for_params(
+            profile, task.value, params
+        )
+        return ResolvedDispatchRequest(
+            family_policy=_FAMILY_POLICIES[CanonicalFamily.TORCH_V4],
+            normalized_request=NormalizedDispatchRequest(
+                task=task, method="collection", frequency_request=None
+            ),
+            v4_capability=capability,
+            sp_shape=SPShape.COLLECTION,
+            threshold_policy=ThresholdPolicy.COMMON,
+        )
 
     images = _images(atoms)
     v2_flags = tuple(is_pure_nonmd_v2(image) for image in images)
@@ -173,12 +204,12 @@ def resolve_dispatch_request(
             "analytic Torch calculator."
         )
 
-    if v4_flags and all(v4_flags):
+    if v2_flags and all(v2_flags):
+        family = CanonicalFamily.DDX_V2
+    elif v4_flags and all(v4_flags):
         family = CanonicalFamily.TORCH_V4
     elif torch_flags and all(torch_flags):
         family = CanonicalFamily.TORCH_V3
-    elif v2_flags and all(v2_flags):
-        family = CanonicalFamily.DDX_V2
     elif _all_workflow_ddx(images):
         family = CanonicalFamily.DDX_V1
     else:
@@ -277,7 +308,15 @@ def preflight_dispatch_request(
     request: ResolvedDispatchRequest,
     atoms: object,
     params: Mapping[str, object],
+    *,
+    collection_authority: object | None = None,
 ) -> None:
+    if request.sp_shape is SPShape.COLLECTION:
+        if not is_registered_sp_collection_authority(collection_authority):
+            raise ValueError(
+                "SP collection requires registered calculator-layer authority."
+            )
+        return
     images = _images(atoms)
     task = request.normalized_request.task
     mode = request.family_policy.preflight

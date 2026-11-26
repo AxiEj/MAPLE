@@ -11,6 +11,7 @@ from maple.function.timer import timer
 from ..jobABC import JobABC
 
 if TYPE_CHECKING:
+    from .collection import SPCollectionOutcome
     from .result import SPBatchResult, SPFrameContext, SPFrameResult
 
 
@@ -28,6 +29,7 @@ class SinglePoint(JobABC):
         output: str,
         atoms: Atoms | list[Atoms],
         paras: dict | None = None,
+        collection_context: object | None = None,
     ):
         super().__init__(output)
         self.atoms = atoms
@@ -36,12 +38,22 @@ class SinglePoint(JobABC):
         # Initialize params
         self.params = self._init_params(SPParams, paras, ("sp", "SP"))
         self.verbose = self.params.verbose
+        self._collection_context = collection_context
 
-    def run(self) -> SPBatchResult | SPFrameResult | None:
+    def run(self) -> SPBatchResult | SPFrameResult | SPCollectionOutcome | None:
         # ``SinglePoint`` is also a public direct job API in existing MAPLE
         # integrations, so it owns the same idempotent unit boundary as the
         # Dispatcher.  If Dispatcher already installed a view, the context
         # manager recognizes it and performs no second conversion.
+        if self.params.mode == "collection":
+            from .collection import _CollectionRuntimeContext, run_sp_collection
+
+            if type(self._collection_context) is not _CollectionRuntimeContext:
+                raise ValueError(
+                    "SP mode=collection requires the Engine-owned runtime context."
+                )
+            return run_sp_collection(self._collection_context, self)
+
         from ..legacy_units import legacy_hartree_job_calculators
 
         from ..pure_nonmd_status import is_pure_torch_v4

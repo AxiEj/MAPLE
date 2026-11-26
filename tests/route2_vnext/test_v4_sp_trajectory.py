@@ -383,19 +383,29 @@ def test_sp_mode_parser_keeps_collection_closed(tmp_path):
         ["#sp(mode=trajectory,verbose=1)"], str(tmp_path / "ok.out")
     )
     assert parsed.params["mode"] == "trajectory"
-    legacy = CommandControl.from_settings(
-        ["#sp(mode=collection)"], str(tmp_path / "legacy.out")
+    with pytest.raises(ValueError, match="registered pure Torch V4 profile"):
+        CommandControl.from_settings(
+            ["#sp(mode=collection)"], str(tmp_path / "legacy.out")
+        )
+    collection = CommandControl.from_settings(
+        [
+            "#model=macepolm",
+            "#device=cpu",
+            "#sp(mode=collection,verbose=1)",
+            "#solv(implicit=water,method=smd,provider=torch,experimental=true)",
+        ],
+        str(tmp_path / "collection.out"),
     )
-    assert legacy.params["mode"] == "collection"
-    with pytest.raises(ValueError, match="SP mode"):
+    assert collection.params["mode"] == "collection"
+    with pytest.raises(ValueError, match="verbose=1"):
         CommandControl.from_settings(
             [
                 "#model=macepolm",
                 "#device=cpu",
-                "#sp(mode=collection)",
+                "#sp(mode=collection,verbose=0)",
                 "#solv(implicit=water,method=smd,provider=torch,experimental=true)",
             ],
-            str(tmp_path / "closed.out"),
+            str(tmp_path / "invalid.out"),
         )
 
 

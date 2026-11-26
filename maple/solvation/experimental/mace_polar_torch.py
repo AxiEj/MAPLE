@@ -34,6 +34,7 @@ from maple.solvation.models.base import model_input_sha256
 
 _TEST_COMPONENTS_TOKEN = object()
 _REGISTERED_BUILDER_TOKEN = object()
+_REGISTERED_COLLECTION_FACTORY_TOKEN = object()
 _SOURCE_CHARGE_ATOL_E = 1.0e-8  # Existing frozen-source charge contract.
 _HESSIAN_PARITY_BUDGET_EV_A2 = 1.0e-4
 _PROVIDER_ID = "maple.pure-macepolar-frozen-ddpcm-legacy-cds.torch-v3"
@@ -169,6 +170,44 @@ def _component_hash(component: object) -> str:
     ):
         raise ValueError("Torch PES component configuration must be a SHA256 digest.")
     return value
+
+
+def mace_polar_torch_configuration_fingerprint(
+    *, provider_id: str, scalar_contract_id: str, profile_id: str,
+    symbols: tuple[str, ...], solvent: str, device: str, fp32: bool,
+    component_hashes: tuple[str, str, str], testing: bool,
+) -> str:
+    """Return the sole canonical Torch PES configuration fingerprint."""
+    root = Path(__file__).resolve().parents[1]
+    return _sha({
+        "provider": provider_id,
+        "scalar": scalar_contract_id,
+        "profile": profile_id,
+        "symbols": symbols,
+        "solvent": solvent,
+        "device": device,
+        "dtype": "float32" if fp32 else "float64",
+        "components": component_hashes,
+        "embedding": mace_polar_learned_source_embedding_matrix().tolist(),
+        "source_charge_policy": "fp32-roundoff-scaled" if fp32 else "fixed-1e-8",
+        "source_charge_atol_e": _SOURCE_CHARGE_ATOL_E,
+        "base_absolute_antisymmetry_budget_eV_per_A2": _HESSIAN_PARITY_BUDGET_EV_A2,
+        "hessian_antisymmetry_policy": (
+            "max(1e-4,100eps*maxabsH)" if fp32 else "fixed-1e-4"
+        ),
+        "second_order_continuum_limit_bytes": _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
+        "model_runtime_reserve_bytes": _MODEL_RUNTIME_RESERVE_BYTES,
+        "cuda_model_runtime_reserve_bytes": _CUDA_MODEL_RUNTIME_RESERVE_BYTES,
+        "source_files_sha256": source_files_sha256({
+            "total_pes": Path(__file__),
+            "cuda_execution": root / "experimental" / "cuda_execution.py",
+            "analytic_result": root / "derivatives" / "analytic.py",
+            "source_embedding": root / "coupling" / "exact_gto.py",
+            "precision_policy": root / "numerical_precision.py",
+            "smd_solvent_data": root.parent / "function" / "smd_solvent_data.py",
+        }),
+        "engineering_test_injection": testing,
+    })
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,43 +352,16 @@ class MACEPolarTorchPES:
         )
 
     def _current_configuration_hash(self) -> str:
-        root = Path(__file__).resolve().parents[1]
-        return _sha(
-            {
-                "provider": self.provider_id,
-                "scalar": self.scalar_contract_id,
-                "profile": self.profile_id,
-                "symbols": self.symbols,
-                "solvent": self.solvent,
-                "device": self.device,
-                "dtype": "float32" if self._fp32 else "float64",
-                "components": self._current_component_hashes(),
-                "embedding": mace_polar_learned_source_embedding_matrix().tolist(),
-                "source_charge_policy": (
-                    "fp32-roundoff-scaled" if self._fp32 else "fixed-1e-8"
-                ),
-                "source_charge_atol_e": _SOURCE_CHARGE_ATOL_E,
-                "base_absolute_antisymmetry_budget_eV_per_A2": _HESSIAN_PARITY_BUDGET_EV_A2,
-                "hessian_antisymmetry_policy": (
-                    "max(1e-4,100eps*maxabsH)" if self._fp32 else "fixed-1e-4"
-                ),
-                "second_order_continuum_limit_bytes": _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
-                "model_runtime_reserve_bytes": _MODEL_RUNTIME_RESERVE_BYTES,
-                "cuda_model_runtime_reserve_bytes": _CUDA_MODEL_RUNTIME_RESERVE_BYTES,
-                "source_files_sha256": source_files_sha256(
-                    {
-                        "total_pes": Path(__file__),
-                        "cuda_execution": root / "experimental" / "cuda_execution.py",
-                        "analytic_result": root / "derivatives" / "analytic.py",
-                        "source_embedding": root / "coupling" / "exact_gto.py",
-                        "precision_policy": root / "numerical_precision.py",
-                        "smd_solvent_data": root.parent
-                        / "function"
-                        / "smd_solvent_data.py",
-                    }
-                ),
-                "engineering_test_injection": self._testing,
-            }
+        return mace_polar_torch_configuration_fingerprint(
+            provider_id=self.provider_id,
+            scalar_contract_id=self.scalar_contract_id,
+            profile_id=self.profile_id,
+            symbols=self.symbols,
+            solvent=self.solvent,
+            device=self.device,
+            fp32=self._fp32,
+            component_hashes=self._current_component_hashes(),
+            testing=self._testing,
         )
 
     def configuration_sha256(self) -> str:
@@ -693,6 +705,289 @@ class MACEPolarTorchPES:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class MACEPolarTorchPESSeedRecipe:
+    """Invariant registered PES settings extracted from a production V4 seed."""
+
+    device: str
+    solvent: str
+    profile_id: str
+    scalar_contract_id: str
+    provider_id: str
+    model_provider_id: str
+    model_profile_id: str
+    model_configuration_sha256: str
+    checkpoint_sha256: str
+    computation_dtype: str
+    continuum_lmax: int
+    continuum_n_lebedev: int
+    continuum_dielectric: float
+    continuum_eta: float
+    continuum_max_dense_bytes: int
+    continuum_solve_residual_tolerance: float
+    continuum_topology_margin: float
+    continuum_settings_sha256: str
+    cds_config: object
+    cds_settings: tuple[tuple[str, str], ...]
+    cds_settings_sha256: str
+    source_configuration_epoch: str
+    adapter_production: bool
+    adapter_sealed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExpectedPESConfiguration:
+    ddpcm_configuration_sha256: str
+    cds_configuration_sha256: str
+    pes_configuration_sha256: str
+
+
+def _build_registered_collection_components(
+    symbols: tuple[str, ...], record: MACEPolarTorchPESSeedRecipe
+) -> tuple[object, object]:
+    import torch
+    from maple.function.calculator.extra_correction.implicit.smd_cds import (
+        smd_coulomb_radii,
+    )
+    from maple.function.route2_solvents import route2_solvent_spec
+    from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
+    from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+    from maple.solvation.nonpolar.legacy_smd_cds import LegacySMDCDSConfig
+
+    specification = route2_solvent_spec(record.solvent)
+    if not isinstance(record.cds_config, LegacySMDCDSConfig):
+        raise TypeError("Registered CDS configuration has an invalid type.")
+    continuum = TorchDDPCM(
+        symbols,
+        smd_coulomb_radii(symbols, solvent=specification.name),
+        dielectric=specification.descriptors.dielectric,
+        lmax=record.continuum_lmax,
+        n_lebedev=record.continuum_n_lebedev,
+        eta=record.continuum_eta,
+        dtype=torch.float32,
+        device=record.device,
+        max_dense_bytes=record.continuum_max_dense_bytes,
+        solve_residual_tolerance=record.continuum_solve_residual_tolerance,
+        topology_margin=record.continuum_topology_margin,
+    )
+    cds = TorchLegacySMDCDS(
+        symbols,
+        specification.name,
+        device=record.device,
+        dtype=torch.float32,
+        config=record.cds_config,
+    )
+    return continuum, cds
+
+
+class RegisteredMACEPolarTorchPESFactory:
+    """Create independent child PES objects around one sealed model adapter."""
+
+    __slots__ = ("_adapter", "record")
+
+    def __init__(
+        self,
+        adapter: object,
+        record: MACEPolarTorchPESSeedRecipe,
+        *,
+        _token: object | None = None,
+    ) -> None:
+        if _token is not _REGISTERED_COLLECTION_FACTORY_TOKEN:
+            raise ValueError(
+                "Registered Torch PES collection factories require a verified seed."
+            )
+        object.__setattr__(self, "_adapter", adapter)
+        object.__setattr__(self, "record", record)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("Registered Torch PES factories are immutable.")
+
+    @property
+    def adapter(self) -> object:
+        return self._adapter
+
+    def _validate_live_adapter(self) -> None:
+        if self._adapter.configuration_sha256() != (
+            self.record.model_configuration_sha256
+        ):
+            raise RuntimeError("SP collection model adapter configuration drifted.")
+
+    @classmethod
+    def from_seed_pes(
+        cls, seed: MACEPolarTorchPES
+    ) -> "RegisteredMACEPolarTorchPESFactory":
+        import torch
+
+        from maple.function.calculator.extra_correction.implicit.smd_cds import (
+            smd_coulomb_radii,
+        )
+        from maple.function.route2_solvents import route2_solvent_spec
+        from maple.solvation.continuum.torch_ddpcm import (
+            TorchDDPCM,
+            default_solve_residual_tolerance,
+            default_topology_margin,
+        )
+        from maple.solvation.models.mace_polar_fp32 import MACEPolarFP32Adapter
+        from maple.solvation.nonpolar.legacy_smd_cds import (
+            LegacySMDCDSConfig,
+            TorchLegacySMDCDS,
+        )
+
+        if type(seed) is not MACEPolarTorchPES or seed._testing or not seed._fp32:
+            raise ValueError(
+                "SP collection requires a registered production V4 seed PES."
+            )
+        adapter = seed.model
+        if (
+            type(adapter) is not MACEPolarFP32Adapter
+            or not adapter.is_production_adapter
+            or not bool(getattr(adapter, "_sealed", False))
+        ):
+            raise ValueError(
+                "SP collection seed lacks the sealed official FP32 adapter."
+            )
+        continuum = seed.continuum
+        cds = seed.solvent_term
+        if type(continuum) is not TorchDDPCM or type(cds) is not TorchLegacySMDCDS:
+            raise TypeError(
+                "SP collection seed components are not registered Torch components."
+            )
+        specification = route2_solvent_spec(seed.solvent)
+        registered_settings = {
+            "lmax": 5,
+            "n_lebedev": 194,
+            "dielectric": specification.descriptors.dielectric,
+            "eta": 0.1,
+            "max_dense_bytes": 1_000_000_000,
+            "solve_residual_tolerance": default_solve_residual_tolerance(
+                torch.float32
+            ),
+            "topology_margin": default_topology_margin(torch.float32),
+        }
+        actual_settings = {
+            "lmax": continuum._lmax,
+            "n_lebedev": continuum._n_lebedev,
+            "dielectric": continuum._dielectric,
+            "eta": continuum._eta,
+            "max_dense_bytes": continuum._max_dense_bytes,
+            "solve_residual_tolerance": continuum._solve_residual_tolerance,
+            "topology_margin": continuum._topology_margin,
+        }
+        expected_radii = np.asarray(
+            smd_coulomb_radii(seed.symbols, solvent=specification.name),
+            dtype=np.float64,
+        )
+        if actual_settings != registered_settings or not np.array_equal(
+            continuum.radii_angstrom, expected_radii
+        ):
+            raise ValueError("SP collection seed ddPCM settings drifted from V4.")
+        if cds.config != LegacySMDCDSConfig():
+            raise ValueError("SP collection seed CDS settings drifted from V4.")
+        model_configuration = adapter.configuration_sha256()
+        checkpoint = adapter.metadata().get("checkpoint_sha256")
+        if not isinstance(checkpoint, str) or len(checkpoint) != 64 or any(
+            character not in "0123456789abcdef" for character in checkpoint
+        ):
+            raise ValueError("SP collection seed checkpoint identity is incomplete.")
+        record = MACEPolarTorchPESSeedRecipe(
+            device=seed.device,
+            solvent=seed.solvent,
+            profile_id=seed.profile_id,
+            scalar_contract_id=seed.scalar_contract_id,
+            provider_id=seed.provider_id,
+            model_provider_id=str(adapter.provider_id),
+            model_profile_id=str(adapter.model_profile_id),
+            model_configuration_sha256=model_configuration,
+            checkpoint_sha256=checkpoint,
+            computation_dtype="float32",
+            continuum_lmax=continuum._lmax,
+            continuum_n_lebedev=continuum._n_lebedev,
+            continuum_dielectric=continuum._dielectric,
+            continuum_eta=continuum._eta,
+            continuum_max_dense_bytes=continuum._max_dense_bytes,
+            continuum_solve_residual_tolerance=(
+                continuum._solve_residual_tolerance
+            ),
+            continuum_topology_margin=continuum._topology_margin,
+            continuum_settings_sha256=_sha(actual_settings),
+            cds_config=cds.config,
+            cds_settings=tuple(
+                sorted(
+                    (str(key), repr(value))
+                    for key, value in asdict(cds.config).items()
+                )
+            ),
+            cds_settings_sha256=_sha(asdict(cds.config)),
+            source_configuration_epoch=hashlib.sha256(
+                Path(__file__).read_bytes()
+            ).hexdigest(),
+            adapter_production=True,
+            adapter_sealed=True,
+        )
+        return cls(
+            adapter, record, _token=_REGISTERED_COLLECTION_FACTORY_TOKEN
+        )
+
+    def build(self, symbols) -> MACEPolarTorchPES:
+        from maple.function.route2_solvents import route2_solvent_spec
+
+        self._validate_live_adapter()
+        symbols = tuple(symbols)
+        specification = route2_solvent_spec(self.record.solvent)
+        continuum, cds = _build_registered_collection_components(
+            symbols, self.record
+        )
+        child = MACEPolarTorchPES(
+            model=self._adapter,
+            continuum=continuum,
+            solvent_term=cds,
+            symbols=symbols,
+            device=self.record.device,
+            solvent=specification.name,
+            _builder_token=_REGISTERED_BUILDER_TOKEN,
+            requested_profile=self.record.profile_id,
+        )
+        if (
+            child.scalar_contract_id != self.record.scalar_contract_id
+            or child.provider_id != self.record.provider_id
+            or child.model is not self._adapter
+        ):
+            raise RuntimeError("SP collection child construction identity drifted.")
+        return child
+
+    def expected_configuration(self, symbols) -> ExpectedPESConfiguration:
+        from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
+        from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+
+        self._validate_live_adapter()
+        symbols = tuple(symbols)
+        continuum, cds = _build_registered_collection_components(
+            symbols, self.record
+        )
+        if not isinstance(continuum, TorchDDPCM) or not isinstance(
+            cds, TorchLegacySMDCDS
+        ):
+            raise TypeError("Registered collection components have invalid types.")
+        ddpcm_hash = continuum.configuration_sha256()
+        cds_hash = cds.configuration_sha256()
+        pes_hash = mace_polar_torch_configuration_fingerprint(
+            provider_id=self.record.provider_id,
+            scalar_contract_id=self.record.scalar_contract_id,
+            profile_id=self.record.profile_id,
+            symbols=symbols,
+            solvent=self.record.solvent,
+            device=self.record.device,
+            fp32=True,
+            component_hashes=(
+                self.record.model_configuration_sha256,
+                ddpcm_hash,
+                cds_hash,
+            ),
+            testing=False,
+        )
+        return ExpectedPESConfiguration(ddpcm_hash, cds_hash, pes_hash)
+
+
 def build_smd_mace_polar_torch_pes(
     symbols,
     *,
@@ -769,4 +1064,11 @@ def build_smd_mace_polar_torch_pes(
     )
 
 
-__all__ = ["MACEPolarTorchPES", "build_smd_mace_polar_torch_pes"]
+__all__ = [
+    "ExpectedPESConfiguration",
+    "MACEPolarTorchPES",
+    "MACEPolarTorchPESSeedRecipe",
+    "RegisteredMACEPolarTorchPESFactory",
+    "build_smd_mace_polar_torch_pes",
+    "mace_polar_torch_configuration_fingerprint",
+]

@@ -11,9 +11,9 @@ from .filereader import XYZReader
 from .filereader import PostReader
 from .filereader import XYZTrajReader
 from .filereader import MOL2Reader
-from .command_control import CommandControl
+from .command_control import CommandControl, command_control_parse_context
 
-from .header.header import print_banner
+from .header.header import banner_text, print_banner
 
 from maple.function.utility import Molecules
 from maple.function.timer import timer
@@ -49,8 +49,35 @@ class InputReader():
         self.d4:bool = False
 
         self.scan = False
+        self.collection_context = None
+        self._collection_mode = False
+        self._collection_encounters = []
+        self._collection_frame_sources = []
+        self._collection_output_owner = None
+        self._log_buffer: list[str] = []
+        self._legacy_output_initialized = False
+        self._legacy_output_initialization_attempted = False
+        self.output_label: str | None = None
+        self.command_parse_context = None
+        self._input_bytes = b""
 
-    def __call__(self, input_file_name: str, output_file_name: str = None) -> Union[Atoms, Molecules]:
+    def __call__(
+        self, input_file_name: str, output_file_name: str | None = None
+    ) -> Union[Atoms, Molecules]:
+        try:
+            return self._read(input_file_name, output_file_name)
+        except Exception as error:
+            if self.command_parse_context is not None:
+                setattr(
+                    error,
+                    "_maple_command_control_parse_context",
+                    self.command_parse_context,
+                )
+            raise
+
+    def _read(
+        self, input_file_name: str, output_file_name: str | None = None
+    ) -> Union[Atoms, Molecules]:
         """
         Read the input file, parse settings, molecular coordinates, and post-processing commands.
         Support multiple coordinate groups separated by a blank line or '&'.
@@ -75,18 +102,13 @@ class InputReader():
 
             if output_file_name is not None:
                 if isinstance(output_file_name, str):
+                    self.output_label = output_file_name
                     self.output = os.path.abspath(output_file_name)
                 else:
                     raise TypeError("The output_file_name should be a string.")
             else:
-                self.output = os.path.splitext(self.input)[0] + ".out"
-                self.output = os.path.abspath(self.output)
-
-            # Back up existing output file using GROMACS-style numbering
-            output_path = Path(self.output)
-            _backup_file(output_path)
-
-            print_banner(self.output)
+                self.output_label = os.path.splitext(input_file_name)[0] + ".out"
+                self.output = os.path.abspath(self.output_label)
 
             # ------------------------------------------------------------------
             # Robust three-section split:
@@ -102,8 +124,8 @@ class InputReader():
             #                  Now also supports 'POST /abs/path/to/file.out' references.
             # ------------------------------------------------------------------
 
-            with open(self.input, 'r') as f:
-                raw_lines = f.readlines()
+            self._input_bytes = Path(self.input).read_bytes()
+            raw_lines = self._input_bytes.decode("utf-8").splitlines(keepends=True)
 
             # Regex used to detect coordinate-like lines while splitting sections.
             # It matches standard inline structure lines "Elem x y z" and also the
@@ -209,9 +231,6 @@ class InputReader():
                 # First non-coordinate-like line marks end of molecule block
                 break
 
-            if len(molecules) == 0:
-                raise ValueError("Cannot find the coordinate block.")
-
             # === 3) POST-PROCESSING ===
             post_processing = []
             while i < n:
@@ -226,19 +245,22 @@ class InputReader():
                 raise ValueError("Unrecognized input file.")
             if not self.output:
                 raise ValueError("Unrecognized output file.")
-            if len(settings) == 0:
-                raise ValueError("Cannot find the settings block.")
-            if len(molecules) == 0:
-                raise ValueError("Cannot find the coordinate block.")
             # post_processing can be empty → optional
 
-        except (AssertionError, TypeError, ValueError) as e:
+        except (AssertionError, OSError, TypeError, ValueError) as e:
+            self._initialize_legacy_output()
             self.log_error(str(e))
             raise
 
         # === Step 1: Parse settings ===
         with timer("Settings Parsing"):
             self.settings_command(settings)
+        if len(settings) == 0:
+            self.log_error("Cannot find the settings block.")
+            raise ValueError("Cannot find the settings block.")
+        if len(molecules) == 0:
+            self.log_error("Cannot find the coordinate block.")
+            raise ValueError("Cannot find the coordinate block.")
 
         # === Step 2: Parse coordinate section ===
         with timer("Coordinate Section Parsing"):
@@ -274,7 +296,11 @@ class InputReader():
                 policy_path = (
                     capability is not None and capability.image_policy == "multi"
                 )
-                if len(targets) != 1 and not ((pure_v2 and path_task) or policy_path):
+                if (
+                    len(targets) != 1
+                    and not self._collection_mode
+                    and not ((pure_v2 and path_task) or policy_path)
+                ):
                     raise ValueError(
                         "Route 2 SMD accepts multiple structures only for a pure "
                         "non-MD v2 NEB, String, or AutoNEB path task."
@@ -299,19 +325,19 @@ class InputReader():
                             "charge/multiplicity line before its coordinate source."
                         )
                     symbols = tuple(atoms.get_chemical_symbols())
-                    if symbols != expected_symbols:
+                    if not self._collection_mode and symbols != expected_symbols:
                         raise ValueError(
                             "Route 2 path images must have identical atom count and "
                             f"ordered symbols; image {image_index + 1} differs."
                         )
-                    if not np.array_equal(
+                    if not self._collection_mode and not np.array_equal(
                         np.asarray(atoms.get_masses(), dtype=np.float64), expected_masses
                     ):
                         raise ValueError(
                             "Route 2 path images must have identical atomic masses; "
                             f"image {image_index + 1} differs."
                         )
-                    if (
+                    if not self._collection_mode and (
                         atoms.info.get("charge") != expected_charge
                         or atoms.info.get("mult") != expected_mult
                     ):
@@ -319,7 +345,8 @@ class InputReader():
                             "Route 2 path images must have identical charge and "
                             f"multiplicity; image {image_index + 1} differs."
                         )
-                    validate_route2_domain(atoms, allow_charged=allow_charged)
+                    if not self._collection_mode:
+                        validate_route2_domain(atoms, allow_charged=allow_charged)
             for atoms in targets:
                 atoms.info["_maple_charge_options"] = dict(
                     self.command_control.params.get("charge", {})
@@ -340,6 +367,72 @@ class InputReader():
                     atoms_or_list = processed_list
                 else:
                     atoms_or_list = self.post_processing_command(expanded_post_processing, atoms_or_list)
+
+        if self._collection_mode:
+            frames = tuple(
+                atoms_or_list if isinstance(atoms_or_list, list) else [atoms_or_list]
+            )
+            from maple.function.dispatcher.sp.collection import (
+                _CollectionRuntimeContext,
+                CollectionSpec,
+                SPCollectionFailure,
+                SPCollectionOutcome,
+                SPCollectionOutputOwner,
+            )
+
+            spec = CollectionSpec.create(
+                encounters=tuple(self._collection_encounters),
+                live_frames=frames,
+                frame_sources=tuple(self._collection_frame_sources),
+                output_label=self.output_label or self.output,
+                output_path=self.output,
+                invariant_values={
+                    "profile": implicit_options.get("profile"),
+                    "solvent": implicit_options.get("implicit"),
+                    "device": self.command_control.params.get("device"),
+                    "model": self.command_control.params.get("model"),
+                },
+            )
+            try:
+                owner = SPCollectionOutputOwner.reserve(spec)
+            except Exception as exc:
+                total = len(frames)
+                outcome = SPCollectionOutcome(
+                    total=total,
+                    success=0,
+                    rejected_preflight=0,
+                    runtime_failed=0,
+                    not_attempted=total,
+                    model_forward_count=0,
+                    input_manifest_sha256=spec.manifest_sha256,
+                    terminal_states=("not_attempted",) * total,
+                    task_success=False,
+                    termination_reason="output_collision",
+                    frame_receipt=None,
+                    log_receipt=None,
+                    status_receipt=None,
+                    persistence_issues=(),
+                )
+                raise SPCollectionFailure(
+                    "SP collection output reservation failed.", outcome
+                ) from exc
+            self._collection_output_owner = owner
+            self.collection_context = _CollectionRuntimeContext(
+                command_control=self.command_control,
+                spec=spec,
+                frames=frames,
+                output_owner=owner,
+            )
+            try:
+                owner.write_log(banner_text() + "\n")
+                self._flush_log_buffer()
+            except Exception as error:
+                from maple.function.dispatcher.sp.collection import (
+                    fail_sp_collection_before_evaluation,
+                )
+                raise fail_sp_collection_before_evaluation(
+                    self.collection_context, error
+                ) from None
 
         # Return Atoms if single structure, Molecules if multiple
         if isinstance(atoms_or_list, list):
@@ -401,6 +494,12 @@ class InputReader():
         if not self.output:
             return
         line = f"ERROR: {error_message}\n"
+        if self._collection_mode and self._collection_output_owner is None:
+            self._log_buffer.append(line)
+            return
+        if self._collection_output_owner is not None:
+            self._collection_output_owner.write_log(line)
+            return
         try:
             if os.path.exists(self.output):
                 with open(self.output, 'r', encoding='utf-8', errors='replace') as file:
@@ -413,17 +512,85 @@ class InputReader():
 
     def log_info(self, info_message: list) -> None:
         """Logs info messages to the output file."""
+        if self._collection_mode and self._collection_output_owner is None:
+            self._log_buffer.extend(str(info) for info in info_message)
+            return
+        if self._collection_output_owner is not None:
+            self._collection_output_owner.write_log(
+                "".join(str(info) for info in info_message)
+            )
+            return
         with open(self.output, 'a') as file:
             for info in info_message:
                 file.write(f"{info}")
+
+    def _initialize_legacy_output(self) -> None:
+        if (
+            self._legacy_output_initialized
+            or self._legacy_output_initialization_attempted
+            or not self.output
+        ):
+            return
+        self._legacy_output_initialization_attempted = True
+        try:
+            output_path = Path(self.output)
+            _backup_file(output_path)
+            print_banner(self.output)
+            self._legacy_output_initialized = True
+        except Exception as error:
+            setattr(error, "_maple_legacy_output_initialization_failed", True)
+            raise
+
+    def _flush_log_buffer(self) -> None:
+        buffered = self._log_buffer
+        self._log_buffer = []
+        if buffered:
+            self.log_info(buffered)
 
     def settings_command(self, settings: list):
         """
         Parse all # commands using CommandControl and store them in self.
         """
         try:
-            cc = CommandControl.from_settings(settings, output_path=self.output)
+            transaction = CommandControl.parse_transaction(settings)
+        except ValueError as error:
+            context = command_control_parse_context(error)
+            self.command_parse_context = context
+            self._collection_mode = bool(
+                context is not None and context.collection_intent is True
+            )
+            if self._collection_mode:
+                if context is not None:
+                    self._log_buffer.extend(context.transcript)
+            else:
+                self._initialize_legacy_output()
+                if context is not None:
+                    self.log_info(list(context.transcript[-1:]))
+                else:
+                    self.log_error(str(error))
+            raise
+
+        try:
+            cc = transaction.control
+            self.command_parse_context = transaction.context
             self.command_control = cc
+            self._collection_mode = transaction.context.collection_intent is True
+            cc.output_path = self.output
+            if self._collection_mode:
+                from maple.function.dispatcher.sp.collection import SourceEncounter
+
+                self._collection_encounters.append(
+                    SourceEncounter.from_bytes(
+                        kind="input",
+                        path=self.input,
+                        encounter_ordinal=0,
+                        data=self._input_bytes,
+                    )
+                )
+                self._log_buffer.extend(transaction.context.transcript)
+            else:
+                self._initialize_legacy_output()
+                self.log_info(list(transaction.context.transcript))
             params = cc.as_dict()
 
             # Normalize model/options into the merged `model + model_options` contract.
@@ -550,7 +717,35 @@ class InputReader():
             # Get input file directory for resolving relative paths
             input_dir = os.path.dirname(self.input)
 
-            for block in blocks:
+            def snapshot_reference(
+                keyword: str, file_path: str
+            ) -> tuple[int, bytes] | None:
+                if not self._collection_mode:
+                    return None
+                candidate = file_path
+                if not os.path.isabs(candidate):
+                    candidate = os.path.join(input_dir, candidate)
+                if keyword in {"XYZ", "XYZTRAJ"}:
+                    from .filereader.xyz_reader import _case_insensitive_lookup
+
+                    candidate = _case_insensitive_lookup(candidate)
+                else:
+                    candidate = os.fspath(Path(candidate).expanduser().resolve())
+                data = Path(candidate).read_bytes()
+                ordinal = len(self._collection_encounters)
+                from maple.function.dispatcher.sp.collection import SourceEncounter
+
+                self._collection_encounters.append(
+                    SourceEncounter.from_bytes(
+                        kind=keyword.lower(),
+                        path=candidate,
+                        encounter_ordinal=ordinal,
+                        data=data,
+                    )
+                )
+                return ordinal, data
+
+            for block_index, block in enumerate(blocks):
                 # Normalize tokens for this block
                 tokens = [b.strip() for b in block if b.strip()]
                 if not tokens:
@@ -589,11 +784,15 @@ class InputReader():
                         # Check if this is XYZTRAJ or XYZ
                         keyword = parts[0].upper()
                         file_path = parts[1]
+                        snapshot = snapshot_reference(keyword, file_path)
+                        source_ordinal = 0 if snapshot is None else snapshot[0]
+                        snapshot_data = None if snapshot is None else snapshot[1]
                         
                         if keyword == 'XYZTRAJ':
                             # Read trajectory file, returns Molecules object
                             molecules_obj = XYZTrajReader(
-                                file_path, charge=block_charge, mult=block_mult, base_dir=input_dir
+                                file_path, charge=block_charge, mult=block_mult,
+                                base_dir=input_dir, snapshot_data=snapshot_data,
                             )
 
                             # Apply PBC to all frames if specified
@@ -606,6 +805,10 @@ class InputReader():
 
                             # Add all frames from the trajectory to atoms_list
                             atoms_list.extend(molecules_obj.multiatoms)
+                            self._collection_frame_sources.extend(
+                                (source_ordinal, (index, index + 1))
+                                for index in range(len(molecules_obj.multiatoms))
+                            )
 
                             group_counter += len(molecules_obj.multiatoms)
                             info_message.append(f"\nLoaded {len(molecules_obj.multiatoms)} frames from trajectory: {file_path}\n")
@@ -615,7 +818,8 @@ class InputReader():
                         elif keyword == 'XYZ':
                             # Regular XYZ file
                             atoms = XYZReader(
-                                file_path, charge=block_charge, mult=block_mult, base_dir=input_dir
+                                file_path, charge=block_charge, mult=block_mult,
+                                base_dir=input_dir, snapshot_data=snapshot_data,
                             )
 
                             # Apply PBC if specified
@@ -626,6 +830,9 @@ class InputReader():
                                 atoms.set_cell(Cell.fromcellpar(self.pbc))
 
                             atoms_list.append(atoms)
+                            self._collection_frame_sources.append(
+                                (source_ordinal, (0, 1))
+                            )
 
                             group_counter += 1
                             info_message.append(f"\nGroup {group_counter} (from file: {file_path})\n")
@@ -643,10 +850,14 @@ class InputReader():
                                 mult=block_mult,
                                 base_dir=input_dir,
                                 validate_charge=validate_charge,
+                                snapshot_data=snapshot_data,
                             )
                             if self.pbc is not None:
                                 raise ValueError("MOL2 implicit-solvent input is non-periodic; remove #pbc.")
                             atoms_list.append(atoms)
+                            self._collection_frame_sources.append(
+                                (source_ordinal, (0, 1))
+                            )
                             group_counter += 1
                             info_message.append(f"\nGroup {group_counter} (MOL2: {file_path})\n")
                             if block_charge is not None:
@@ -733,6 +944,9 @@ class InputReader():
                     atoms.set_cell(Cell.fromcellpar(self.pbc))
 
                 atoms_list.append(atoms)
+                self._collection_frame_sources.append(
+                    (0, (block_index, block_index + 1))
+                )
 
                 group_counter += 1
                 info_message.append(f"\nGroup {group_counter} (inline)\n")

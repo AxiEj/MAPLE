@@ -6,7 +6,7 @@ import shutil
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Protocol
 
 import ase
 from ase import Atoms
@@ -38,6 +38,10 @@ from .calculator_base import (
 HF_REPO_ID = 'Wayne7815/MAPLE_models'
 HF_MODEL_REVISION = 'd5d8eb902246fb3f0e3b24e0d4bbcdc12f12e816'
 _COMMON_MODEL_OPTION_KEYS = {'module', 'model_path', 'hessian'}
+
+
+class TextLogSink(Protocol):
+    def __call__(self, text: str) -> None: ...
 
 
 # Static seed map: builtin name → module that registers the calculator class.
@@ -126,8 +130,13 @@ class SetCalculator:
         model_options: Optional[dict] = None,
         solvation_options: Optional[dict] = None,
         charge_options: Optional[dict] = None,
+        log_sink: TextLogSink | None = None,
     ) -> None:
+        if log_sink is not None and not callable(log_sink):
+            raise TypeError('log_sink must be callable or None.')
         self.output = output
+        self._log_sink = log_sink
+        self._log_sink_error: BaseException | None = None
         self.model = str(model).strip().lower()
         self.d4 = d4
         self.device = device
@@ -783,13 +792,28 @@ class SetCalculator:
             raise
 
     def log_error(self, error_message: str) -> None:
-        with open(self.output, 'a') as handle:
-            handle.write(f'ERROR: {error_message.rstrip()}\n')
+        self._emit_log(f'ERROR: {error_message.rstrip()}\n')
 
     def log_info(self, info_message: list) -> None:
+        if self._log_sink is not None:
+            self._emit_log(''.join(info_message))
+            return
         with open(self.output, 'a') as handle:
             for line in info_message:
                 handle.write(line)
+
+    def _emit_log(self, text: str) -> None:
+        if self._log_sink is not None:
+            if self._log_sink_error is not None:
+                raise self._log_sink_error
+            try:
+                self._log_sink(text)
+            except BaseException as error:
+                self._log_sink_error = error
+                raise
+            return
+        with open(self.output, 'a') as handle:
+            handle.write(text)
 
 
 # Historical misspelling kept as an alias for one release.

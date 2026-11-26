@@ -1,6 +1,7 @@
 import re
+from dataclasses import dataclass
 from difflib import get_close_matches
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..route2_smd_profiles import (
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_WORKFLOW_PROFILE,
@@ -8,6 +9,7 @@ from ..route2_smd_profiles import (
     normalize_frequency_method_request,
     pure_macepolar_expected_device,
     resolve_route2_smd_profile,
+    route2_smd_profile_spec,
     route2_workflow_capability_for_params,
     route2_smd_profiles_for_provider,
     validate_route2_smd_profile,
@@ -18,6 +20,33 @@ from ..route2_model_contracts import (
     validate_route2_input_model_family,
 )
 from ..route2_solvents import normalize_route2_solvent_name
+
+
+@dataclass(frozen=True, slots=True)
+class CommandControlParseContext:
+    """Authoritative buffered parser diagnostics and normalized task intent."""
+
+    transcript: tuple[str, ...]
+    collection_intent: bool | None
+    task: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CommandControlParseTransaction:
+    control: "CommandControl"
+    context: CommandControlParseContext
+
+
+def command_control_parse_context(
+    error: BaseException,
+) -> CommandControlParseContext | None:
+    context = getattr(error, "_maple_command_control_parse_context", None)
+    return context if isinstance(context, CommandControlParseContext) else None
+
+
+def is_resolved_collection_parse_failure(error: BaseException) -> bool:
+    context = command_control_parse_context(error)
+    return context is not None and context.collection_intent is True
 
 
 class CommandControl:
@@ -213,6 +242,10 @@ class CommandControl:
         cls,
         settings_lines: List[str],
         output_path: Optional[str] = None,
+        *,
+        _parse_observer: Callable[
+            [str, Dict[str, Any], tuple[str, ...]], None
+        ] | None = None,
     ) -> "CommandControl":
         params: Dict[str, Any] = {}
         task: Optional[str] = None
@@ -301,10 +334,59 @@ class CommandControl:
 
         cls._normalize_params(params)
         cls._normalize_method_flags(params, task, output_path)
+        if _parse_observer is not None:
+            _parse_observer(task, params, tuple(log_lines))
         cls._validate(params, task, output_path)
         cls._log_info(output_path, log_lines)
 
         return cls(params, task, output_path)
+
+    @classmethod
+    def parse_transaction(
+        cls, settings_lines: List[str]
+    ) -> CommandControlParseTransaction:
+        observed_task: str | None = None
+        observed_collection_intent: bool | None = None
+        observed_transcript: tuple[str, ...] = ()
+
+        def observe(
+            task: str, params: Dict[str, Any], transcript: tuple[str, ...]
+        ) -> None:
+            nonlocal observed_task, observed_collection_intent, observed_transcript
+            observed_task = task
+            observed_collection_intent = bool(
+                task == "sp"
+                and str(params.get("mode", "single")).strip().lower()
+                == "collection"
+            )
+            observed_transcript = transcript
+
+        try:
+            control = cls.from_settings(
+                settings_lines,
+                output_path=None,
+                _parse_observer=observe,
+            )
+        except Exception as error:
+            transcript = observed_transcript + (
+                f"ERROR: {error}\n",
+            )
+            context = CommandControlParseContext(
+                transcript=transcript,
+                collection_intent=observed_collection_intent,
+                task=observed_task,
+            )
+            setattr(error, "_maple_command_control_parse_context", context)
+            raise
+        context = CommandControlParseContext(
+            transcript=observed_transcript,
+            collection_intent=bool(
+                control.task == "sp"
+                and control.params.get("mode") == "collection"
+            ),
+            task=control.task,
+        )
+        return CommandControlParseTransaction(control=control, context=context)
 
     @staticmethod
     def _normalize_key(key: str) -> str:
@@ -1307,6 +1389,35 @@ class CommandControl:
             ):
                 cls._log_error(output_path, "SP verbose must be 0 or 1.")
                 raise ValueError("SP verbose must be 0 or 1.")
+            mode = str(params.get("mode", "single")).strip().lower()
+            if mode not in {"single", "trajectory", "collection"}:
+                raise ValueError(
+                    "SP mode must be 'single', 'trajectory', or 'collection'."
+                )
+            params["mode"] = mode
+            if mode == "collection":
+                solv = params.get("solv")
+                profile_name = (
+                    solv.get("profile") if isinstance(solv, dict) else None
+                )
+                profile = (
+                    route2_smd_profile_spec(profile_name)
+                    if profile_name is not None
+                    else None
+                )
+                if (
+                    profile is None
+                    or profile.workflow_policy_id
+                    != PURE_TORCH_FP32_V4_WORKFLOW_POLICY
+                ):
+                    raise ValueError(
+                        "SP mode=collection requires a registered pure Torch V4 profile."
+                    )
+                if params.get("verbose", 0) != 1:
+                    raise ValueError(
+                        "SP mode=collection requires verbose=1 for one same-call "
+                        "energy/force evaluation per frame."
+                    )
         if "method" in params:
             if task == "md":
                 cls._log_error(output_path, "'method' is not valid for MD tasks; use 'ensemble=' instead.")

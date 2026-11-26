@@ -100,8 +100,42 @@ class Dispatcher():
         images = atoms.multiatoms if isinstance(atoms, Molecules) else (
             atoms if isinstance(atoms, list) else [atoms]
         )
-        request = resolve_dispatch_request(atoms, jobtype, params)
-        preflight_dispatch_request(request, atoms, params)
+        collection_context = (
+            extra.get("sp_collection_context")
+            if isinstance(extra, dict)
+            else None
+        )
+        if collection_context is not None:
+            from .sp.collection import _CollectionRuntimeContext
+
+            if type(collection_context) is not _CollectionRuntimeContext:
+                raise TypeError(
+                    "Dispatcher collection context must be Engine-owned."
+                )
+        collection_authority = (
+            getattr(collection_context, "authority", None)
+            if collection_context is not None
+            else None
+        )
+        request = (
+            resolve_dispatch_request(
+                atoms,
+                jobtype,
+                params,
+                collection_authority=collection_authority,
+            )
+            if collection_context is not None
+            else resolve_dispatch_request(atoms, jobtype, params)
+        )
+        if collection_context is not None:
+            preflight_dispatch_request(
+                request,
+                atoms,
+                params,
+                collection_authority=collection_authority,
+            )
+        else:
+            preflight_dispatch_request(request, atoms, params)
         reporting = request.family_policy.reporting
         capability = request.v4_capability
         requested_method = request.normalized_request.method
@@ -132,7 +166,14 @@ class Dispatcher():
                 result = self._dispatch_legacy(
                     command, jobtype, atoms, output, extra
                 )
-                if request.sp_shape is not SPShape.LEGACY:
+                if request.sp_shape is SPShape.COLLECTION:
+                    from .sp.collection import SPCollectionOutcome
+
+                    if not isinstance(result, SPCollectionOutcome):
+                        raise RuntimeError(
+                            "V4 SP collection returned an unexpected result shape."
+                        )
+                elif request.sp_shape is not SPShape.LEGACY:
                     from .sp.result import SPBatchResult, SPFrameResult
 
                     expected = (
@@ -145,7 +186,10 @@ class Dispatcher():
                             f"{expected.__name__}."
                         )
         except Exception as exc:
-            if reporting is not ReportingMode.NONE:
+            if (
+                reporting is not ReportingMode.NONE
+                and request.sp_shape is not SPShape.COLLECTION
+            ):
                 status = dict(exc.status) if isinstance(exc, NonMDWorkflowFailure) else make_status(
                     workflow=str(jobtype), method=requested_method,
                     converged=False, termination_reason="exception", iterations=0,
@@ -167,6 +211,8 @@ class Dispatcher():
                     pass
             raise
 
+        if request.sp_shape is SPShape.COLLECTION:
+            return result
         if reporting is not ReportingMode.NONE:
             attached_status = getattr(result, "_maple_nonmd_status", None)
             if attached_status is not None:
@@ -318,14 +364,38 @@ class Dispatcher():
             # Handle trajectory/multiple structures
             if isinstance(atoms, Molecules):
                 atoms_input = atoms.multiatoms
-                sp = SinglePoint(output=output, atoms=atoms_input, paras=sp_params)
+                sp = SinglePoint(
+                    output=output,
+                    atoms=atoms_input,
+                    paras=sp_params,
+                    collection_context=(
+                        extra.get("sp_collection_context")
+                        if isinstance(extra, dict) else None
+                    ),
+                )
                 return sp.run()
             elif isinstance(atoms, list):
-                sp = SinglePoint(output=output, atoms=atoms, paras=sp_params)
+                sp = SinglePoint(
+                    output=output,
+                    atoms=atoms,
+                    paras=sp_params,
+                    collection_context=(
+                        extra.get("sp_collection_context")
+                        if isinstance(extra, dict) else None
+                    ),
+                )
                 return sp.run()
             else:
                 # Single structure (backward compatibility)
-                sp = SinglePoint(output=output, atoms=atoms, paras=sp_params)
+                sp = SinglePoint(
+                    output=output,
+                    atoms=atoms,
+                    paras=sp_params,
+                    collection_context=(
+                        extra.get("sp_collection_context")
+                        if isinstance(extra, dict) else None
+                    ),
+                )
                 return sp.run()
 
         elif jobtype == 'scan':

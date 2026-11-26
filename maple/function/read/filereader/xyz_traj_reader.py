@@ -1,6 +1,7 @@
 # xyz_traj_reader.py
 
 import os
+from pathlib import Path
 from typing import List, Optional, Tuple
 from ase import Atoms
 import numpy as np
@@ -165,7 +166,7 @@ class XYZTrajReader:
         Molecules: Molecules object containing all frames from the trajectory.
     """
 
-    def __new__(cls, file_path: str, charge: Optional[int] = None, mult: Optional[int] = None, base_dir: Optional[str] = None) -> Molecules:
+    def __new__(cls, file_path: str, charge: Optional[int] = None, mult: Optional[int] = None, base_dir: Optional[str] = None, *, snapshot_data: bytes | None = None) -> Molecules:
         # Parse input string if charge and mult not explicitly provided
         if charge is None and mult is None:
             parsed_path, parsed_charge, parsed_mult = _parse_charge_mult_traj(file_path)
@@ -182,11 +183,13 @@ class XYZTrajReader:
 
         # Try exact path; if missing, attempt case-insensitive lookup
         resolved = _case_insensitive_lookup(file_path)
-        if not os.path.exists(resolved):
+        if snapshot_data is None and not os.path.exists(resolved):
             raise FileNotFoundError(f"XYZ trajectory file not found: {file_path}")
         
         # Read all frames from the trajectory file
-        atoms_list = cls._read_all_frames(resolved, charge, mult)
+        atoms_list = cls._read_all_frames(
+            resolved, charge, mult, snapshot_data=snapshot_data
+        )
         
         if not atoms_list:
             raise ValueError(f"No valid frames found in trajectory file: {resolved}")
@@ -195,7 +198,7 @@ class XYZTrajReader:
         return Molecules(atoms_list)
     
     @staticmethod
-    def _read_all_frames(file_path: str, charge: Optional[int], mult: Optional[int]) -> List[Atoms]:
+    def _read_all_frames(file_path: str, charge: Optional[int], mult: Optional[int], *, snapshot_data: bytes | None = None) -> List[Atoms]:
         """
         Read all frames from an XYZ trajectory file.
         
@@ -207,8 +210,13 @@ class XYZTrajReader:
         Returns:
             List of ASE Atoms objects, one per frame
         """
-        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_lines = f.readlines()
+        raw_lines = (
+            snapshot_data.decode("utf-8", errors="ignore").splitlines(keepends=True)
+            if snapshot_data is not None
+            else Path(file_path).read_text(
+                encoding="utf-8", errors="ignore"
+            ).splitlines(keepends=True)
+        )
         
         lines = [ln.rstrip('\r\n') for ln in raw_lines]
         

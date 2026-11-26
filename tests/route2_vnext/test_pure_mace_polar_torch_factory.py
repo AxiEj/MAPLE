@@ -726,6 +726,408 @@ def test_input_contract_defaults_only_torch_to_device_specific_v4(device, expect
     assert command.params["solv"]["response"] == "frozen"
 
 
+def test_registered_collection_factory_rejects_direct_construction():
+    from maple.function.calculator.route2._mace_polar_torch_calculator import (
+        RegisteredSPCollectionCalculatorFactory,
+        SPCollectionSeedRecipe,
+        is_registered_sp_collection_authority,
+    )
+    from maple.solvation.experimental.mace_polar_torch import (
+        MACEPolarTorchPESSeedRecipe,
+        RegisteredMACEPolarTorchPESFactory,
+    )
+
+    calculator_record = object.__new__(SPCollectionSeedRecipe)
+    pes_record = object.__new__(MACEPolarTorchPESSeedRecipe)
+    with pytest.raises(ValueError, match="verified seed"):
+        RegisteredSPCollectionCalculatorFactory(object(), calculator_record)
+    with pytest.raises(ValueError, match="verified seed"):
+        RegisteredMACEPolarTorchPESFactory(object(), pes_record)
+    counterfeit = object.__new__(RegisteredSPCollectionCalculatorFactory)
+    object.__setattr__(counterfeit, "_pes_factory", object())
+    object.__setattr__(counterfeit, "record", calculator_record)
+    assert is_registered_sp_collection_authority(counterfeit) is False
+    assert "ordered_symbols" not in SPCollectionSeedRecipe.__dataclass_fields__
+    assert "model_input_sha256" not in SPCollectionSeedRecipe.__dataclass_fields__
+    assert "symbols" not in MACEPolarTorchPESSeedRecipe.__dataclass_fields__
+
+
+def test_setcalculator_owned_text_sink_never_reopens_or_falls_back(tmp_path, monkeypatch):
+    import builtins
+
+    from maple.function.calculator.set_calculator import SetCalculator
+
+    calls: list[str] = []
+
+    def sink(text: str) -> None:
+        calls.append(text)
+
+    calculator = SetCalculator(
+        "cpu", "macepolm", str(tmp_path / "must-not-open.log"), log_sink=sink
+    )
+    monkeypatch.setattr(
+        builtins,
+        "open",
+        lambda *args, **kwargs: pytest.fail("owned sink must not open the path"),
+    )
+    calculator.log_info(["first\n", "second\n"])
+    calculator.log_error("broken\n")
+
+    assert calls == ["first\nsecond\n", "ERROR: broken\n"]
+
+    def failing_sink(text: str) -> None:
+        raise OSError("sink failed")
+
+    failing = SetCalculator(
+        "cpu",
+        "macepolm",
+        str(tmp_path / "must-not-fallback.log"),
+        log_sink=failing_sink,
+    )
+    with pytest.raises(OSError, match="sink failed"):
+        failing.log_info(["one-write\n"])
+    assert not (tmp_path / "must-not-fallback.log").exists()
+
+
+def test_setcalculator_public_build_latches_first_sink_error(tmp_path):
+    from types import MethodType
+    from maple.function.calculator.set_calculator import SetCalculator
+
+    first_error = OSError("first owned sink error")
+    calls: list[str] = []
+
+    def sink(text: str) -> None:
+        calls.append(text)
+        if len(calls) == 1:
+            raise first_error
+        raise OSError("sink retry replaced original error")
+
+    calculator = SetCalculator(
+        "cpu", "macepolm", str(tmp_path / "foreign.log"), log_sink=sink
+    )
+
+    def fail_build(self):
+        self.log_info(["initializer-info\n"])
+        raise AssertionError("unreachable")
+
+    calculator._build_calculator = MethodType(fail_build, calculator)
+    with pytest.raises(OSError) as captured:
+        calculator.set_calculator()
+    assert captured.value is first_error
+    assert calls == ["initializer-info\n"]
+    assert not (tmp_path / "foreign.log").exists()
+
+
+def test_setcalculator_legacy_info_preserves_per_line_write_failure(monkeypatch):
+    import builtins
+    from maple.function.calculator.set_calculator import SetCalculator
+
+    writes: list[str] = []
+
+    class Handle:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def write(self, text):
+            writes.append(text)
+            if len(writes) == 2:
+                raise OSError("second legacy write failed")
+
+    monkeypatch.setattr(builtins, "open", lambda *args, **kwargs: Handle())
+    calculator = SetCalculator("cpu", "macepolm", "legacy.log")
+    with pytest.raises(OSError, match="second legacy write failed"):
+        calculator.log_info(["first\n", "second\n", "third\n"])
+    assert writes == ["first\n", "second\n"]
+
+
+def test_pure_torch_spin_compatibility_is_class_level_and_cycle_free():
+    import weakref
+    from ase.calculators.calculator import Calculator
+    from maple.function.calculator.route2._mace_polar_torch_calculator import (
+        PureMACEPolarTorchCalculator,
+    )
+
+    profile = route2_smd_profile_spec(
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE
+    )
+    scalar_contract_id = profile.scalar_contract_id
+    if scalar_contract_id is None:
+        raise AssertionError("registered V4 profile requires a scalar contract")
+    pes = _FakeTorchPES(scalar_contract_id)
+    calculator = PureMACEPolarTorchCalculator._from_test_pes(
+        atoms=_water(), solvent="water", pes=pes, profile_spec=profile
+    )
+    assert (
+        PureMACEPolarTorchCalculator.get_spin_polarized
+        is Calculator._deprecated_get_spin_polarized
+    )
+    assert "get_spin_polarized" not in calculator.__dict__
+    with pytest.warns(FutureWarning):
+        assert calculator.get_spin_polarized() is False
+    calculator_ref = weakref.ref(calculator)
+    pes_ref = weakref.ref(pes)
+    del calculator
+    del pes
+    assert calculator_ref() is None
+    assert pes_ref() is None
+
+
+def test_registered_collection_factory_releases_seed_and_binds_child_identity(
+    monkeypatch,
+):
+    import gc
+    import weakref
+
+    import torch
+
+    from maple.function.calculator.extra_correction.implicit.smd_cds import (
+        smd_coulomb_radii,
+    )
+    from maple.function.calculator.route2._mace_polar_torch_calculator import (
+        PureMACEPolarTorchCalculator,
+        RegisteredSPCollectionCalculatorFactory,
+    )
+    from maple.function.route2_smd_profiles import route2_smd_profile_spec
+    from maple.function.route2_solvents import route2_solvent_spec
+    from maple.solvation.continuum.torch_ddpcm import (
+        TorchDDPCM,
+        default_solve_residual_tolerance,
+        default_topology_margin,
+    )
+    from maple.solvation.experimental.mace_polar_torch import MACEPolarTorchPES
+    from maple.solvation.models.mace_polar_fp32 import MACEPolarFP32Adapter
+    from maple.solvation.nonpolar.legacy_smd_cds import (
+        LegacySMDCDSConfig,
+        TorchLegacySMDCDS,
+    )
+
+    profile = route2_smd_profile_spec(
+        "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v4"
+    )
+    adapter = object.__new__(MACEPolarFP32Adapter)
+    object.__setattr__(adapter, "_testing", False)
+    object.__setattr__(adapter, "_sealed", True)
+    object.__setattr__(adapter, "provider_id", "official-provider")
+    object.__setattr__(adapter, "model_profile_id", "official-profile")
+    object.__setattr__(adapter, "device", "cpu")
+    object.__setattr__(adapter, "dtype", torch.float32)
+    monkeypatch.setattr(
+        MACEPolarFP32Adapter, "configuration_sha256", lambda self: "a" * 64
+    )
+    monkeypatch.setattr(
+        MACEPolarFP32Adapter,
+        "metadata",
+        lambda self: {"checkpoint_sha256": "b" * 64},
+    )
+
+    symbols = ("O", "H", "H")
+    solvent = route2_solvent_spec("water")
+    continuum = TorchDDPCM(
+        symbols,
+        smd_coulomb_radii(symbols, solvent="water"),
+        dielectric=solvent.descriptors.dielectric,
+        lmax=5,
+        n_lebedev=194,
+        eta=0.1,
+        dtype=torch.float32,
+        device="cpu",
+        max_dense_bytes=1_000_000_000,
+        solve_residual_tolerance=default_solve_residual_tolerance(torch.float32),
+        topology_margin=default_topology_margin(torch.float32),
+    )
+    cds = TorchLegacySMDCDS(
+        symbols,
+        "water",
+        device="cpu",
+        dtype=torch.float32,
+        config=LegacySMDCDSConfig(),
+    )
+    pes = object.__new__(MACEPolarTorchPES)
+    object.__setattr__(pes, "_testing", False)
+    object.__setattr__(pes, "_fp32", True)
+    object.__setattr__(pes, "model", adapter)
+    object.__setattr__(pes, "continuum", continuum)
+    object.__setattr__(pes, "solvent_term", cds)
+    object.__setattr__(pes, "symbols", symbols)
+    object.__setattr__(pes, "device", "cpu")
+    object.__setattr__(pes, "solvent", "water")
+    object.__setattr__(pes, "profile_id", profile.name)
+    object.__setattr__(pes, "scalar_contract_id", profile.scalar_contract_id)
+    object.__setattr__(
+        pes,
+        "provider_id",
+        "maple.pure-macepolar-frozen-ddpcm-legacy-cds.torch-v4",
+    )
+    seed = object.__new__(PureMACEPolarTorchCalculator)
+    seed._model_name = "macepolm"
+    seed._solvent = "water"
+    seed._device = "cpu"
+    seed._profile_spec = profile
+    seed._pes = pes
+    seed_ref = weakref.ref(seed)
+
+    factory = RegisteredSPCollectionCalculatorFactory.from_seed(seed)
+    del seed
+    del pes
+    gc.collect()
+
+    assert seed_ref() is None
+    assert factory.record.adapter_production is True
+    assert factory.record.adapter_sealed is True
+    assert factory.record.checkpoint_sha256 == "b" * 64
+    assert factory._pes_factory.adapter is adapter
+    preflight_builds = {"count": 0}
+    real_build = type(factory._pes_factory).build
+
+    def counted_build(self, child_symbols):
+        preflight_builds["count"] += 1
+        return real_build(self, child_symbols)
+
+    monkeypatch.setattr(type(factory._pes_factory), "build", counted_build)
+    first = Atoms(
+        "OHH",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        info={"charge": 0, "mult": 1},
+    )
+    second = Atoms(
+        "CHHHH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.63, 0.63, 0.63],
+            [-0.63, -0.63, 0.63],
+            [-0.63, 0.63, -0.63],
+            [0.63, -0.63, -0.63],
+        ],
+        info={"charge": 0, "mult": 1},
+    )
+    third = Atoms(
+        "NHHH",
+        positions=[[0, 0, 0], [0.94, 0, 0], [-0.47, 0.81, 0], [-0.47, -0.81, 0]],
+        info={"charge": 0, "mult": 1},
+    )
+    fourth = first.copy()
+    fourth.info.update(charge=0, mult=1)
+    collection_frames = (first, second, third, fourth)
+    identities = tuple(factory.preflight(frame) for frame in collection_frames)
+    first_identity, second_identity = identities[:2]
+    assert preflight_builds["count"] == 0
+    for frame, identity in zip(collection_frames, identities):
+        child = factory.build(frame)
+        factory.verify(frame, child, identity)
+        del child
+    assert preflight_builds["count"] == 4
+    assert first_identity.ordered_symbols == ("O", "H", "H")
+    assert second_identity.ordered_symbols == ("C", "H", "H", "H", "H")
+    assert first_identity.ddpcm_configuration_sha256 != second_identity.ddpcm_configuration_sha256
+    assert first_identity.cds_configuration_sha256 != second_identity.cds_configuration_sha256
+    assert first_identity.pes_configuration_sha256 != second_identity.pes_configuration_sha256
+    monkeypatch.setattr(
+        MACEPolarFP32Adapter, "configuration_sha256", lambda self: "d" * 64
+    )
+    from maple.function.dispatcher.sp.collection import SPCollectionGlobalPreflightError
+    with pytest.raises(SPCollectionGlobalPreflightError):
+        factory.preflight(first)
+
+
+@pytest.mark.parametrize(
+    ("fp32", "device", "profile", "components"),
+    [
+        (True, "cpu", "profile-fp32", ("a" * 64, "b" * 64, "c" * 64)),
+        (False, "cpu", "profile-fp64", ("d" * 64, "e" * 64, "f" * 64)),
+        (True, "cuda:7", "profile-device", ("1" * 64, "2" * 64, "3" * 64)),
+    ],
+)
+def test_pure_configuration_fingerprint_matches_immutable_old_payload(
+    monkeypatch, fp32, device, profile, components
+):
+    import ast
+    import textwrap
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import maple.solvation.experimental.mace_polar_torch as module
+
+    before = Path(
+        "/mnt/c/Users/29860/.codex-artifacts/"
+        "maple-route2-full-acceptance-20261108/boundary-repair-base/"
+        "mace_polar_torch.py"
+    )
+    source = before.read_text()
+    tree = ast.parse(source)
+    old_node = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_current_configuration_hash"
+    )
+    old_segment = ast.get_source_segment(source, old_node)
+    if old_segment is None:
+        raise AssertionError("immutable method source is unavailable")
+    old_source = textwrap.dedent(old_segment)
+    old_payloads: list[object] = []
+    new_payloads: list[object] = []
+
+    def old_sha(payload):
+        old_payloads.append(payload)
+        return "old-return"
+
+    namespace = {
+        "Path": Path,
+        "_sha": old_sha,
+        "source_files_sha256": lambda paths: "controlled-source-files",
+        "mace_polar_learned_source_embedding_matrix": lambda: np.array([[1.0]]),
+        "_SOURCE_CHARGE_ATOL_E": module._SOURCE_CHARGE_ATOL_E,
+        "_HESSIAN_PARITY_BUDGET_EV_A2": module._HESSIAN_PARITY_BUDGET_EV_A2,
+        "_SECOND_ORDER_CONTINUUM_LIMIT_BYTES": module._SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
+        "_MODEL_RUNTIME_RESERVE_BYTES": module._MODEL_RUNTIME_RESERVE_BYTES,
+        "_CUDA_MODEL_RUNTIME_RESERVE_BYTES": module._CUDA_MODEL_RUNTIME_RESERVE_BYTES,
+        "__file__": module.__file__,
+    }
+    exec(old_source, namespace)
+    inputs = SimpleNamespace(
+        provider_id="provider",
+        scalar_contract_id="scalar",
+        profile_id=profile,
+        symbols=("O", "H", "H"),
+        solvent="water",
+        device=device,
+        _fp32=fp32,
+        _testing=False,
+        _current_component_hashes=lambda: components,
+    )
+    old_return = namespace["_current_configuration_hash"](inputs)
+
+    def new_sha(payload):
+        new_payloads.append(payload)
+        return "new-return"
+
+    monkeypatch.setattr(module, "_sha", new_sha)
+    monkeypatch.setattr(
+        module, "source_files_sha256", lambda paths: "controlled-source-files"
+    )
+    monkeypatch.setattr(
+        module,
+        "mace_polar_learned_source_embedding_matrix",
+        lambda: np.array([[1.0]]),
+    )
+    new_return = module.mace_polar_torch_configuration_fingerprint(
+        provider_id=inputs.provider_id,
+        scalar_contract_id=inputs.scalar_contract_id,
+        profile_id=inputs.profile_id,
+        symbols=inputs.symbols,
+        solvent=inputs.solvent,
+        device=inputs.device,
+        fp32=inputs._fp32,
+        component_hashes=components,
+        testing=inputs._testing,
+    )
+
+    assert old_payloads == new_payloads
+    assert old_return == "old-return"
+    assert new_return == "new-return"
+
+
 def test_input_contract_keeps_explicit_v3_unchanged():
     command = CommandControl.from_settings(
         [

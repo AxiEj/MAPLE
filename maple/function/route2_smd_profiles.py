@@ -358,7 +358,7 @@ class Route2WorkflowCapability:
     outcome_policy: Literal[
         "task_success", "path_success", "candidate_validation", "fixed_steps",
         "numerical_stationary", "numerical_irc_auto", "exploratory_irc",
-        "single_point_frames", "frequency_quantities",
+        "single_point_frames", "sp_collection", "frequency_quantities",
     ]
     constraints_allowed: bool
     reason: str
@@ -412,12 +412,17 @@ _SP_TRAJECTORY = Route2WorkflowCapability(
     "bounded_execution", "multi", "single_point_frames", True,
     "same_identity_trajectory",
 )
+_SP_COLLECTION = Route2WorkflowCapability(
+    "bounded_execution", "multi", "sp_collection", True,
+    "heterogeneous_serial_collection",
+)
 
 _PURE_TORCH_FP32_V4_CAPABILITIES: Mapping[
     tuple[str, str, str | None], Route2WorkflowCapability
 ] = MappingProxyType({
     ("sp", "sp", None): _OPEN_SINGLE,
     ("sp", "trajectory", None): _SP_TRAJECTORY,
+    ("sp", "collection", None): _SP_COLLECTION,
     **{("opt", method, None): _OPEN_SINGLE for method in ("lbfgs", "sd", "cg", "sdcg")},
     ("opt", "rfo", None): Route2WorkflowCapability(
         "bounded_execution", "single", "task_success", False,
@@ -496,12 +501,11 @@ def route2_workflow_capability_for_params(
         return None
     if task == "sp":
         mode = str(params.get("mode", "single")).strip().lower()
-        if mode not in {"single", "trajectory"}:
+        if mode not in {"single", "trajectory", "collection"}:
             raise ValueError(
-                "V4 SP mode must be 'single' or 'trajectory'; heterogeneous "
-                "collections remain closed."
+                "V4 SP mode must be 'single', 'trajectory', or 'collection'."
             )
-        method = "trajectory" if mode == "trajectory" else "sp"
+        method = mode if mode in {"trajectory", "collection"} else "sp"
     elif task == "md":
         method = params.get("ensemble", "nve")
     elif task == "scan" and str(params.get("mode", "relaxed")).lower() == "rigid":

@@ -34,8 +34,11 @@ execution change is not experimental ionic-solvation accuracy validation.
 
 ## Public input
 
-For the pure Torch provider, omitting `profile` selects the device-appropriate
-v4 profile. This default does not apply to any other implicit-solvent provider.
+For the pure Torch provider, omitting `profile` now selects the
+device-appropriate **v5** profile ([Torch v5](PURE_MACE_POLAR_TORCH_V5.md)).
+V4 stays available through its explicit profile name for archival
+reproduction; its equations, parameters and execution are unchanged. This
+default does not apply to any other implicit-solvent provider.
 
 CPU default:
 

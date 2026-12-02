@@ -139,7 +139,7 @@ def test_set_calculator_v4_validation_accepts_closed_shell_ions(
     )
 
 
-def test_set_calculator_default_torch_v4_validation_accepts_charged(tmp_path):
+def test_set_calculator_default_torch_v5_validation_accepts_charged(tmp_path):
     builder = _builder(
         _charged_atoms("NH4", charge=1),
         profile=None,
@@ -150,7 +150,7 @@ def test_set_calculator_default_torch_v4_validation_accepts_charged(tmp_path):
 
     assert (
         builder.solvation_options["profile"]
-        == PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE
+        == "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v5"
     )
 
 

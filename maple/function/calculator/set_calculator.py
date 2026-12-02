@@ -625,12 +625,23 @@ class SetCalculator:
                     model=requested_name,
                     profile_spec=profile_spec,
                 )
-                torch_v4 = profile_spec.name.endswith('-v4')
+                torch_v5 = profile_spec.name.endswith('-v5')
+                torch_v4 = profile_spec.name.endswith('-v4') or torch_v5
                 torch_dtype = 'float32' if torch_v4 else 'float64'
                 ddpcm_identity = (
                     'torch-dense-l5/n194/tol=100eps(float32)/eta0.1'
                     if torch_v4
                     else 'torch-dense-l15/n1202/tol1e-12/eta0.1'
+                )
+                if torch_v5:
+                    ddpcm_identity += (
+                        '/batched-assembly/guarded-lu-stability-estimate'
+                        '/recompute-pair-chunks'
+                    )
+                cds_identity = (
+                    f'torch-smooth-lebedev2702-w0.3-smd-cds-{torch_dtype}'
+                    if torch_v5
+                    else f'torch-legacy-smd-cds-{torch_dtype}'
                 )
                 reduction_note = (
                     " [INFO] Upstream precision-preserving reductions may use "
@@ -648,7 +659,7 @@ class SetCalculator:
                         f" [INFO] model=macepolm device={calculator.device} "
                         f"dtype={torch_dtype} response=frozen\n",
                         f" [INFO] ddPCM={ddpcm_identity}; "
-                        f"CDS=torch-legacy-smd-cds-{torch_dtype}\n",
+                        f"CDS={cds_identity}\n",
                         reduction_note,
                         f" [INFO] Hessian policy: analytic torch.{torch_dtype} autograd only; "
                         "no coordinate finite differences or legacy fallback.\n",

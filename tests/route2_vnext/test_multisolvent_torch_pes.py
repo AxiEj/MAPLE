@@ -106,13 +106,15 @@ def test_every_catalog_solvent_constructs_strict_fp32_components_on_cpu():
         "hexane",
     ],
 )
+@pytest.mark.parametrize("version", [4, None])
 def test_v4_builder_propagates_catalog_descriptors_without_model_load(
-    monkeypatch, solvent
+    monkeypatch, solvent, version
 ):
     import maple.solvation.continuum.torch_ddpcm as continuum_module
     import maple.solvation.experimental.mace_polar_torch as builder_module
     import maple.solvation.models.mace_polar_fp32 as model_module
     import maple.solvation.nonpolar.legacy_smd_cds as cds_module
+    import maple.solvation.nonpolar.smooth_smd_cds as smooth_cds_module
 
     captured = {}
 
@@ -122,10 +124,17 @@ def test_v4_builder_propagates_catalog_descriptors_without_model_load(
 
     def cds(symbols, selected_solvent, **kwargs):
         captured["cds"] = (tuple(symbols), selected_solvent, kwargs)
+        captured["cds_kind"] = "legacy"
+        return object()
+
+    def smooth_cds(symbols, selected_solvent, **kwargs):
+        captured["cds"] = (tuple(symbols), selected_solvent, kwargs)
+        captured["cds_kind"] = "smooth"
         return object()
 
     monkeypatch.setattr(continuum_module, "TorchDDPCM", continuum)
     monkeypatch.setattr(cds_module, "TorchLegacySMDCDS", cds)
+    monkeypatch.setattr(smooth_cds_module, "TorchSmoothSMDCDS", smooth_cds)
     monkeypatch.setattr(
         model_module,
         "build_official_mace_polar_fp32_adapter",
@@ -133,8 +142,13 @@ def test_v4_builder_propagates_catalog_descriptors_without_model_load(
     )
     monkeypatch.setattr(builder_module, "MACEPolarTorchPES", lambda **kwargs: kwargs)
 
+    profile = (
+        None
+        if version is None
+        else "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v4"
+    )
     result = builder_module.build_smd_mace_polar_torch_pes(
-        SYMBOLS, solvent=solvent, device="cpu"
+        SYMBOLS, solvent=solvent, device="cpu", profile=profile
     )
     specification = SMD_SOLVENTS[solvent]
     _, radii, continuum_kwargs = captured["continuum"]
@@ -148,8 +162,11 @@ def test_v4_builder_propagates_catalog_descriptors_without_model_load(
         solvent,
         {"device": "cpu", "dtype": torch.float32},
     )
+    assert captured["cds_kind"] == ("legacy" if version == 4 else "smooth")
     assert result["solvent"] == solvent
-    assert result["requested_profile"].endswith("torch-cpu-v4")
+    assert result["requested_profile"].endswith(
+        "torch-cpu-v4" if version == 4 else "torch-cpu-v5"
+    )
 
 
 def test_smoke_hvp_selection_is_catalog_bound_and_deterministic():

@@ -41,6 +41,13 @@ def test_v4_devices_share_one_workflow_policy_without_changing_v3():
 
     assert cpu.workflow_policy_id == cuda.workflow_policy_id
     assert cpu.workflow_policy_id == "pure-torch-fp32-v4-workflows-v1"
+    for v5_name in (
+        "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v5",
+        "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cuda-v5",
+    ):
+        assert route2_smd_profile_spec(v5_name).workflow_policy_id == (
+            cpu.workflow_policy_id
+        )
     assert v3.workflow_policy_id is None
     assert v3.experimental_task_allowlist == ("sp", "opt", "freq")
 
@@ -151,7 +158,8 @@ def _v4_input(task_line: str):
 )
 def test_v4_parser_accepts_policy_rows(task_line):
     command = _v4_input(task_line)
-    assert command.params["solv"]["profile"].endswith("-v4")
+    # The default pure-Torch profile is v5, which shares the FP32 workflow policy.
+    assert command.params["solv"]["profile"].endswith("-v5")
 
 
 @pytest.mark.parametrize(
@@ -202,7 +210,7 @@ def test_v4_input_reader_accepts_policy_approved_multi_image_path(tmp_path):
     molecules = InputReader()(str(path))
     assert len(molecules.multiatoms) == 2
     assert all(
-        image.info["_maple_solvation_options"]["profile"].endswith("-v4")
+        image.info["_maple_solvation_options"]["profile"].endswith("-v5")
         for image in molecules.multiatoms
     )
 

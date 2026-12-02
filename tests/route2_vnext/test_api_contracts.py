@@ -32,6 +32,8 @@ from maple.solvation.api import (
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5,
     ExecutionCapability,
     ExecutionStatus,
     ForceComponent,
@@ -74,6 +76,8 @@ INITIAL_SCALAR_IDS = {
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5,
     "route2-operational-macepolar-analytic-gaussian-multipole-"
     "smoothharmonicgalerkin-cpcm-v1",
     OPERATIONAL_MACEPOLAR_SEPARATED_PHI0_SMOOTH_HARMONIC_GALERKIN_CPCM_V1,
@@ -546,13 +550,19 @@ def test_scalar_registry_has_unique_complete_state_bound_entries():
         elif scalar_id in {
             EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4,
             EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4,
+            EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5,
+            EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5,
         }:
+            version = scalar_id.rsplit("-", 1)[1]
             assert entry.enabled is False
             assert entry.admitted_capabilities.enabled_tiers == ()
             assert entry.evidence_artifact_ids == ()
             assert entry.experimental_evidence_artifact_ids == (
-                "route2-pure-macepolar-torch-fp32-v4-engineering-tests",
+                f"route2-pure-macepolar-torch-fp32-{version}-engineering-tests",
             )
+            if version == "v5":
+                assert "smooth" in entry.nonpolar_profile
+                assert "legacy_dareal_analytic_area" in entry.excluded_components
             assert entry.experimental_execution.energy is True
             assert entry.experimental_execution.force is True
             assert entry.experimental_execution.hessian is True

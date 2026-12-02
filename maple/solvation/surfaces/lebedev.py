@@ -15,7 +15,9 @@ import importlib
 
 import numpy as np
 
-SUPPORTED_LEBEDEV_ORDERS = (50, 194, 302, 1202)
+# 2702 serves the smooth accessible-surface quadrature (V5 SMD-CDS); the
+# ddPCM orders are unchanged.
+SUPPORTED_LEBEDEV_ORDERS = (50, 194, 302, 1202, 2702)
 LEBEDEV_GRID_CONTRACT = "lebedev-laikov-ordered-pyscf-2.13.1-ddx-0.8.0-v1"
 
 

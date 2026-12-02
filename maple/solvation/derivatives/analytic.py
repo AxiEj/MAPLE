@@ -78,6 +78,9 @@ _REGISTERED_TORCH_V3_VERIFICATION_EVIDENCE_ID = (
 _REGISTERED_TORCH_V4_VERIFICATION_EVIDENCE_ID = (
     "route2-pure-macepolar-torch-fp32-v4-engineering-tests"
 )
+_REGISTERED_TORCH_V5_VERIFICATION_EVIDENCE_ID = (
+    "route2-pure-macepolar-torch-fp32-v5-engineering-tests"
+)
 _SUPPORTED_COMPUTATION_DTYPES = frozenset({"float32", "float64"})
 
 
@@ -209,7 +212,10 @@ class AnalyticHessianEvaluation:
         registered_torch_v4 = scalar_contract_id.startswith(
             _REGISTERED_TORCH_V3_SCALAR_PREFIX
         ) and scalar_contract_id.endswith("-v4")
-        if (registered_torch_v3 or registered_torch_v4) and any(
+        registered_torch_v5 = scalar_contract_id.startswith(
+            _REGISTERED_TORCH_V3_SCALAR_PREFIX
+        ) and scalar_contract_id.endswith("-v5")
+        if (registered_torch_v3 or registered_torch_v4 or registered_torch_v5) and any(
             value is None
             for value in (provider_id, profile_id, verification_evidence_id)
         ):
@@ -242,6 +248,19 @@ class AnalyticHessianEvaluation:
         if registered_torch_v4 and computation_dtype != "float32":
             raise ValueError(
                 "registered Torch v4 analytic results require float32 computation."
+            )
+        if (
+            registered_torch_v5
+            and verification_evidence_id
+            != _REGISTERED_TORCH_V5_VERIFICATION_EVIDENCE_ID
+        ):
+            raise ValueError(
+                "registered Torch v5 analytic results require the bound FP32 "
+                "engineering verification evidence ID."
+            )
+        if registered_torch_v5 and computation_dtype != "float32":
+            raise ValueError(
+                "registered Torch v5 analytic results require float32 computation."
             )
 
         if not isinstance(self.component_energies_eV, Mapping):
@@ -386,7 +405,10 @@ class AnalyticForceEvaluation:
         registered_v4 = scalar_contract_id.startswith(
             _REGISTERED_TORCH_V3_SCALAR_PREFIX
         ) and scalar_contract_id.endswith("-v4")
-        if (registered_v3 or registered_v4) and any(
+        registered_v5 = scalar_contract_id.startswith(
+            _REGISTERED_TORCH_V3_SCALAR_PREFIX
+        ) and scalar_contract_id.endswith("-v5")
+        if (registered_v3 or registered_v4 or registered_v5) and any(
             value is None
             for value in (provider_id, profile_id, verification_evidence_id)
         ):
@@ -397,9 +419,13 @@ class AnalyticForceEvaluation:
         expected_evidence = (
             _REGISTERED_TORCH_V3_VERIFICATION_EVIDENCE_ID
             if registered_v3
-            else _REGISTERED_TORCH_V4_VERIFICATION_EVIDENCE_ID
+            else (
+                _REGISTERED_TORCH_V5_VERIFICATION_EVIDENCE_ID
+                if registered_v5
+                else _REGISTERED_TORCH_V4_VERIFICATION_EVIDENCE_ID
+            )
         )
-        if (registered_v3 or registered_v4) and (
+        if (registered_v3 or registered_v4 or registered_v5) and (
             verification_evidence_id != expected_evidence
         ):
             raise ValueError(
@@ -413,6 +439,10 @@ class AnalyticForceEvaluation:
         if registered_v4 and computation_dtype != "float32":
             raise ValueError(
                 "registered Torch v4 analytic force results require float32 computation."
+            )
+        if registered_v5 and computation_dtype != "float32":
+            raise ValueError(
+                "registered Torch v5 analytic force results require float32 computation."
             )
 
         if not isinstance(self.component_energies_eV, Mapping):

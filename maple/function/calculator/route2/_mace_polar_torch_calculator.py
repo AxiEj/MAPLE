@@ -19,6 +19,8 @@ from maple.function.route2_smd_profiles import (
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3_PROFILE,
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
     Route2SMDProfileSpec,
     pure_macepolar_allows_charged,
     pure_macepolar_expected_device,
@@ -45,6 +47,16 @@ _TORCH_PROFILE_NAMES = frozenset(
         PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3_PROFILE,
         PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
         PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
+    }
+)
+_SP_COLLECTION_PROFILE_NAMES = frozenset(
+    {
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
     }
 )
 
@@ -657,11 +669,8 @@ class RegisteredSPCollectionCalculatorFactory:
                 "SP collection requires the canonical Torch calculator seed."
             )
         profile = seed.profile_spec
-        if profile.name not in {
-            PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
-            PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
-        }:
-            raise ValueError("SP collection is registered only for Route-2 V4.")
+        if profile.name not in _SP_COLLECTION_PROFILE_NAMES:
+            raise ValueError("SP collection is registered only for Route-2 V4/V5.")
         from maple.solvation.experimental.mace_polar_torch import (
             MACEPolarTorchPES,
             RegisteredMACEPolarTorchPESFactory,

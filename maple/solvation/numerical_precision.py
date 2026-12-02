@@ -79,22 +79,29 @@ def source_charge_tolerance(charges: Any) -> float:
     return max(BASE_SOURCE_CHARGE_TOLERANCE_E, rounding_budget)
 
 
-def hessian_antisymmetry_tolerance(hessian: Any) -> float:
+def hessian_antisymmetry_tolerance(
+    hessian: Any, *, safety_factor: float = NUMERICAL_SAFETY_FACTOR
+) -> float:
     """Engineering symmetry budget, not an accuracy or stability guarantee.
 
     Preserve the absolute FP64 budget (eV/Angstrom squared). For FP32,
-    also allow 100 eps times the largest Hessian component. This accounts
-    for the scale of nested-AD accumulation without symmetrizing the result.
+    also allow ``safety_factor`` eps times the largest Hessian component
+    (100 by default). This accounts for the scale of nested-AD accumulation
+    without symmetrizing the result.  A profile may register a larger factor
+    only with measured evidence that its FP32 error is of that size.
     """
     torch = __import__("torch")
     if hessian.dtype is torch.float64:
         return 1.0e-4
     if hessian.dtype is not torch.float32:
         raise TypeError("Hessian precision must be float32 or float64.")
+    factor = float(safety_factor)
+    if not math.isfinite(factor) or factor < NUMERICAL_SAFETY_FACTOR:
+        raise ValueError("Hessian safety_factor must be finite and at least 100.")
     scale = float(hessian.detach().abs().max().cpu())
     if not math.isfinite(scale):
         raise ValueError("Hessian must be finite.")
-    return max(1.0e-4, NUMERICAL_SAFETY_FACTOR * torch.finfo(hessian.dtype).eps * scale)
+    return max(1.0e-4, factor * torch.finfo(hessian.dtype).eps * scale)
 
 
 __all__ = [

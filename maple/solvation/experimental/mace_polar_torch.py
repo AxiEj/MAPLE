@@ -43,6 +43,54 @@ _MODEL_RUNTIME_RESERVE_BYTES = 2 * 1024**3
 _CUDA_MODEL_RUNTIME_RESERVE_BYTES = 512 * 1024**2
 _CONTRACT_EVIDENCE_ID = "route2-pure-macepolar-torch-analytic-v3-contract-tests"
 
+# Registered profile versions.  v3: FP64/l15/n1202 + DAREAL CDS (historical).
+# v4: FP32/l5/n194 + DAREAL CDS (historical, archival).  v5: the v4 ddPCM
+# equations and parameters with fast execution policies, and SMD-CDS on the
+# smooth Lebedev accessible surface (a distinct scalar identity).
+_TORCH_PROFILE_VERSIONS = ("v3", "v4", "v5")
+_FP32_PROFILE_VERSIONS = frozenset({"v4", "v5"})
+_PROVIDER_IDS = {
+    "v3": _PROVIDER_ID,
+    "v4": "maple.pure-macepolar-frozen-ddpcm-legacy-cds.torch-v4",
+    "v5": "maple.pure-macepolar-frozen-ddpcm-smooth-cds.torch-v5",
+}
+_VERIFICATION_EVIDENCE_IDS = {
+    "v3": _CONTRACT_EVIDENCE_ID,
+    "v4": "route2-pure-macepolar-torch-fp32-v4-engineering-tests",
+    "v5": "route2-pure-macepolar-torch-fp32-v5-engineering-tests",
+}
+# FP32 Hessian antisymmetry factor (budget = max(1e-4, factor*eps*max|H|)).
+# v5: 1000 after the FP32-vs-FP64 Hessian audit of 2026-12-01 (ethanol,
+# paracetamol, ibuprofen): FP32 error 1.5-2.5e-3 eV/A^2, same size as the raw
+# antisymmetry (0.65-2.5e-3); harmonic frequencies within 0.039 cm^-1; FP64
+# 5-72x slower.  v3/v4 keep the historical 100 (v3 is FP64: fixed 1e-4).
+_HESSIAN_SAFETY_FACTORS = {"v3": 100.0, "v4": 100.0, "v5": 1000.0}
+_HISTORICAL_DDPCM_POLICIES = {
+    "operator_assembly": "device-default",
+    "stability_check": "full-spectrum-svd",
+    "memory_policy": "retain",
+}
+_V5_DDPCM_POLICIES = {
+    "operator_assembly": "batched-fp32",
+    "stability_check": "guarded-lu-power-estimate",
+    "memory_policy": "recompute-pair-chunks",
+}
+
+
+def torch_profile_name(kind: str, version: str) -> str:
+    """Return the registered pure-Torch profile name for cpu/cuda and version."""
+
+    if kind not in {"cpu", "cuda"} or version not in _TORCH_PROFILE_VERSIONS:
+        raise ValueError("Unknown pure-Torch profile kind or version.")
+    return f"pure-macepolar-frozen-point-l1-ddpcm-smd-torch-{kind}-{version}"
+
+
+def _torch_profile_version(profile: str, kind: str) -> str:
+    for version in _TORCH_PROFILE_VERSIONS:
+        if profile == torch_profile_name(kind, version):
+            return version
+    raise ValueError("Torch PES profile must match the requested device/version.")
+
 
 class _HVPTensors(NamedTuple):
     """Transient graph data, consumed by one public HVP return and never cached."""
@@ -176,6 +224,7 @@ def mace_polar_torch_configuration_fingerprint(
     *, provider_id: str, scalar_contract_id: str, profile_id: str,
     symbols: tuple[str, ...], solvent: str, device: str, fp32: bool,
     component_hashes: tuple[str, str, str], testing: bool,
+    hessian_safety_factor: float = 100.0,
 ) -> str:
     """Return the sole canonical Torch PES configuration fingerprint."""
     root = Path(__file__).resolve().parents[1]
@@ -193,7 +242,9 @@ def mace_polar_torch_configuration_fingerprint(
         "source_charge_atol_e": _SOURCE_CHARGE_ATOL_E,
         "base_absolute_antisymmetry_budget_eV_per_A2": _HESSIAN_PARITY_BUDGET_EV_A2,
         "hessian_antisymmetry_policy": (
-            "max(1e-4,100eps*maxabsH)" if fp32 else "fixed-1e-4"
+            f"max(1e-4,{hessian_safety_factor:g}eps*maxabsH)"
+            if fp32
+            else "fixed-1e-4"
         ),
         "second_order_continuum_limit_bytes": _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
         "model_runtime_reserve_bytes": _MODEL_RUNTIME_RESERVE_BYTES,
@@ -224,6 +275,7 @@ class MACEPolarTorchPES:
     _builder_token: InitVar[object | None] = None
     requested_profile: InitVar[str | None] = None
     _fp32: bool = field(init=False, repr=False)
+    _version: str = field(init=False, repr=False)
     scalar_contract_id: str = field(init=False)
     profile_id: str = field(init=False)
     provider_id: str = field(init=False, default=_PROVIDER_ID)
@@ -250,15 +302,15 @@ class MACEPolarTorchPES:
             ):
                 raise ValueError(f"Requested Torch PES device {device} is unavailable.")
         kind = "cpu" if device == "cpu" else "cuda"
-        v3 = f"pure-macepolar-frozen-point-l1-ddpcm-smd-torch-{kind}-v3"
-        v4 = f"pure-macepolar-frozen-point-l1-ddpcm-smd-torch-{kind}-v4"
-        selected = v3 if requested_profile is None else requested_profile
-        if selected not in {v3, v4}:
-            raise ValueError(
-                "Torch PES profile must match the requested device/version."
-            )
-        fp32 = selected == v4
+        selected = (
+            torch_profile_name(kind, "v3")
+            if requested_profile is None
+            else requested_profile
+        )
+        version = _torch_profile_version(selected, kind)
+        fp32 = version in _FP32_PROFILE_VERSIONS
         object.__setattr__(self, "_fp32", fp32)
+        object.__setattr__(self, "_version", version)
         symbols = tuple(self.symbols)
         if not symbols or any(not isinstance(symbol, str) for symbol in symbols):
             raise ValueError("Torch PES requires a nonempty ordered symbols tuple.")
@@ -277,6 +329,7 @@ class MACEPolarTorchPES:
                 MACEPolarTorchGraphAdapter,
             )
             from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+            from maple.solvation.nonpolar.smooth_smd_cds import TorchSmoothSMDCDS
 
             from maple.solvation.models.mace_polar_fp32 import MACEPolarFP32Adapter
 
@@ -286,10 +339,21 @@ class MACEPolarTorchPES:
                     MACEPolarFP32Adapter if fp32 else MACEPolarTorchGraphAdapter,
                 )
                 and isinstance(self.continuum, TorchDDPCM)
-                and isinstance(self.solvent_term, TorchLegacySMDCDS)
+                and isinstance(
+                    self.solvent_term,
+                    TorchSmoothSMDCDS if version == "v5" else TorchLegacySMDCDS,
+                )
             ):
                 raise TypeError(
                     "Registered Torch PES requires the exact Torch components."
+                )
+            expected_policies = (
+                _V5_DDPCM_POLICIES if version == "v5" else _HISTORICAL_DDPCM_POLICIES
+            )
+            if self.continuum.execution_policies != expected_policies:
+                raise ValueError(
+                    "Registered Torch PES continuum execution policies do not "
+                    "match the profile."
                 )
         if str(self.model.device) != device or str(self.model.dtype).removeprefix(
             "torch."
@@ -307,15 +371,7 @@ class MACEPolarTorchPES:
                 or self.solvent_term.dtype is not expected_dtype
             ):
                 raise ValueError("Torch PES components must share the profile dtype.")
-            object.__setattr__(
-                self,
-                "provider_id",
-                (
-                    _PROVIDER_ID
-                    if not fp32
-                    else "maple.pure-macepolar-frozen-ddpcm-legacy-cds.torch-v4"
-                ),
-            )
+            object.__setattr__(self, "provider_id", _PROVIDER_IDS[version])
         if testing:
             object.__setattr__(
                 self, "provider_id", "unregistered-engineering-test-torch-pes"
@@ -332,7 +388,7 @@ class MACEPolarTorchPES:
                 f"unregistered-engineering-test-torch-{kind}"
                 if testing
                 else "route2-experimental-pure-macepolar-frozen-point-l1-ddpcm-smd-"
-                f"torch-{kind}-v{4 if fp32 else 3}"
+                f"torch-{kind}-{version}"
             ),
         )
         object.__setattr__(self, "_component_hashes", self._current_component_hashes())
@@ -362,6 +418,7 @@ class MACEPolarTorchPES:
             fp32=self._fp32,
             component_hashes=self._current_component_hashes(),
             testing=self._testing,
+            hessian_safety_factor=_HESSIAN_SAFETY_FACTORS[self._version],
         )
 
     def configuration_sha256(self) -> str:
@@ -516,11 +573,7 @@ class MACEPolarTorchPES:
             },
             provider_id=self.provider_id,
             profile_id=self.profile_id,
-            verification_evidence_id=(
-                "route2-pure-macepolar-torch-fp32-v4-engineering-tests"
-                if self._fp32
-                else _CONTRACT_EVIDENCE_ID
-            ),
+            verification_evidence_id=_VERIFICATION_EVIDENCE_IDS[self._version],
             computation_dtype="float32" if self._fp32 else "float64",
         )
 
@@ -651,7 +704,10 @@ class MACEPolarTorchPES:
                 hessian_antisymmetry_tolerance,
             )
 
-            symmetry_budget = hessian_antisymmetry_tolerance(hessian)
+            safety_factor = _HESSIAN_SAFETY_FACTORS[self._version]
+            symmetry_budget = hessian_antisymmetry_tolerance(
+                hessian, safety_factor=safety_factor
+            )
             if raw_asymmetry > symmetry_budget:
                 raise RuntimeError(
                     f"Raw Torch Hessian antisymmetry {raw_asymmetry:.3e} exceeds "
@@ -661,6 +717,11 @@ class MACEPolarTorchPES:
                 "coordinate_finite_differences": False,
                 "raw_hessian_antisymmetry_eV_per_A2": raw_asymmetry,
                 "hessian_antisymmetry_budget_eV_per_A2": symmetry_budget,
+                "hessian_antisymmetry_policy": (
+                    f"max(1e-4,{safety_factor:g}eps*maxabsH)"
+                    if self._fp32
+                    else "fixed-1e-4"
+                ),
                 "component_configuration_sha256": dict(
                     zip(("model", "ddpcm", "cds"), self._component_hashes)
                 ),
@@ -697,11 +758,7 @@ class MACEPolarTorchPES:
                 diagnostics=diagnostics,
                 provider_id=self.provider_id,
                 profile_id=self.profile_id,
-                verification_evidence_id=(
-                    "route2-pure-macepolar-torch-fp32-v4-engineering-tests"
-                    if self._fp32
-                    else _CONTRACT_EVIDENCE_ID
-                ),
+                verification_evidence_id=_VERIFICATION_EVIDENCE_IDS[self._version],
             )
 
 
@@ -755,6 +812,39 @@ def _build_registered_collection_components(
     from maple.solvation.nonpolar.legacy_smd_cds import LegacySMDCDSConfig
 
     specification = route2_solvent_spec(record.solvent)
+    version = _torch_profile_version(
+        record.profile_id, "cpu" if record.device == "cpu" else "cuda"
+    )
+    if version == "v5":
+        from maple.solvation.nonpolar.smooth_smd_cds import (
+            SmoothSMDCDSConfig,
+            TorchSmoothSMDCDS,
+        )
+
+        if not isinstance(record.cds_config, SmoothSMDCDSConfig):
+            raise TypeError("Registered CDS configuration has an invalid type.")
+        continuum = TorchDDPCM(
+            symbols,
+            smd_coulomb_radii(symbols, solvent=specification.name),
+            dielectric=specification.descriptors.dielectric,
+            lmax=record.continuum_lmax,
+            n_lebedev=record.continuum_n_lebedev,
+            eta=record.continuum_eta,
+            dtype=torch.float32,
+            device=record.device,
+            max_dense_bytes=record.continuum_max_dense_bytes,
+            solve_residual_tolerance=record.continuum_solve_residual_tolerance,
+            topology_margin=record.continuum_topology_margin,
+            **_V5_DDPCM_POLICIES,
+        )
+        cds = TorchSmoothSMDCDS(
+            symbols,
+            specification.name,
+            device=record.device,
+            dtype=torch.float32,
+            config=record.cds_config,
+        )
+        return continuum, cds
     if not isinstance(record.cds_config, LegacySMDCDSConfig):
         raise TypeError("Registered CDS configuration has an invalid type.")
     continuum = TorchDDPCM(
@@ -835,7 +925,7 @@ class RegisteredMACEPolarTorchPESFactory:
 
         if type(seed) is not MACEPolarTorchPES or seed._testing or not seed._fp32:
             raise ValueError(
-                "SP collection requires a registered production V4 seed PES."
+                "SP collection requires a registered production FP32 (V4/V5) seed PES."
             )
         adapter = seed.model
         if (
@@ -846,12 +936,29 @@ class RegisteredMACEPolarTorchPESFactory:
             raise ValueError(
                 "SP collection seed lacks the sealed official FP32 adapter."
             )
+        from maple.solvation.nonpolar.smooth_smd_cds import (
+            SmoothSMDCDSConfig,
+            TorchSmoothSMDCDS,
+        )
+
         continuum = seed.continuum
         cds = seed.solvent_term
-        if type(continuum) is not TorchDDPCM or type(cds) is not TorchLegacySMDCDS:
+        v5 = (
+            _torch_profile_version(
+                seed.profile_id, "cpu" if seed.device == "cpu" else "cuda"
+            )
+            == "v5"
+        )
+        if type(continuum) is not TorchDDPCM or type(cds) is not (
+            TorchSmoothSMDCDS if v5 else TorchLegacySMDCDS
+        ):
             raise TypeError(
                 "SP collection seed components are not registered Torch components."
             )
+        if continuum.execution_policies != (
+            _V5_DDPCM_POLICIES if v5 else _HISTORICAL_DDPCM_POLICIES
+        ):
+            raise ValueError("SP collection seed ddPCM execution policies drifted.")
         specification = route2_solvent_spec(seed.solvent)
         registered_settings = {
             "lmax": 5,
@@ -881,8 +988,8 @@ class RegisteredMACEPolarTorchPESFactory:
             continuum.radii_angstrom, expected_radii
         ):
             raise ValueError("SP collection seed ddPCM settings drifted from V4.")
-        if cds.config != LegacySMDCDSConfig():
-            raise ValueError("SP collection seed CDS settings drifted from V4.")
+        if cds.config != (SmoothSMDCDSConfig() if v5 else LegacySMDCDSConfig()):
+            raise ValueError("SP collection seed CDS settings drifted from its profile.")
         model_configuration = adapter.configuration_sha256()
         checkpoint = adapter.metadata().get("checkpoint_sha256")
         if not isinstance(checkpoint, str) or len(checkpoint) != 64 or any(
@@ -958,6 +1065,7 @@ class RegisteredMACEPolarTorchPESFactory:
     def expected_configuration(self, symbols) -> ExpectedPESConfiguration:
         from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
         from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+        from maple.solvation.nonpolar.smooth_smd_cds import TorchSmoothSMDCDS
 
         self._validate_live_adapter()
         symbols = tuple(symbols)
@@ -965,7 +1073,7 @@ class RegisteredMACEPolarTorchPESFactory:
             symbols, self.record
         )
         if not isinstance(continuum, TorchDDPCM) or not isinstance(
-            cds, TorchLegacySMDCDS
+            cds, (TorchLegacySMDCDS, TorchSmoothSMDCDS)
         ):
             raise TypeError("Registered collection components have invalid types.")
         ddpcm_hash = continuum.configuration_sha256()
@@ -984,8 +1092,57 @@ class RegisteredMACEPolarTorchPESFactory:
                 cds_hash,
             ),
             testing=False,
+            hessian_safety_factor=_HESSIAN_SAFETY_FACTORS[
+                _torch_profile_version(
+                    self.record.profile_id,
+                    "cpu" if self.record.device == "cpu" else "cuda",
+                )
+            ],
         )
         return ExpectedPESConfiguration(ddpcm_hash, cds_hash, pes_hash)
+
+
+def build_registered_torch_components(
+    symbols, *, solvent: str, device: str, version: str
+) -> tuple[object, object]:
+    """Build the registered ddPCM and CDS components of one profile version.
+
+    This is the single construction rule for registered profiles; the SP
+    collection factory reuses it for each child.  Constructing the continuum
+    first rejects the dense resource/domain limit before any checkpoint load.
+    """
+    import torch
+
+    from maple.function.calculator.extra_correction.implicit.smd_cds import (
+        smd_coulomb_radii,
+    )
+    from maple.function.route2_solvents import route2_solvent_spec
+    from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
+    from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+    from maple.solvation.nonpolar.smooth_smd_cds import TorchSmoothSMDCDS
+
+    if version not in _TORCH_PROFILE_VERSIONS:
+        raise ValueError(f"Unknown pure-Torch profile version {version!r}.")
+    specification = route2_solvent_spec(solvent)
+    fp32 = version in _FP32_PROFILE_VERSIONS
+    if not fp32 and specification.name not in {"water", "hexane"}:
+        raise ValueError("Historical Torch v3 supports water and hexane only.")
+    dtype = torch.float32 if fp32 else torch.float64
+    symbols = tuple(symbols)
+    policies = _V5_DDPCM_POLICIES if version == "v5" else _HISTORICAL_DDPCM_POLICIES
+    continuum = TorchDDPCM(
+        symbols,
+        smd_coulomb_radii(symbols, solvent=specification.name),
+        dielectric=specification.descriptors.dielectric,
+        lmax=5 if fp32 else 15,
+        n_lebedev=194 if fp32 else 1202,
+        dtype=dtype,
+        device=device,
+        **policies,
+    )
+    cds_type = TorchSmoothSMDCDS if version == "v5" else TorchLegacySMDCDS
+    cds = cds_type(symbols, specification.name, device=device, dtype=dtype)
+    return continuum, cds
 
 
 def build_smd_mace_polar_torch_pes(
@@ -996,18 +1153,12 @@ def build_smd_mace_polar_torch_pes(
     checkpoint_path=None,
     profile: str | None = None,
 ) -> MACEPolarTorchPES:
-    """Build default FP32/5/194 v4, or an explicitly selected historical v3."""
-    import torch
+    """Build the default FP32 v5 profile, or an explicitly selected v4/v3."""
 
     _require_graph_inspection_api()
-    from maple.function.calculator.extra_correction.implicit.smd_cds import (
-        smd_coulomb_radii,
-    )
     from maple.function.route2_solvents import route2_solvent_spec
-    from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
     from maple.solvation.models.mace_polar import build_official_mace_polar_1_m_adapter
     from maple.solvation.models.mace_polar_torch import MACEPolarTorchGraphAdapter
-    from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
 
     specification = route2_solvent_spec(solvent)
     normalized_device = "cuda:0" if device == "cuda" else str(device)
@@ -1016,30 +1167,14 @@ def build_smd_mace_polar_torch_pes(
 
         prepare_cuda_execution()
     kind = "cpu" if normalized_device == "cpu" else "cuda"
-    v3 = f"pure-macepolar-frozen-point-l1-ddpcm-smd-torch-{kind}-v3"
-    v4 = f"pure-macepolar-frozen-point-l1-ddpcm-smd-torch-{kind}-v4"
-    selected = v4 if profile is None else profile
-    if selected not in {v3, v4}:
-        raise ValueError("Torch PES profile must match the requested device/version.")
-    fp32 = selected == v4
-    if not fp32 and specification.name not in {"water", "hexane"}:
-        raise ValueError("Historical Torch v3 supports water and hexane only.")
-    dtype = torch.float32 if fp32 else torch.float64
+    selected = torch_profile_name(kind, "v5") if profile is None else profile
+    version = _torch_profile_version(selected, kind)
     symbols = tuple(symbols)
     # Reject the dense resource/domain limit before loading the large checkpoint.
-    continuum = TorchDDPCM(
-        symbols,
-        smd_coulomb_radii(symbols, solvent=specification.name),
-        dielectric=specification.descriptors.dielectric,
-        lmax=5 if fp32 else 15,
-        n_lebedev=194 if fp32 else 1202,
-        dtype=dtype,
-        device=normalized_device,
+    continuum, cds = build_registered_torch_components(
+        symbols, solvent=specification.name, device=normalized_device, version=version
     )
-    cds = TorchLegacySMDCDS(
-        symbols, specification.name, device=normalized_device, dtype=dtype
-    )
-    if fp32:
+    if version in _FP32_PROFILE_VERSIONS:
         from maple.solvation.models.mace_polar_fp32 import (
             build_official_mace_polar_fp32_adapter,
         )
@@ -1069,6 +1204,8 @@ __all__ = [
     "MACEPolarTorchPES",
     "MACEPolarTorchPESSeedRecipe",
     "RegisteredMACEPolarTorchPESFactory",
+    "build_registered_torch_components",
     "build_smd_mace_polar_torch_pes",
     "mace_polar_torch_configuration_fingerprint",
+    "torch_profile_name",
 ]

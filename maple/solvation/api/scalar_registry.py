@@ -37,11 +37,20 @@ EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4 = (
 EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4 = (
     "route2-experimental-pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cuda-v4"
 )
+EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5 = (
+    "route2-experimental-pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v5"
+)
+EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5 = (
+    "route2-experimental-pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cuda-v5"
+)
 PURE_MACEPOLAR_TORCH_ANALYTIC_V3_CONTRACT_EVIDENCE_ID = (
     "route2-pure-macepolar-torch-analytic-v3-contract-tests"
 )
 PURE_MACEPOLAR_TORCH_FP32_V4_ENGINEERING_EVIDENCE_ID = (
     "route2-pure-macepolar-torch-fp32-v4-engineering-tests"
+)
+PURE_MACEPOLAR_TORCH_FP32_V5_ENGINEERING_EVIDENCE_ID = (
+    "route2-pure-macepolar-torch-fp32-v5-engineering-tests"
 )
 PURE_MACEPOLAR_POINT_L1_MNSOL505_DEVELOPMENT_EVIDENCE_ID = (
     "route2-pure-macepolar-point-l1-mnsol505-development-evidence-v1"
@@ -438,6 +447,79 @@ def _pure_torch_fp32_analytic_scalar(scalar_id: str) -> ScalarDefinition:
         enabled=False,
     )
 
+
+def _pure_torch_fp32_smooth_cds_scalar(scalar_id: str) -> ScalarDefinition:
+    """Return one device-specific v5 FP32 callable identity without admission.
+
+    v5 keeps the v4 ddPCM equations and parameters (FP32, lmax 5, Lebedev 194)
+    with execution-only policies, and replaces the analytic DAREAL area in
+    SMD-CDS by the smooth Lebedev accessible surface; it is a distinct scalar.
+    """
+
+    return ScalarDefinition(
+        scalar_id=scalar_id,
+        exact_formula=(
+            "E(R)=E_vac^MACE-POLAR(R)+G_ddPCM[R,c0(R)]+G_SMD-CDS^smooth(R); "
+            "c0(R)=M_MACE-POLAR(R,u=0); G_SMD-CDS^smooth=0.001*sum_k "
+            "A_k^smooth(R)(sigma_k(R)+sigma^M) kcal/mol with "
+            "A_k^smooth=R_k^2 sum_p w_p prod_j h((|r_k+R_k u_p-r_j|-R_j)/w+1/2), "
+            "Lebedev 2702, w=0.3 A, h the C2 quintic step"
+        ),
+        implementation_entry_point=(
+            "maple.solvation.experimental.mace_polar_torch:"
+            "build_smd_mace_polar_torch_pes"
+        ),
+        included_components=(
+            "macepolar_zero_field_vacuum_energy_torch_float32",
+            "ddpcm_point_l1_half_coupling_electrostatic_torch_float32_l5_n194",
+            "smooth_lebedev_smd_cds_torch_float32",
+        ),
+        excluded_components=(
+            "mace_mdp_permanent_source",
+            "field_conditioned_macepolar_energy_difference",
+            "mutual_ml_continuum_fixed_point",
+            "periodic_stress",
+            "coordinate_finite_difference",
+            "pyddx_live_evaluation",
+            "pyscf_live_cds_evaluation",
+            "legacy_dareal_analytic_area",
+            "common_variational_functional",
+        ),
+        source_representation=(
+            "coordinate-connected zero-field MACE-POLAR l<=1 learned block in "
+            "[q,y,z,x] order with the unused second radial block fixed to zero"
+        ),
+        field_convention=(
+            "ddPCM point-multipole energy cotangent embedded in the registered "
+            "MACE-POLAR radial-GTO field-dual space under its Q pairing"
+        ),
+        continuum_profile=(
+            "torch-dense-ddpcm-float32-l5-n194-eta0p1-"
+            "precision-scaled-residual-batched-guarded-lu-estimate-"
+            "recompute-pair-chunks-v5"
+        ),
+        cavity_profile="torch-ddpcm-union-of-spheres-exposed-lebedev194-v4",
+        nonpolar_profile="torch-smooth-lebedev2702-w0p3-smd-cds-float32-v5",
+        state_equation_id=PURE_MACEPOLAR_FROZEN_SOURCE_STATE_EQUATION_ID,
+        derivative_route=(
+            "torch.float32 autograd of the single connected total-energy graph; "
+            "analytic force, HVP, and Cartesian Hessian; no coordinate finite "
+            "difference or legacy-kernel fallback"
+        ),
+        experimental_execution=ExecutionStatus(
+            energy=True,
+            force=True,
+            hessian_vector_product=True,
+            hessian=True,
+        ),
+        experimental_evidence_artifact_ids=(
+            PURE_MACEPOLAR_TORCH_FP32_V5_ENGINEERING_EVIDENCE_ID,
+        ),
+        admitted_capabilities=CapabilityStatus(),
+        evidence_artifact_ids=(),
+        enabled=False,
+    )
+
 _SCALAR_ENTRIES = (
     ScalarDefinition(
         scalar_id=EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_V1,
@@ -518,6 +600,12 @@ _SCALAR_ENTRIES = (
     ),
     _pure_torch_fp32_analytic_scalar(
         EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4
+    ),
+    _pure_torch_fp32_smooth_cds_scalar(
+        EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5
+    ),
+    _pure_torch_fp32_smooth_cds_scalar(
+        EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5
     ),
     ScalarDefinition(
         scalar_id=OPERATIONAL_CPCM_ELECTROSTATIC_V1,
@@ -1136,8 +1224,11 @@ __all__ = [
     "EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3",
     "EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4",
     "EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4",
+    "EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5",
+    "EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5",
     "PURE_MACEPOLAR_TORCH_ANALYTIC_V3_CONTRACT_EVIDENCE_ID",
     "PURE_MACEPOLAR_TORCH_FP32_V4_ENGINEERING_EVIDENCE_ID",
+    "PURE_MACEPOLAR_TORCH_FP32_V5_ENGINEERING_EVIDENCE_ID",
     "PURE_MACEPOLAR_POINT_L1_MNSOL505_DEVELOPMENT_EVIDENCE_ID",
     "EXPERIMENTAL_MACE_MDP_POLAR_HYBRID_PCMSOLVER_ELECTROSTATIC_V1",
     "EXPERIMENTAL_MACE_MDP_POLAR_HYBRID_SMOOTH_HARMONIC_GALERKIN_ELECTROSTATIC_V1",

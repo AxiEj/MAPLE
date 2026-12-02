@@ -10,6 +10,7 @@ buffers from ``torch.get_default_dtype()``.
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import importlib.metadata
 import json
@@ -49,7 +50,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def _implementation_sha256() -> str:
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    from maple.solvation.coupling.operator import file_sha256_stat_cached
+
+    return file_sha256_stat_cached(Path(__file__))
 
 
 def _require_process_float32(boundary: str) -> None:
@@ -63,10 +66,17 @@ def _require_process_float32(boundary: str) -> None:
         )
 
 
+@functools.lru_cache(maxsize=None)
+def _distribution_version(name: str) -> str:
+    # Installed-distribution metadata is read once per process; the imported
+    # code that actually runs cannot change version without a restart.
+    return importlib.metadata.version(name)
+
+
 def _verify_runtime() -> dict[str, str]:
     contract = OFFICIAL_MACE_POLAR_1_M_CONTRACT
-    mace_version = importlib.metadata.version("mace-torch")
-    graph_version = importlib.metadata.version("graph-longrange")
+    mace_version = _distribution_version("mace-torch")
+    graph_version = _distribution_version("graph-longrange")
     if mace_version != contract.mace_torch_version:
         raise RuntimeError(
             f"FP32 MACE-POLAR requires mace-torch=={contract.mace_torch_version}; "
@@ -84,7 +94,9 @@ def _verify_runtime() -> dict[str, str]:
     )
     if not source.is_file():
         raise RuntimeError("graph-longrange realspace source is unavailable.")
-    source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    from maple.solvation.coupling.operator import file_sha256_stat_cached
+
+    source_sha256 = file_sha256_stat_cached(source)
     if source_sha256 != _GRAPH_LONGRANGE_REALSPACE_SHA256:
         raise RuntimeError("graph-longrange realspace source bytes drifted.")
     return {

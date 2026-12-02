@@ -26,6 +26,8 @@ from maple.solvation.api.scalar_registry import (
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5,
 )
 
 from .route2_energy_ledger import (
@@ -94,7 +96,24 @@ PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE = (
 PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE = (
     "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cuda-v4"
 )
+PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE = (
+    "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cpu-v5"
+)
+PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE = (
+    "pure-macepolar-frozen-point-l1-ddpcm-smd-torch-cuda-v5"
+)
+# The FP32 task/outcome policy.  Its historical name says v4; v5 has the same
+# FP32 analytic E/F/HVP/H derivative structure and is admitted to the same
+# task matrix, so both profile families share this policy.
 PURE_TORCH_FP32_V4_WORKFLOW_POLICY = "pure-torch-fp32-v4-workflows-v1"
+_PURE_TORCH_FP32_WORKFLOW_PROFILES = frozenset(
+    {
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
+    }
+)
 
 _PURE_MACEPOLAR_EXPECTED_DEVICE = {
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_WORKFLOW_PROFILE: "cpu",
@@ -104,13 +123,10 @@ _PURE_MACEPOLAR_EXPECTED_DEVICE = {
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3_PROFILE: "cuda",
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE: "cpu",
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE: "cuda",
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE: "cpu",
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE: "cuda",
 }
-_PURE_MACEPOLAR_CHARGED_PROFILES = frozenset(
-    {
-        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
-        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
-    }
-)
+_PURE_MACEPOLAR_CHARGED_PROFILES = _PURE_TORCH_FP32_WORKFLOW_PROFILES
 DDCOSMO_MULTISOLVENT_SMD_PROFILE = (
     "smd-ddcosmo-l15-n1202-multisolv-v1"
 )
@@ -290,11 +306,20 @@ class Route2SMDProfileSpec:
                     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4,
                 PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE:
                     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4,
+                PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE:
+                    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5,
+                PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE:
+                    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5,
             }.get(self.name)
+            expected_nonpolar = (
+                "torch-smooth-smd-cds"
+                if self.name.endswith("-v5")
+                else "torch-legacy-smd-cds"
+            )
             if (
                 self.provider != "torch"
                 or self.electrostatics_model != "ddpcm"
-                or self.nonpolar_model != "torch-legacy-smd-cds"
+                or self.nonpolar_model != expected_nonpolar
                 or expected_scalar is None
                 or self.scalar_contract_id != expected_scalar
                 or self.allowed_response_modes != ("frozen",)
@@ -307,11 +332,10 @@ class Route2SMDProfileSpec:
         if self.workflow_policy_id is not None:
             if self.workflow_policy_id != PURE_TORCH_FP32_V4_WORKFLOW_POLICY:
                 raise ValueError("Unsupported Route-2 workflow policy.")
-            if self.name not in {
-                PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
-                PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
-            }:
-                raise ValueError("The FP32 V4 workflow policy requires a V4 profile.")
+            if self.name not in _PURE_TORCH_FP32_WORKFLOW_PROFILES:
+                raise ValueError(
+                    "The FP32 workflow policy requires a registered V4/V5 profile."
+                )
         if self.mace_geometry_frame_policy not in {
             "laboratory-v1",
             "jgp94-d2-canonical-v1",
@@ -919,6 +943,66 @@ _PROFILE_SPECS = {
             "ddpcm-l5-n194-plus-legacy-smd-cds-v4"
         ),
     ),
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE: Route2SMDProfileSpec(
+        name=PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+        provider="torch",
+        cavity="canonical-smd",
+        mace_long_range_evaluator=MACEPOL_MOLECULAR_REALSPACE_PROFILE,
+        electrostatics_model="ddpcm",
+        solute_source="point-multipole-l1",
+        reaction_field_projector="local-jet",
+        model_field_gauge="continuum-zero-at-infinity",
+        nonpolar_model="torch-smooth-smd-cds",
+        dielectric_policy="pyscf-smd-2.13.1",
+        coulomb_radii_policy="pyscf-smd-2.13.1",
+        supported_solvents=_TORCH_V4_SOLVENTS,
+        electrostatic_energy_ledger=PCM_HALF_COUPLING_ONLY_V1,
+        default_eligible=True,
+        execution_route="pure-torch-analytic-total-pes",
+        scalar_contract_id=(
+            EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5
+        ),
+        allowed_response_modes=("frozen",),
+        experimental_task_allowlist=("sp", "opt", "freq", "ts", "scan", "irc", "md"),
+        workflow_policy_id=PURE_TORCH_FP32_V4_WORKFLOW_POLICY,
+        electronic_profile_binding=(
+            "official-mace-polar-1-m/float32/cpu/zero-field-radial-gto-source/v1"
+        ),
+        electronic_energy_semantics=(
+            "single-graph-torch-float32-zero-field-vacuum-plus-frozen-source-"
+            "ddpcm-l5-n194-plus-smooth-lebedev2702-w0p3-smd-cds-v5"
+        ),
+    ),
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE: Route2SMDProfileSpec(
+        name=PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
+        provider="torch",
+        cavity="canonical-smd",
+        mace_long_range_evaluator=MACEPOL_MOLECULAR_REALSPACE_PROFILE,
+        electrostatics_model="ddpcm",
+        solute_source="point-multipole-l1",
+        reaction_field_projector="local-jet",
+        model_field_gauge="continuum-zero-at-infinity",
+        nonpolar_model="torch-smooth-smd-cds",
+        dielectric_policy="pyscf-smd-2.13.1",
+        coulomb_radii_policy="pyscf-smd-2.13.1",
+        supported_solvents=_TORCH_V4_SOLVENTS,
+        electrostatic_energy_ledger=PCM_HALF_COUPLING_ONLY_V1,
+        default_eligible=True,
+        execution_route="pure-torch-analytic-total-pes",
+        scalar_contract_id=(
+            EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5
+        ),
+        allowed_response_modes=("frozen",),
+        experimental_task_allowlist=("sp", "opt", "freq", "ts", "scan", "irc", "md"),
+        workflow_policy_id=PURE_TORCH_FP32_V4_WORKFLOW_POLICY,
+        electronic_profile_binding=(
+            "official-mace-polar-1-m/float32/cuda/zero-field-radial-gto-source/v1"
+        ),
+        electronic_energy_semantics=(
+            "single-graph-torch-float32-zero-field-vacuum-plus-frozen-source-"
+            "ddpcm-l5-n194-plus-smooth-lebedev2702-w0p3-smd-cds-v5"
+        ),
+    ),
     DDCOSMO_MULTISOLVENT_SMD_PROFILE: Route2SMDProfileSpec(
         name=DDCOSMO_MULTISOLVENT_SMD_PROFILE,
         provider="pyddx",
@@ -1127,12 +1211,12 @@ def resolve_route2_smd_profile(
         raise ValueError("Route 2 SMD requires an explicit versioned profile.")
     normalized_device = str(device).strip().lower()
     if normalized_device == "cpu":
-        return PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE
+        return PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE
     if normalized_device == "cuda" or (
         normalized_device.startswith("cuda:")
         and normalized_device[5:].isdigit()
     ):
-        return PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE
+        return PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE
     raise ValueError(
         "The default pure-Torch Route 2 profile requires device=cpu, cuda, or cuda:N."
     )
@@ -1269,6 +1353,8 @@ __all__ = [
     "PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3_PROFILE",
     "PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE",
     "PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE",
+    "PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE",
+    "PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE",
     "PURE_TORCH_FP32_V4_WORKFLOW_POLICY",
     "FrequencyMethodRequest",
     "normalize_frequency_method_request",

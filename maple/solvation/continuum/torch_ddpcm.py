@@ -11,6 +11,7 @@ an optional test oracle only and is never called by this module.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import functools
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
@@ -55,6 +56,33 @@ _UNUSED_SOURCE_INDICES = (1, 5, 6, 7)
 _LEARNED_SOURCE_INDICES = (0, 2, 3, 4)
 _CUDA_PAIR_CHUNK_SIZE = 128
 
+# Operator assembly policies.  ``device-default`` is the historical dispatch
+# (CUDA-FP32 bounded pair batches, every other device/dtype the reference pair
+# loop).  ``batched-fp32`` applies the same bounded pair batches on every device
+# for float32; the operator algebra is unchanged and differences are float32
+# summation-order rounding only.
+_OPERATOR_ASSEMBLY_POLICIES = frozenset({"device-default", "batched-fp32"})
+
+# Matrix stability policies.  ``full-spectrum-svd`` is the historical exact
+# singular spectrum.  ``guarded-lu-power-estimate`` estimates the two extreme
+# singular values in O(n^2) work per iteration and defers to the exact spectrum
+# inside a guard band (see ``_assess_matrix_stability_estimated``).
+_STABILITY_CHECK_POLICIES = frozenset(
+    {"full-spectrum-svd", "guarded-lu-power-estimate"}
+)
+_STABILITY_ESTIMATE_ITERATIONS = 12
+# Elements per (pairs x Lebedev x basis) intermediate in one recomputed chunk.
+_RECOMPUTE_PAIR_CHUNK_ELEMENTS = 4_194_304
+_STABILITY_ESTIMATE_GUARD = 10.0
+_STABILITY_ESTIMATE_SEED = 20261126
+
+# Reverse-mode memory policies.  ``retain`` keeps every assembly intermediate
+# for autograd (historical).  ``recompute-pair-chunks`` checkpoints each bounded
+# pair chunk of the batched assembly, so its harmonic intermediates are rebuilt
+# during the reverse pass instead of being stored.  Values and derivatives are
+# the same computation; only the retained-graph memory changes.
+_MEMORY_POLICIES = frozenset({"retain", "recompute-pair-chunks"})
+
 
 def _sha(payload: object) -> str:
     return hashlib.sha256(
@@ -69,6 +97,7 @@ def _immutable_float64(values: object, shape: tuple[int, ...]) -> np.ndarray:
     return np.frombuffer(contiguous.tobytes(order="C"), dtype=np.float64).reshape(shape)
 
 
+@functools.lru_cache(maxsize=1)
 def _runtime_versions() -> tuple[tuple[str, str], ...]:
     result = []
     for distribution in ("ase", "numpy", "pyscf", "torch"):
@@ -113,6 +142,8 @@ def _dense_resource_estimate(
     limit_bytes: int,
     derivative_order: int,
     scalar_bytes: int = 8,
+    *,
+    memory_policy: str = "retain",
 ) -> DenseResourceEstimate:
     basis = atom_count * (lmax + 1) ** 2
     matrix_bytes = scalar_bytes * basis * basis
@@ -120,11 +151,37 @@ def _dense_resource_estimate(
     # factor 12 is calibrated conservatively against measured float64 CPU and
     # CUDA energy+gradient peaks; it is deliberately separate from process
     # baseline memory and from a caller's full-Hessian row retention.
-    first_order_peak = (
+    retained_first_order_peak = (
         16 * matrix_bytes + 12 * scalar_bytes * atom_count * n_lebedev * (basis + 32)
     )
+    if memory_policy == "retain":
+        first_order_peak = retained_first_order_peak
+        second_order_peak = 4 * first_order_peak
+    elif memory_policy == "recompute-pair-chunks":
+        # Checkpointed pair chunks keep only per-pair geometry scalars between
+        # the passes; one bounded chunk of harmonic intermediates is live while
+        # it is (re)computed.  A second reverse pass under create_graph retains
+        # the recomputed graph, so its envelope follows the retained first-order
+        # estimate.  Measured CUDA-FP32 lmax5/n194 peaks for 20-68 atoms
+        # (2026-11-26): first order 129-346 MiB against these 264-770 MiB
+        # envelopes; second order 0.26-2.76 GiB against 0.32-3.64 GiB.
+        per_atom_basis = (lmax + 1) ** 2
+        chunk_pairs = max(
+            1,
+            min(
+                _RECOMPUTE_PAIR_CHUNK_ELEMENTS // (n_lebedev * per_atom_basis),
+                atom_count * (atom_count - 1),
+            ),
+        )
+        first_order_peak = (
+            16 * matrix_bytes
+            + 12 * scalar_bytes * atom_count * atom_count * n_lebedev
+            + 12 * scalar_bytes * chunk_pairs * n_lebedev * (per_atom_basis + 32)
+        )
+        second_order_peak = 2 * retained_first_order_peak
+    else:
+        raise ValueError(f"Unsupported TorchDDPCM memory policy {memory_policy!r}.")
     forward_peak = max(matrix_bytes * 8, (first_order_peak + 1) // 2)
-    second_order_peak = 4 * first_order_peak
     selected = (forward_peak, first_order_peak, second_order_peak)[derivative_order]
     return DenseResourceEstimate(
         atom_count=atom_count,
@@ -178,6 +235,11 @@ class MatrixStabilityDiagnostics:
     rank_tolerance: float
     maximum_singular_value: float
     minimum_singular_value: float
+    # ``full-spectrum-svd``: exact singular values.  ``guarded-lu-power-
+    # estimate-v1``: power/inverse-iteration estimates that cleared both
+    # thresholds by the guard factor; the extreme singular values reported are
+    # then estimates, and ``numerical_rank`` is the guarded full-rank decision.
+    assessment: str = "full-spectrum-svd"
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,14 +277,18 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         "_eta",
         "_grid_directions",
         "_grid_sha256",
+        "_grid_tensors",
         "_grid_weights",
         "_lmax",
         "_max_dense_bytes",
+        "_memory_policy",
         "_n_lebedev",
         "_numerical_policy",
+        "_operator_assembly",
         "_provenance_sha256",
         "_radii_angstrom",
         "_solve_residual_tolerance",
+        "_stability_check",
         "_symbols",
         "_topology_margin",
     )
@@ -244,11 +310,42 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         max_dense_bytes: int = 1_000_000_000,
         solve_residual_tolerance: float | None = None,
         topology_margin: float | None = None,
+        operator_assembly: str = "device-default",
+        stability_check: str = "full-spectrum-svd",
+        memory_policy: str = "retain",
     ) -> None:
         torch = __import__("torch")
         dtype = torch.float32 if dtype is None else dtype
         if dtype not in (torch.float32, torch.float64):
             raise TypeError("TorchDDPCM supports only torch.float32 and torch.float64.")
+        if operator_assembly not in _OPERATOR_ASSEMBLY_POLICIES:
+            raise ValueError(
+                "operator_assembly must be one of "
+                f"{sorted(_OPERATOR_ASSEMBLY_POLICIES)}."
+            )
+        if stability_check not in _STABILITY_CHECK_POLICIES:
+            raise ValueError(
+                f"stability_check must be one of {sorted(_STABILITY_CHECK_POLICIES)}."
+            )
+        if memory_policy not in _MEMORY_POLICIES:
+            raise ValueError(
+                f"memory_policy must be one of {sorted(_MEMORY_POLICIES)}."
+            )
+        if dtype is not torch.float32 and (
+            operator_assembly != "device-default"
+            or stability_check != "full-spectrum-svd"
+            or memory_policy != "retain"
+        ):
+            # The batched kernel carries the float32 partition normalizer, and
+            # the historical float64 paths keep their exact reference contract.
+            raise ValueError(
+                "Non-default TorchDDPCM execution policies require torch.float32."
+            )
+        if memory_policy != "retain" and operator_assembly != "batched-fp32":
+            raise ValueError(
+                "memory_policy='recompute-pair-chunks' requires "
+                "operator_assembly='batched-fp32'."
+            )
         requested_device = torch.device(device)
         if requested_device.type not in {"cpu", "cuda"}:
             raise ValueError("TorchDDPCM device must be CPU or CUDA.")
@@ -316,6 +413,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             max_dense_bytes,
             1,
             torch.finfo(dtype).bits // 8,
+            memory_policy=memory_policy,
         )
         if not preflight.within_limit:
             raise MemoryError(
@@ -357,6 +455,20 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                     "partition_policy": FP32_PARTITION_POLICY,
                 }
             )
+        # Non-default execution policies enter the numerical identity.  The
+        # historical defaults add no keys, so their policy payload is unchanged.
+        if operator_assembly != "device-default":
+            policy["operator_assembly"] = operator_assembly
+        if stability_check != "full-spectrum-svd":
+            policy["condition_estimator"] = (
+                "guarded-lu-power-estimate-v1:detached-inverse+"
+                f"{_STABILITY_ESTIMATE_ITERATIONS}-power-iterations-on-ATA-and-BBT;"
+                "exact-svdvals-decides-inside-guard"
+            )
+            policy["condition_estimate_guard_factor"] = _STABILITY_ESTIMATE_GUARD
+            policy["condition_estimate_iterations"] = _STABILITY_ESTIMATE_ITERATIONS
+        if memory_policy != "retain":
+            policy["reverse_memory_policy"] = memory_policy
         object.__setattr__(self, "_symbols", symbol_tuple)
         object.__setattr__(self, "_radii_angstrom", radii)
         object.__setattr__(self, "_dielectric", dielectric_value)
@@ -366,9 +478,32 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         object.__setattr__(self, "_max_dense_bytes", max_dense_bytes)
         object.__setattr__(self, "_solve_residual_tolerance", residual_tolerance)
         object.__setattr__(self, "_topology_margin", margin)
+        object.__setattr__(self, "_operator_assembly", operator_assembly)
+        object.__setattr__(self, "_stability_check", stability_check)
+        object.__setattr__(self, "_memory_policy", memory_policy)
         object.__setattr__(self, "_grid_directions", directions)
         object.__setattr__(self, "_grid_weights", weights)
         object.__setattr__(self, "_grid_sha256", grid.sha256)
+        grid_tensors = None
+        if operator_assembly == "batched-fp32":
+            # Geometry-independent constants of the batched path, built once on
+            # the configured device: Lebedev directions, weights and the real
+            # harmonic design Y of the target grid (no graph, never mutated).
+            grid_directions = torch.tensor(
+                np.array(directions, dtype=np.float32),
+                dtype=dtype,
+                device=requested_device,
+            )
+            grid_tensors = (
+                grid_directions,
+                torch.tensor(
+                    np.array(weights, dtype=np.float32),
+                    dtype=dtype,
+                    device=requested_device,
+                ),
+                _torch_real_harmonic_design(grid_directions, lmax=lmax),
+            )
+        object.__setattr__(self, "_grid_tensors", grid_tensors)
         object.__setattr__(self, "_numerical_policy", MappingProxyType(policy))
         configuration_sha256 = _sha(self._current_configuration_payload())
         object.__setattr__(self, "_configuration_sha256", configuration_sha256)
@@ -479,7 +614,18 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             limit,
             derivative_order,
             __import__("torch").finfo(self._torch_dtype).bits // 8,
+            memory_policy=self._memory_policy,
         )
+
+    @property
+    def execution_policies(self) -> dict[str, str]:
+        """Return the operator-assembly, stability and reverse-memory policies."""
+
+        return {
+            "operator_assembly": self._operator_assembly,
+            "stability_check": self._stability_check,
+            "memory_policy": self._memory_policy,
+        }
 
     def preflight_resources(
         self,
@@ -527,8 +673,11 @@ class TorchDDPCM(ContinuumEnergyFunctional):
 
     def _geometry(self, positions: Any):
         torch = __import__("torch")
-        directions = self._constant(positions, self._grid_directions)
-        weights = self._constant(positions, self._grid_weights)
+        if self._grid_tensors is not None:
+            directions, weights, _ = self._grid_tensors
+        else:
+            directions = self._constant(positions, self._grid_directions)
+            weights = self._constant(positions, self._grid_weights)
         radii_bohr = self._constant(positions, self._radii_angstrom / Bohr)
         centres_bohr = positions / Bohr
         nodes = centres_bohr[:, None, :] + radii_bohr[:, None, None] * directions
@@ -694,9 +843,54 @@ class TorchDDPCM(ContinuumEnergyFunctional):
 
     def _operators(self, positions: Any, geometry: tuple[Any, ...]):
         torch = __import__("torch")
-        if positions.device.type == "cuda" and positions.dtype is torch.float32:
+        if self._operator_assembly == "batched-fp32" or (
+            positions.device.type == "cuda" and positions.dtype is torch.float32
+        ):
             return self._operators_batched(positions, geometry)
         return self._operators_reference(positions, geometry)
+
+    def _pair_chunk_blocks(
+        self,
+        design: Any,
+        weights: Any,
+        ell: Any,
+        single_scale: Any,
+        distance: Any,
+        delta: Any,
+        source_radius: Any,
+        overlap: Any,
+        target_weight: Any,
+    ):
+        """Return the ``L`` and ``D`` blocks of one bounded chunk of atom pairs.
+
+        ``L_ij = Y^T W (-chi_ij/f_i (r/R_j)^l 4pi/(2l+1) Y_j)`` and
+        ``D_ij = Y^T (W U_i) (4pi l/(2l+1) (r/R_j)^-(l+1) Y_j)`` in the ddX 0.8.0
+        normalization, where ``Y`` is the real harmonic design of the target
+        grid and ``Y_j`` that of the unit vectors from centre ``j``.  This is
+        the unchanged per-pair algebra of the batched assembly; it is a method
+        only so that the reverse pass may recompute it (memory policy).
+        """
+        unit = delta / distance[:, :, None]
+        pair_count = distance.shape[0]
+        source_design = _torch_real_harmonic_design(
+            unit.reshape(-1, 3), lmax=self._lmax
+        ).reshape(pair_count, self._n_lebedev, design.shape[1])
+        ratio = distance / source_radius
+        l_potential = -source_design * (
+            overlap[:, :, None]
+            * ratio[:, :, None] ** ell[None, None, :]
+            * single_scale[None, None, :]
+        )
+        l_block = design.T @ (weights[None, :, None] * l_potential)
+        d_scale = (
+            4.0
+            * math.pi
+            * ell[None, None, :]
+            / (2.0 * ell[None, None, :] + 1.0)
+            * ratio[:, :, None] ** (-(ell[None, None, :] + 1.0))
+        )
+        d_block = design.T @ (target_weight[:, :, None] * source_design * d_scale)
+        return l_block, d_block
 
     def _operators_batched(self, positions: Any, geometry: tuple[Any, ...]):
         """Assemble the same dense operators in bounded batches of atom pairs.
@@ -720,7 +914,11 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         ) = geometry
         atom_count = len(self._symbols)
         basis = (self._lmax + 1) ** 2
-        design = _torch_real_harmonic_design(directions, lmax=self._lmax)
+        design = (
+            self._grid_tensors[2]
+            if self._grid_tensors is not None
+            else _torch_real_harmonic_design(directions, lmax=self._lmax)
+        )
         ell = self._constant(
             positions,
             np.concatenate(
@@ -751,36 +949,47 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         host_target, host_source = np.where(~np.eye(atom_count, dtype=bool))
         targets = torch.as_tensor(host_target, device=positions.device)
         sources = torch.as_tensor(host_source, device=positions.device)
-        chunk_size = min(
-            _CUDA_PAIR_CHUNK_SIZE,
-            max(1, 1_048_576 // (self._n_lebedev * basis)),
-        )
+        if self._memory_policy == "recompute-pair-chunks":
+            # Checkpointed chunks are transient in both passes, so fewer,
+            # larger launches are bounded by one chunk rather than by N^2.
+            chunk_size = max(
+                1, _RECOMPUTE_PAIR_CHUNK_ELEMENTS // (self._n_lebedev * basis)
+            )
+        else:
+            chunk_size = min(
+                _CUDA_PAIR_CHUNK_SIZE,
+                max(1, 1_048_576 // (self._n_lebedev * basis)),
+            )
+        recompute = self._memory_policy == "recompute-pair-chunks"
+        if recompute:
+            from torch.utils.checkpoint import checkpoint
         for first in range(0, len(host_target), chunk_size):
             target = targets[first : first + chunk_size]
             source_index = sources[first : first + chunk_size]
-            distance = pair_distance[target, :, source_index]
-            unit = pair_delta[target, :, source_index, :] / distance[:, :, None]
-            source_design = _torch_real_harmonic_design(
-                unit.reshape(-1, 3), lmax=self._lmax
-            ).reshape(len(target), self._n_lebedev, basis)
-            ratio = distance / radii[source_index, None]
-            overlap = chi[target, :, source_index] / normalizer[target]
-            l_potential = -source_design * (
-                overlap[:, :, None]
-                * ratio[:, :, None] ** ell[None, None, :]
-                * single_scale[None, None, :]
+            chunk_inputs = (
+                design,
+                weights,
+                ell,
+                single_scale,
+                pair_distance[target, :, source_index],
+                pair_delta[target, :, source_index, :],
+                radii[source_index, None],
+                chi[target, :, source_index] / normalizer[target],
+                target_weight[target],
             )
-            L[target, source_index] = design.T @ (weights[None, :, None] * l_potential)
-            d_scale = (
-                4.0
-                * math.pi
-                * ell[None, None, :]
-                / (2.0 * ell[None, None, :] + 1.0)
-                * ratio[:, :, None] ** (-(ell[None, None, :] + 1.0))
-            )
-            D[target, source_index] = design.T @ (
-                target_weight[target, :, None] * source_design * d_scale
-            )
+            if recompute:
+                # Non-reentrant checkpointing replays this chunk in the reverse
+                # pass (also under create_graph=True for HVP/Hessian rows).
+                l_block, d_block = checkpoint(
+                    self._pair_chunk_blocks,
+                    *chunk_inputs,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                l_block, d_block = self._pair_chunk_blocks(*chunk_inputs)
+            L[target, source_index] = l_block
+            D[target, source_index] = d_block
         dimension = atom_count * basis
         return (
             L.permute(0, 2, 1, 3).reshape(dimension, dimension),
@@ -936,6 +1145,94 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         return diagnostics, failures
 
     @staticmethod
+    def _assess_matrix_stability_estimated(
+        matrix_name: str, matrix: Any
+    ) -> tuple[MatrixStabilityDiagnostics, tuple[str, ...]]:
+        """Certify rank/conditioning with O(n^2) iterations, else use the SVD.
+
+        For the detached matrix ``A`` (dimension ``n``), ``k`` power iterations
+        on ``A^T A`` give ``s2 = ||A^T A x||`` with unit ``x``, a lower bound of
+        ``sigma_max**2``.  With one explicit inverse ``B = A^-1``, ``k`` power
+        iterations on ``B B^T`` give ``r2 = ||B B^T z||`` with unit ``z``, a
+        lower bound of ``||B||_2**2 = sigma_min**-2``.  (A computed inverse is
+        accurate to about ``cond(A) eps``; matrices near the threshold are
+        decided by the exact path below.)  Hence ``sigma_max_est <= sigma_max`` and
+        ``sigma_min_est >= sigma_min``: the estimated reciprocal condition can
+        only be optimistic.  It is accepted only when it clears the unchanged
+        thresholds (``rcond > sqrt(eps)`` and ``sigma_min > n eps sigma_max``)
+        by ``_STABILITY_ESTIMATE_GUARD``.  A singular factorization, a
+        non-finite estimate, or anything inside the guard band is decided by
+        the exact full-spectrum ``_assess_matrix_stability``.  The estimates
+        never enter the energy graph; the direct solves and their residual
+        checks are unchanged.
+        """
+
+        torch = __import__("torch")
+        if (
+            not torch.is_tensor(matrix)
+            or matrix.ndim != 2
+            or matrix.shape[0] != matrix.shape[1]
+            or matrix.shape[0] < 1
+        ):
+            raise ValueError(f"{matrix_name} must be a nonempty square tensor.")
+        with torch.no_grad():
+            A = matrix.detach()
+            dimension = int(A.shape[0])
+            inverse, info = torch.linalg.inv_ex(A)
+            generator = torch.Generator(device=A.device)
+            generator.manual_seed(_STABILITY_ESTIMATE_SEED)
+            start = torch.randn(
+                (dimension, 2), generator=generator, dtype=A.dtype, device=A.device
+            )
+            x = start[:, :1] / torch.linalg.vector_norm(start[:, :1])
+            z = start[:, 1:] / torch.linalg.vector_norm(start[:, 1:])
+            s2 = r2 = None
+            for _ in range(_STABILITY_ESTIMATE_ITERATIONS):
+                y = A.mT @ (A @ x)
+                s2 = torch.linalg.vector_norm(y)
+                x = y / s2
+                w = inverse @ (inverse.mT @ z)
+                r2 = torch.linalg.vector_norm(w)
+                z = w / r2
+            # One host transfer for the decision metadata.
+            host = torch.stack(
+                (s2.to(torch.float64), r2.to(torch.float64), info.to(torch.float64))
+            ).cpu()
+        s2_host, r2_host, info_host = (float(value) for value in host)
+        if (
+            info_host != 0.0
+            or not math.isfinite(s2_host)
+            or not math.isfinite(r2_host)
+            or s2_host <= 0.0
+            or r2_host <= 0.0
+        ):
+            return TorchDDPCM._assess_matrix_stability(matrix_name, matrix)
+        maximum = math.sqrt(s2_host)
+        minimum = 1.0 / math.sqrt(r2_host)
+        epsilon = torch.finfo(matrix.dtype).eps
+        rank_tolerance = dimension * epsilon * maximum
+        minimum_reciprocal = math.sqrt(epsilon)
+        reciprocal_condition = minimum / maximum
+        if not (
+            reciprocal_condition >= _STABILITY_ESTIMATE_GUARD * minimum_reciprocal
+            and minimum >= _STABILITY_ESTIMATE_GUARD * rank_tolerance
+        ):
+            return TorchDDPCM._assess_matrix_stability(matrix_name, matrix)
+        diagnostics = MatrixStabilityDiagnostics(
+            matrix_name=matrix_name,
+            dimension=dimension,
+            numerical_rank=dimension,
+            condition_number=maximum / minimum,
+            reciprocal_condition=reciprocal_condition,
+            minimum_reciprocal_condition=minimum_reciprocal,
+            rank_tolerance=rank_tolerance,
+            maximum_singular_value=maximum,
+            minimum_singular_value=minimum,
+            assessment="guarded-lu-power-estimate-v1",
+        )
+        return diagnostics, ()
+
+    @staticmethod
     def _validate_matrix_stability(
         matrix_name: str, matrix: Any
     ) -> MatrixStabilityDiagnostics:
@@ -1053,10 +1350,15 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             )
         phi, psi = self._point_source(nodes, centres, radii, source)
         L, D, design, ui = self._operators(positions, geometry)
-        rhs_blocks = [
-            -(design.T @ (weights * ui[i] * phi[i])) for i in range(len(self._symbols))
-        ]
-        rhs = torch.cat(rhs_blocks)
+        if self._operator_assembly == "batched-fp32":
+            # rhs_i = -Y^T (w * U_i * Phi_i) for every sphere in one product.
+            rhs = -((weights[None, :] * ui * phi) @ design).reshape(-1)
+        else:
+            rhs_blocks = [
+                -(design.T @ (weights * ui[i] * phi[i]))
+                for i in range(len(self._symbols))
+            ]
+            rhs = torch.cat(rhs_blocks)
         identity = torch.eye(
             resource.basis_dimension, dtype=positions.dtype, device=positions.device
         )
@@ -1069,7 +1371,12 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             * identity
             - D
         )
-        l_stability, l_failures = self._assess_matrix_stability("L", L)
+        assess_stability = (
+            self._assess_matrix_stability_estimated
+            if self._stability_check == "guarded-lu-power-estimate"
+            else self._assess_matrix_stability
+        )
+        l_stability, l_failures = assess_stability("L", L)
         if enforce_checks and l_failures:
             raise RuntimeError(
                 "TorchDDPCM L is rank deficient or ill-conditioned: "
@@ -1077,9 +1384,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                 f"rcond={l_stability.reciprocal_condition:.3e}, "
                 f"required>{l_stability.minimum_reciprocal_condition:.3e}."
             )
-        reps_stability, reps_failures = self._assess_matrix_stability(
-            "R_epsilon", r_eps
-        )
+        reps_stability, reps_failures = assess_stability("R_epsilon", r_eps)
         if enforce_checks and reps_failures:
             raise RuntimeError(
                 "TorchDDPCM R_epsilon is rank deficient or ill-conditioned: "
@@ -1180,7 +1485,11 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                 "bounded-pair-batched-cuda-fp32-v1"
                 if self._torch_device.type == "cuda"
                 and self._torch_dtype is torch.float32
-                else "reference-pair-loop-v1"
+                else (
+                    "bounded-pair-batched-fp32-v1"
+                    if self._operator_assembly == "batched-fp32"
+                    else "reference-pair-loop-v1"
+                )
             ),
             "svd_driver": (
                 "gesvd"
@@ -1227,6 +1536,24 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                 and torch.backends.cuda.matmul.allow_tf32
             ),
         }
+        if (
+            self._operator_assembly != "device-default"
+            or self._stability_check != "full-spectrum-svd"
+            or self._memory_policy != "retain"
+        ):
+            # Historical receipts keep their exact key set; non-default
+            # execution policies report what actually decided each gate.
+            execution_receipt.update(
+                {
+                    "operator_assembly_policy": self._operator_assembly,
+                    "stability_check": self._stability_check,
+                    "stability_assessments": {
+                        "L": state.l_stability.assessment,
+                        "R_epsilon": state.reps_stability.assessment,
+                    },
+                    "reverse_memory_policy": self._memory_policy,
+                }
+            )
         result = {
             "provider_id": self.provider_id,
             "configuration_sha256": self.configuration_sha256(),

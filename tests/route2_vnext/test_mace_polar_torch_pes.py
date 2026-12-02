@@ -232,7 +232,7 @@ def test_fp32_profile_preserves_complete_polynomial_graph(atoms):
     )
 
 
-@pytest.mark.parametrize("version", [None, 3, 4])
+@pytest.mark.parametrize("version", [None, 3, 4, 5])
 def test_builder_binds_all_three_parameters_without_default_leakage(
     monkeypatch, version
 ):
@@ -242,6 +242,7 @@ def test_builder_binds_all_three_parameters_without_default_leakage(
     import maple.solvation.models.mace_polar_torch as graph_module
     import maple.solvation.models.mace_polar_fp32 as fp32_module
     import maple.solvation.nonpolar.legacy_smd_cds as cds_module
+    import maple.solvation.nonpolar.smooth_smd_cds as smooth_cds_module
 
     captured = {}
 
@@ -251,10 +252,17 @@ def test_builder_binds_all_three_parameters_without_default_leakage(
 
     def cds(*args, **kwargs):
         captured["cds"] = kwargs
+        captured["cds_kind"] = "legacy"
+        return object()
+
+    def smooth_cds(*args, **kwargs):
+        captured["cds"] = kwargs
+        captured["cds_kind"] = "smooth"
         return object()
 
     monkeypatch.setattr(continuum_module, "TorchDDPCM", continuum)
     monkeypatch.setattr(cds_module, "TorchLegacySMDCDS", cds)
+    monkeypatch.setattr(smooth_cds_module, "TorchSmoothSMDCDS", smooth_cds)
     monkeypatch.setattr(
         fp32_module, "build_official_mace_polar_fp32_adapter", lambda **kw: object()
     )
@@ -271,14 +279,32 @@ def test_builder_binds_all_three_parameters_without_default_leakage(
     result = module.build_smd_mace_polar_torch_pes(
         ("O", "H", "H"), solvent="water", profile=profile
     )
-    legacy = version == 3
+    effective = 5 if version is None else version
+    legacy = effective == 3
     assert captured["continuum"]["dtype"] is (
         torch.float64 if legacy else torch.float32
     )
     assert captured["continuum"]["lmax"] == (15 if legacy else 5)
     assert captured["continuum"]["n_lebedev"] == (1202 if legacy else 194)
     assert captured["cds"]["dtype"] is captured["continuum"]["dtype"]
-    assert result["requested_profile"].endswith("v3" if legacy else "v4")
+    assert captured["cds_kind"] == ("smooth" if effective == 5 else "legacy")
+    expected_policies = (
+        {
+            "operator_assembly": "batched-fp32",
+            "stability_check": "guarded-lu-power-estimate",
+            "memory_policy": "recompute-pair-chunks",
+        }
+        if effective == 5
+        else {
+            "operator_assembly": "device-default",
+            "stability_check": "full-spectrum-svd",
+            "memory_policy": "retain",
+        }
+    )
+    assert {
+        key: captured["continuum"][key] for key in expected_policies
+    } == expected_policies
+    assert result["requested_profile"].endswith(f"v{effective}")
 
 
 def test_fp32_hessian_symmetry_budget_scales_without_changing_fp64():

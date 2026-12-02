@@ -23,6 +23,8 @@ from maple.function.route2_smd_profiles import (
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3_PROFILE,
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE,
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE,
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
     pure_macepolar_expected_device,
     route2_smd_profile_spec,
     route2_smd_profiles_for_provider,
@@ -33,6 +35,7 @@ from maple.solvation.api.scalar_registry import (
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V3,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4,
     EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4,
+    EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5,
     PURE_MACEPOLAR_TORCH_FP32_V4_ENGINEERING_EVIDENCE_ID,
     get_scalar_definition,
 )
@@ -634,10 +637,10 @@ def test_set_calculator_selects_torch_wrapper_without_legacy_provider(
     assert "Richardson" not in log
 
 
-def test_set_calculator_defaults_torch_to_v4_and_routes_profile(monkeypatch, tmp_path):
+def test_set_calculator_defaults_torch_to_v5_and_routes_profile(monkeypatch, tmp_path):
     atoms = _water()
-    profile = PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE
-    fake = _FakeTorchPES(EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V4)
+    profile = PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE
+    fake = _FakeTorchPES(EXPERIMENTAL_PURE_MACEPOLAR_POINT_L1_DDPCM_SMD_TORCH_CPU_V5)
     observed = {}
 
     def fake_builder(symbols, **kwargs):
@@ -652,7 +655,7 @@ def test_set_calculator_defaults_torch_to_v4_and_routes_profile(monkeypatch, tmp
     calculator = SetCalculator(
         device="cpu",
         model="macepolm",
-        output=str(tmp_path / "factory-v4.out"),
+        output=str(tmp_path / "factory-v5.out"),
         atoms=atoms,
         implicit="smd",
         solvent="water",
@@ -668,9 +671,11 @@ def test_set_calculator_defaults_torch_to_v4_and_routes_profile(monkeypatch, tmp
     assert calculator.pes is fake
     assert observed["profile"] == profile
     assert calculator.profile_spec.allowed_response_modes == ("frozen",)
-    log = (tmp_path / "factory-v4.out").read_text()
+    log = (tmp_path / "factory-v5.out").read_text()
     assert "dtype=float32 response=frozen" in log
     assert "torch-dense-l5/n194/tol=100eps(float32)/eta0.1" in log
+    assert "guarded-lu-stability-estimate/recompute-pair-chunks" in log
+    assert "CDS=torch-smooth-lebedev2702-w0.3-smd-cds-float32" in log
     assert "explicit float64 intermediates" in log
 
 
@@ -709,11 +714,11 @@ def test_input_contract_accepts_explicit_v4_single_point():
 @pytest.mark.parametrize(
     ("device", "expected"),
     [
-        ("cpu", PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V4_PROFILE),
-        ("cuda:0", PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V4_PROFILE),
+        ("cpu", PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE),
+        ("cuda:0", PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE),
     ],
 )
-def test_input_contract_defaults_only_torch_to_device_specific_v4(device, expected):
+def test_input_contract_defaults_only_torch_to_device_specific_v5(device, expected):
     command = CommandControl.from_settings(
         [
             "#model=macepolm",

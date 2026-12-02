@@ -78,6 +78,30 @@ def configuration_items(
     return tuple(sorted((str(key), str(value)) for key, value in values.items()))
 
 
+_FILE_DIGEST_CACHE: dict[Path, tuple[tuple[int, int, int, int], str]] = {}
+
+
+def file_sha256_stat_cached(path: str | Path) -> str:
+    """Return the SHA-256 of one file, re-reading it only if its stat changed.
+
+    The cache key is the resolved path and the value is valid only for the
+    recorded ``(st_dev, st_ino, st_size, st_mtime_ns)``; any replacement,
+    resize or rewrite of the file invalidates it.  Already-imported Python code
+    does not change when its file changes, so this detects the same on-disk
+    drift as re-reading on every call, without per-evaluation file I/O.
+    """
+
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    cached = _FILE_DIGEST_CACHE.get(resolved)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    _FILE_DIGEST_CACHE[resolved] = (signature, digest)
+    return digest
+
+
 def source_files_sha256(
     files: dict[str, str | Path],
 ) -> tuple[tuple[str, str], ...]:
@@ -101,9 +125,7 @@ def source_files_sha256(
             raise FileNotFoundError(
                 f"Executable source dependency {logical_name!r} is unavailable."
             )
-        result.append(
-            (logical_name.strip(), hashlib.sha256(path.read_bytes()).hexdigest())
-        )
+        result.append((logical_name.strip(), file_sha256_stat_cached(path)))
     if len({name for name, _ in result}) != len(result):
         raise ValueError("Executable source-file logical names must be unique.")
     return tuple(sorted(result))

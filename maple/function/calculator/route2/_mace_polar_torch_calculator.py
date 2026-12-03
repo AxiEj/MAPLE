@@ -10,7 +10,11 @@ from typing import TypeGuard
 import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
 
-from maple.function.calculator.calculator_base import CalcABC, ResultComposition
+from maple.function.calculator.calculator_base import (
+    EV2HARTREE,
+    CalcABC,
+    ResultComposition,
+)
 from maple.function.calculator.extra_correction.implicit.route2_domain import (
     validate_route2_domain,
 )
@@ -145,7 +149,12 @@ def _validate_cuda_device(device: str) -> None:
 
 
 class PureMACEPolarTorchCalculator(CalcABC):
-    """Expose a registered single-graph Torch scalar through ASE's eV contract.
+    """Expose a registered single-graph Torch scalar to MAPLE jobs.
+
+    Public results follow MAPLE's mainline calculator convention: Hartree,
+    Hartree/A and Hartree/A^2 (``_finalize_results`` converts the eV-native
+    PES; ``get_hessian``/``get_hvp`` convert the eV evaluation records).  The
+    immutable evaluation records themselves stay in eV.
 
     This facade is intentionally separate from the legacy pyddx/PySCF wrapper.
     It never constructs a Richardson derivative backend and has no fallback to
@@ -525,7 +534,7 @@ class PureMACEPolarTorchCalculator(CalcABC):
                 "The analytic Torch workflow does not accept a finite-difference step."
             )
         evaluation = self.get_hessian_evaluation(atoms)
-        return np.array(evaluation.hessian_eV_per_A2, dtype=float, copy=True)
+        return np.array(evaluation.hessian_eV_per_A2, dtype=float, copy=True) * EV2HARTREE
 
     def get_hvp(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, atoms, n: np.ndarray
@@ -565,10 +574,12 @@ class PureMACEPolarTorchCalculator(CalcABC):
             )
         # The record is immutable; legacy tuple consumers receive independent,
         # writable CPU arrays/tensors rather than views into its storage.
+        # Hartree-family tuple (Hn, forces, energy), as every MAPLE HVP consumer.
+        hvp = hvp * EV2HARTREE
         forces = np.array(
             evaluation.force_evaluation.forces_eV_per_A, dtype=float, copy=True
-        )
-        energy = evaluation.force_evaluation.energy_eV
+        ) * EV2HARTREE
+        energy = evaluation.force_evaluation.energy_eV * EV2HARTREE
         try:
             import torch
 
@@ -847,11 +858,7 @@ class RegisteredSPCollectionCalculatorFactory:
 def is_pure_mace_polar_torch_calculator(calculator: object) -> bool:
     """Return whether *calculator* is the exact canonical v3 Torch facade."""
 
-    from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
-
     candidate = calculator
-    if type(candidate) is LegacyHartreeJobView:
-        candidate = candidate.raw_calculator
     if type(candidate) is not PureMACEPolarTorchCalculator:
         return False
     spec = getattr(candidate, "profile_spec", None)

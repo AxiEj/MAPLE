@@ -1,5 +1,6 @@
 from ase import Atoms
 import numpy as np
+from maple.function.utility import Molecules
 
 from ..jobABC import JobABC
 
@@ -240,8 +241,6 @@ class InvalidStartingHessian(RuntimeError):
 class IRC(JobABC):
     def __init__(self, params: dict, output:str, atoms:Atoms, method:str='gs'):
         super().__init__(output)
-        from ..legacy_units import require_legacy_hartree_workflow_view
-        require_legacy_hartree_workflow_view(atoms)
         self.atoms = atoms
         self.method = method
         self.output = output
@@ -249,6 +248,23 @@ class IRC(JobABC):
 
     def run(self):
         with timer("IRC Calculation"):
+            if isinstance(self.atoms, (list, Molecules)):
+                from ..optimization.algorithm._common import member_outputs
+                atoms_list = self.atoms.multiatoms if isinstance(self.atoms, Molecules) else self.atoms
+                from maple.function.calculator.route2 import is_pure_mace_polar_workflow_calculator
+                if any(is_pure_mace_polar_workflow_calculator(a.calc) for a in atoms_list):
+                    raise NotImplementedError(
+                        "Route-2 pure total-PES IRC evaluates one molecule per job."
+                    )
+                outputs = member_outputs(self.output, atoms_list, ('_forward', '_backward', '_full'))
+                self.results = []
+                for i, (atoms, output) in enumerate(zip(atoms_list, outputs), start=1):
+                    result = self._run_single(atoms, output)
+                    self.results.append(result)
+                    converged = all(result[side]['converged'] for side in ('forward', 'backward'))
+                    self.log_info([f'Member {i}: IRC {"converged" if converged else "NOT converged"}; '
+                                   f'output: {output}\n'])
+                return
             try:
                 mode_index = self.commandcontrol.get("mode_index")
                 if mode_index is None:
@@ -259,6 +275,7 @@ class IRC(JobABC):
                     )
             except InvalidStartingHessian as exc:
                 from ..pure_nonmd_status import make_status
+                self.results = None
                 return make_status(
                     workflow="irc", method=self.method, converged=False, executed=False,
                     termination_class="validation_failure",
@@ -291,6 +308,7 @@ class IRC(JobABC):
                 result = irc.run()
             else:
                 raise NotImplementedError(f'IRC method {self.method} not implemented yet.')
+            self.results = result
             if mode is not None:
                 status = _irc_status(
                     self.method, self.atoms, result, diagnostic,
@@ -301,3 +319,23 @@ class IRC(JobABC):
                     status["final_metrics"]["effective_convergence_thresholds"] = dict(receipt)
                 return status
             return result
+
+    def _run_single(self, atoms, output):
+        if self.method == 'gs':
+            from .algorithm import GS
+            irc = GS(atoms, output=output, paras=self.commandcontrol)
+            return irc.run()
+        elif self.method == 'hpc':
+            from .algorithm import HPC
+            irc = HPC(atoms, output=output, paras=self.commandcontrol)
+            return irc.run()
+        elif self.method == 'eulerpc':
+            from .algorithm import EulerPC
+            irc = EulerPC(atoms, output=output, paras=self.commandcontrol)
+            return irc.run()
+        elif self.method == 'lqa':
+            from .algorithm import LQA
+            irc = LQA(atoms, output=output, paras=self.commandcontrol)
+            return irc.run()
+        else:
+            raise NotImplementedError(f'IRC method {self.method} not implemented yet.')

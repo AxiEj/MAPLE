@@ -9,7 +9,7 @@ from ase import Atoms
 from ase.calculators.calculator import all_changes
 
 from maple.function.calculator import calculator_base
-from maple.function.calculator.calculator_base import CalcABC, HARTREE2EV
+from maple.function.calculator.calculator_base import CalcABC, EV2HARTREE
 from maple.function.calculator.route2 import (
     PureMACEPolarDDXCalculator,
     PureMACEPolarTorchCalculator,
@@ -396,7 +396,9 @@ def test_ddx_changed_identity_failure_invalidates_old_caches_before_retry():
     calc.calculate(atoms, properties=["forces"], system_changes=all_changes)
     calc.get_hessian_evaluation(atoms)
     assert (pes.solve_calls, pes.force_calls, pes.hessian_calls) == (2, 3, 2)
-    np.testing.assert_array_equal(calc.results["forces"], np.full((3, 3), 0.375))
+    np.testing.assert_array_equal(
+        calc.results["forces"], np.full((3, 3), 0.375) * EV2HARTREE
+    )
 
 
 @pytest.mark.parametrize(
@@ -467,11 +469,11 @@ def test_identity_drift_after_evaluation_prevents_finalization_and_cache_commit(
 @pytest.mark.parametrize(
     ("source_unit", "expected"),
     (
-        pytest.param("eV", 2.75 + 0.125 * HARTREE2EV, id="ev-native"),
-        pytest.param("hartree", (2.75 + 0.125) * HARTREE2EV, id="hartree-native"),
+        pytest.param("eV", 2.75 * EV2HARTREE + 0.125, id="ev-native"),
+        pytest.param("hartree", 2.75 + 0.125, id="hartree-native"),
     ),
 )
-def test_ordinary_calcabc_composes_one_additive_correction_in_public_ev(
+def test_ordinary_calcabc_composes_one_additive_correction_in_hartree(
     source_unit, expected
 ):
     atoms = _atoms()

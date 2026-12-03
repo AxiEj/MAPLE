@@ -162,6 +162,7 @@ cython_debug/
 #.idea/
 *.pt
 *.model
+*.fnx
 
 # Local assistant workspace artifacts
 /.claude/
@@ -196,6 +197,8 @@ examples/md/**/*.xyz
 !/tests/solvation/data/amber_gb_reference/audit/**/*.log
 !/tests/solvation/data/apbs_reference/audit/**/*.log
 
+maple/function/calculator/model/
+
 # Generated explicit-solvent example outputs
 examples/opt/exp-solv/*.out
 examples/opt/exp-solv/*.xyz
@@ -203,3 +206,11 @@ examples/opt/exp-solv/*.xyz
 # External implicit-solvent provider scratch files written in the launch directory
 /io.mc
 /mdinfo
+# Parmfit artifacts
+maple/function/dispatcher/parmfit/.zcode/
+maple/function/dispatcher/parmfit/doc/
+maple/function/dispatcher/parmfit/test/
+
+# Dock artifacts
+maple/function/dispatcher/dock/doc/
+maple/function/dispatcher/dock/test/

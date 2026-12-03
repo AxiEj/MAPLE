@@ -16,7 +16,6 @@ from maple.function.dispatcher.ts.algorithm.dimer import (
     DimerRotationResult,
     _euclidean_rigid_basis,
 )
-from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
 from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.solvation.numerical_precision import hessian_antisymmetry_tolerance
 from maple.function.dispatcher.pure_nonmd_status import NonMDWorkflowFailure
@@ -175,7 +174,7 @@ def test_nonfinite_projected_action_still_fails_closed():
 
 def test_v4_mass_weighting_is_explicitly_pending(monkeypatch, tmp_path):
     atoms = _water()
-    atoms.calc = LegacyHartreeJobView(_HVP(np.eye(9)))
+    atoms.calc = _HVP(np.eye(9))
     monkeypatch.setattr(
         "maple.function.dispatcher.pure_nonmd_status.is_pure_torch_v4",
         lambda atoms: True,

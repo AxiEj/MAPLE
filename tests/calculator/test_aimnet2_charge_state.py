@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -11,36 +13,56 @@ from maple.function.calculator.aimnet._aimnet2_calculator import (
 )
 
 
-class _FakeAIMNet2(torch.nn.Module):
-    cutoff = 5.0
-    cutoff_lr = float("inf")
+class _ExportedAIMNet2Interface(torch.nn.Module):
+    """Fields of the exported AIMNet2 artifact read by AIMNet2Calculator."""
 
+    cutoff = 5.0
+    supports_native_batch = False
+    supports_native_pbc_batch = False
+    channels = 1
+    supports_charged = True
+
+    def __init__(self):
+        super().__init__()
+        self.long_range = SimpleNamespace(has_coulomb=True, has_d3=False)
+        self.supported_species = torch.tensor([1, 8])
+
+    def configure_lr(self, method, cutoff):
+        """The fake has no long-range Coulomb term to configure."""
+
+
+class _FakeAIMNet2(_ExportedAIMNet2Interface):
     def __init__(self, charges):
         super().__init__()
         self._charges = tuple(float(value) for value in charges)
 
     def forward(self, data):
+        coord = data["coord"]
+        charges = torch.tensor(
+            self._charges,
+            dtype=torch.float32,
+            device=coord.device,
+        )
+        if charges.numel() == coord.shape[1]:
+            # Native nonperiodic layout: one dense [1, N] system.
+            charges = charges.reshape(1, -1)
+        # Otherwise a flat [N + 1] vector whose last entry is a padded
+        # sentinel atom.
         return {
             "energy": torch.tensor(
                 [-12.5],
                 dtype=torch.float64,
-                device=data["coord"].device,
+                device=coord.device,
             ),
-            "charges": torch.tensor(
-                self._charges,
-                dtype=torch.float32,
-                device=data["coord"].device,
-            ),
+            "charges": charges,
         }
 
 
-class _CoordinateResponsiveFakeAIMNet2(torch.nn.Module):
-    cutoff = 5.0
-    cutoff_lr = float("inf")
-
+class _CoordinateResponsiveFakeAIMNet2(_ExportedAIMNet2Interface):
     def forward(self, data):
         coord = data["coord"]
-        atomic_coord = coord[:-1]
+        # Nonperiodic AIMNet2 inputs are one dense [1, N, 3] system.
+        atomic_coord = coord[0]
         base = torch.tensor(
             [-0.6, 0.3, 0.3],
             dtype=coord.dtype,
@@ -48,26 +70,16 @@ class _CoordinateResponsiveFakeAIMNet2(torch.nn.Module):
         )
         x_centered = atomic_coord[:, 0] - atomic_coord[:, 0].mean()
         atomic_charges = base + 0.1 * x_centered
-        charges = torch.cat(
-            [
-                atomic_charges,
-                torch.zeros(1, dtype=coord.dtype, device=coord.device),
-            ]
-        )
         return {
             "energy": 0.5 * torch.sum(atomic_coord**2).reshape(1),
-            "charges": charges,
+            "charges": atomic_charges.reshape(1, -1),
         }
 
 
 def _calculator(monkeypatch, charges, *, model_name="aimnet2"):
     model = _FakeAIMNet2(charges)
     monkeypatch.setattr(torch.jit, "load", lambda *args, **kwargs: model)
-    return AIMNet2Calculator(
-        torch.device("cpu"),
-        model=model_name,
-        model_path="/unused/aimnet2.pt",
-    )
+    return AIMNet2Calculator(torch.device("cpu"), model=model_name)
 
 
 def _water(*, charge=0):
@@ -85,7 +97,7 @@ def _water(*, charge=0):
 def test_charge_state_projects_only_float32_total_charge_residue(monkeypatch):
     calculator = _calculator(
         monkeypatch,
-        [-0.68984449, 0.34492224, 0.34492221, 0.0],
+        [-0.68984449, 0.34492224, 0.34492221],
     )
 
     state = calculator.charge_state(_water())
@@ -108,30 +120,35 @@ def test_charge_state_projects_only_float32_total_charge_residue(monkeypatch):
     assert state.charges_e.flags.writeable is False
 
 
-def test_calculator_exposes_projected_aimnet_charges_as_an_ase_property(
+@pytest.mark.parametrize("model_name", AIMNet2Calculator.MODEL_NAMES)
+def test_calculator_ase_charges_property_returns_raw_model_charges(
     monkeypatch,
+    model_name,
 ):
+    raw_charges = [-0.68984449, 0.34492224, 0.34492221]
     calculator = _calculator(
         monkeypatch,
-        [-0.68984449, 0.34492224, 0.34492221, 0.0],
+        raw_charges,
+        model_name=model_name,
     )
     atoms = _water()
 
     calculator.calculate(atoms, properties=["energy", "charges"])
 
+    assert "charges" in calculator.implemented_properties
     assert set(calculator.results) == {"energy", "free_energy", "charges"}
     assert calculator.results["charges"].shape == (3,)
-    assert float(np.sum(calculator.results["charges"])) == pytest.approx(
-        0.0,
-        abs=1.0e-15,
+    np.testing.assert_array_equal(
+        calculator.results["charges"],
+        np.asarray(raw_charges, dtype=np.float32).astype(np.float64),
     )
-    assert calculator.last_charge_state is not None
+    assert calculator.last_charge_state is None
 
 
 def test_charge_state_respects_a_declared_molecular_charge(monkeypatch):
     calculator = _calculator(
         monkeypatch,
-        [0.19632369, 0.40183812, 0.40183812, 0.0],
+        [0.19632369, 0.40183812, 0.40183812],
     )
 
     state = calculator.charge_state(_water(charge=1))
@@ -143,7 +160,7 @@ def test_charge_state_respects_a_declared_molecular_charge(monkeypatch):
 def test_charge_state_rejects_a_material_total_charge_mismatch(monkeypatch):
     calculator = _calculator(
         monkeypatch,
-        [-0.5, 0.2, 0.2, 0.0],
+        [-0.5, 0.2, 0.2],
     )
 
     with pytest.raises(RuntimeError, match="total-charge constraint"):
@@ -156,7 +173,7 @@ def test_charge_state_fails_closed_above_the_audited_float_residue_limit(
     residual = 2.0 * AIMNET2_RAW_CHARGE_TOLERANCE_E
     calculator = _calculator(
         monkeypatch,
-        [-0.7 + residual, 0.35, 0.35, 0.0],
+        [-0.7 + residual, 0.35, 0.35],
     )
 
     with pytest.raises(RuntimeError, match="total-charge constraint"):
@@ -178,7 +195,7 @@ def test_charge_state_rejects_open_shell_use_of_the_closed_shell_model(
 ):
     calculator = _calculator(
         monkeypatch,
-        [-0.7, 0.35, 0.35, 0.0],
+        [-0.7, 0.35, 0.35],
     )
     atoms = _water()
     atoms.info["mult"] = 2
@@ -192,11 +209,11 @@ def test_nse_charge_channels_fail_closed_until_their_source_is_validated(
 ):
     calculator = _calculator(
         monkeypatch,
-        [-0.7, 0.35, 0.35, 0.0],
-        model_name="aimnet2nse",
+        [-0.7, 0.35, 0.35],
+        model_name="aimnet2-nse",
     )
 
-    assert "charges" not in calculator.implemented_properties
+    assert "charges" in calculator.implemented_properties
     with pytest.raises(NotImplementedError, match="NSE two-channel"):
         calculator.charge_state(_water())
 
@@ -206,11 +223,7 @@ def test_charge_position_response_differentiates_energy_and_projected_charges(
 ):
     model = _CoordinateResponsiveFakeAIMNet2()
     monkeypatch.setattr(torch.jit, "load", lambda *args, **kwargs: model)
-    calculator = AIMNet2Calculator(
-        torch.device("cpu"),
-        model="aimnet2",
-        model_path="/unused/aimnet2.pt",
-    )
+    calculator = AIMNet2Calculator(torch.device("cpu"), model="aimnet2")
     atoms = _water()
     cotangent = np.asarray([-2.0, 0.5, 1.5])
 
@@ -250,7 +263,7 @@ def test_charge_position_response_differentiates_energy_and_projected_charges(
 def test_charge_position_response_rejects_invalid_cotangent(monkeypatch):
     calculator = _calculator(
         monkeypatch,
-        [-0.7, 0.35, 0.35, 0.0],
+        [-0.7, 0.35, 0.35],
     )
 
     with pytest.raises(ValueError, match="cotangent.*shape"):

@@ -1051,8 +1051,11 @@ def run_sp_collection(runtime: _CollectionRuntimeContext, single_point: Any):
                 raise RuntimeError(
                     "SP collection canonical finalizer did not publish both E and F."
                 )
-            captured_energy = float(results["energy"])
-            captured_forces = np.array(results["forces"], copy=True)
+            # Calculator results are Hartree; collection rows are eV.
+            from maple.function.calculator.calculator_base import EV2HARTREE
+
+            captured_energy = float(results["energy"]) / EV2HARTREE
+            captured_forces = np.array(results["forces"], copy=True) / EV2HARTREE
             authority.verify(atoms, child, expected)
             _assert_frame_matches(runtime.spec, index, atoms)
             if (

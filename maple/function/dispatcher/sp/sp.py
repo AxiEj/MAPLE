@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 from ase import Atoms
 
 from maple.function.timer import timer
+from maple.function.calculator._batch import (
+    calculate_batch, _apply_constraints,
+)
 
 from ..jobABC import JobABC
 
@@ -22,6 +25,7 @@ class SPParams:
     verbose: int = 0  # 0=coordinates+energy+charge/mult, 1=+gradients
     mode: str = "single"
 
+    batch_size: Optional[int] = None
 
 class SinglePoint(JobABC):
     def __init__(
@@ -41,10 +45,6 @@ class SinglePoint(JobABC):
         self._collection_context = collection_context
 
     def run(self) -> SPBatchResult | SPFrameResult | SPCollectionOutcome | None:
-        # ``SinglePoint`` is also a public direct job API in existing MAPLE
-        # integrations, so it owns the same idempotent unit boundary as the
-        # Dispatcher.  If Dispatcher already installed a view, the context
-        # manager recognizes it and performs no second conversion.
         if self.params.mode == "collection":
             from .collection import _CollectionRuntimeContext, run_sp_collection
 
@@ -53,8 +53,6 @@ class SinglePoint(JobABC):
                     "SP mode=collection requires the Engine-owned runtime context."
                 )
             return run_sp_collection(self._collection_context, self)
-
-        from ..legacy_units import legacy_hartree_job_calculators
 
         from ..pure_nonmd_status import is_pure_torch_v4
         from .result import (
@@ -75,12 +73,10 @@ class SinglePoint(JobABC):
                 self.atoms, {"mode": self.params.mode}
             )
             contexts = preflight_same_identity_frames(request.frames)
-            with legacy_hartree_job_calculators(self.atoms):
-                if request.returns_batch:
-                    return self._run_trajectory(contexts, frames=request.frames)
-                return self._run_single(contexts[0], atoms=request.frames[0])
-        with legacy_hartree_job_calculators(self.atoms):
-            return self._run_legacy()
+            if request.returns_batch:
+                return self._run_trajectory(contexts, frames=request.frames)
+            return self._run_single(contexts[0], atoms=request.frames[0])
+        return self._run_legacy()
 
     def _run_legacy(
         self, contexts: tuple[SPFrameContext, ...] | None = None
@@ -109,6 +105,9 @@ class SinglePoint(JobABC):
 
                 require_unchanged_frame_context(target, context)
             energy, forces = self._evaluate_structure(target, context=context)
+            self.results = {'energy': energy}
+            if forces is not None:
+                self.results['forces'] = forces
             result = None
             if context is not None:
                 from .result import (
@@ -288,49 +287,82 @@ class SinglePoint(JobABC):
             )
             self.log_info(["=" * 80 + "\n"])
 
-            energies_hartree = []
             frame_results = []
+            if contexts is None:
+                properties = ['energy', 'forces'] if self.verbose >= 1 else ['energy']
+                # Evaluate frames together per shared calculator; frames with
+                # different calculators are never evaluated by another's model.
+                from collections import OrderedDict
 
-            for frame_index, atoms_frame in enumerate(targets):
-                idx = frame_index + 1
-                if contexts is not None:
-                    from .result import require_unchanged_frame_context
+                groups = OrderedDict()
+                for index, frame in enumerate(targets):
+                    groups.setdefault(id(frame.calc), []).append(index)
+                energies_hartree = np.zeros(len(targets))
+                result = {'energy': energies_hartree}
+                if self.verbose >= 1:
+                    result['forces'] = [None] * len(targets)
+                for indices in groups.values():
+                    members = [targets[i] for i in indices]
+                    batch = calculate_batch(members[0].calc, members, properties,
+                                            batch_size=self.params.batch_size)
+                    for slot, index in enumerate(indices):
+                        energies_hartree[index] = batch['energy'][slot]
+                        if self.verbose >= 1:
+                            result['forces'][index] = batch['forces'][slot]
 
-                    require_unchanged_frame_context(
-                        atoms_frame, contexts[frame_index]
-                    )
-                energy_hartree, forces = self._evaluate_structure(
-                    atoms_frame,
-                    context=(
-                        None if contexts is None else contexts[frame_index]
-                    ),
-                )
-                energies_hartree.append(energy_hartree)
-                if contexts is not None:
-                    from .result import (
-                        capture_raw_frame_result,
-                        require_unchanged_frame_context,
-                    )
+                for idx, atoms_frame in enumerate(targets, start=1):
+                    forces = result['forces'][idx - 1] if self.verbose >= 1 else None
+                    energy_hartree, forces = _apply_constraints(
+                        atoms_frame, float(energies_hartree[idx - 1]), forces)
+                    energies_hartree[idx - 1] = energy_hartree
+                    if forces is not None:
+                        result['forces'][idx - 1] = forces
+                    self.log_info(self._trajectory_frame_lines(idx, atoms_frame, energy_hartree, forces=forces))
 
-                    require_unchanged_frame_context(
-                        atoms_frame, contexts[frame_index]
+                self.results = result
+            else:
+                energies_hartree = []
+
+                for frame_index, atoms_frame in enumerate(targets):
+                    idx = frame_index + 1
+                    if contexts is not None:
+                        from .result import require_unchanged_frame_context
+
+                        require_unchanged_frame_context(
+                            atoms_frame, contexts[frame_index]
+                        )
+                    energy_hartree, forces = self._evaluate_structure(
+                        atoms_frame,
+                        context=(
+                            None if contexts is None else contexts[frame_index]
+                        ),
                     )
-                    frame_results.append(
-                        capture_raw_frame_result(
+                    energies_hartree.append(energy_hartree)
+                    if contexts is not None:
+                        from .result import (
+                            capture_raw_frame_result,
+                            require_unchanged_frame_context,
+                        )
+
+                        require_unchanged_frame_context(
+                            atoms_frame, contexts[frame_index]
+                        )
+                        frame_results.append(
+                            capture_raw_frame_result(
+                                atoms_frame,
+                                contexts[frame_index],
+                                forces_requested=self.verbose >= 1,
+                            )
+                        )
+
+                    self.log_info(
+                        self._trajectory_frame_lines(
+                            idx,
                             atoms_frame,
-                            contexts[frame_index],
-                            forces_requested=self.verbose >= 1,
+                            energy_hartree,
+                            forces=forces,
                         )
                     )
-
-                self.log_info(
-                    self._trajectory_frame_lines(
-                        idx,
-                        atoms_frame,
-                        energy_hartree,
-                        forces=forces,
-                    )
-                )
 
             # Summary (always shown)
             self.log_info([f"\n{' SUMMARY ':=^80}\n"])

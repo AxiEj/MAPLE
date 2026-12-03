@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
+from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.function.calculator.route2._mace_polar_torch_calculator import (
     ExpectedChildIdentity,
     RegisteredSPCollectionCalculatorFactory,
@@ -209,11 +209,13 @@ class _OneCallCalculator(Calculator):
         self._state["forwards"] = forwards + 1
         if self._index == self._state.get("fail_at"):
             raise RuntimeError("injected evaluation failure")
+        # Publish like a real MAPLE calculator: Hartree and Hartree/A for
+        # a frame whose eV energy is index + 1.
         value = float(self._index + 1)
         self.results = {
-            "energy": value,
-            "free_energy": value,
-            "forces": np.full((len(atoms), 3), -value),
+            "energy": value * EV2HARTREE,
+            "free_energy": value * EV2HARTREE,
+            "forces": np.full((len(atoms), 3), -value * EV2HARTREE),
         }
         if self._index == self._state.get("mutate_at"):
             atoms.positions[0, 0] += 0.25
@@ -1107,7 +1109,6 @@ def test_engine_routes_collection_through_dispatcher_and_single_point(
     )
     from maple.function.dispatcher import channel as channel_module
     from maple.function.dispatcher.dispatcher import Dispatcher
-    from maple.function.dispatcher import legacy_units
     from maple.function.engine import engine
 
     input_path = tmp_path / "engine.inp"
@@ -1125,10 +1126,9 @@ def test_engine_routes_collection_through_dispatcher_and_single_point(
     )
     state: dict[str, object] = {"forwards": 0}
     authority = _authority(monkeypatch, state)
-    counts = {"resolve": 0, "preflight": 0, "units": 0, "executor": 0, "sp": 0}
+    counts = {"resolve": 0, "preflight": 0, "executor": 0, "sp": 0}
     real_resolve = channel_module.resolve_dispatch_request
     real_preflight = channel_module.preflight_dispatch_request
-    real_units = legacy_units.legacy_hartree_job_calculators
     real_executor = Dispatcher._dispatch_legacy
     real_sp_init = SinglePoint.__init__
 
@@ -1139,12 +1139,6 @@ def test_engine_routes_collection_through_dispatcher_and_single_point(
     def counted_preflight(*args, **kwargs):
         counts["preflight"] += 1
         return real_preflight(*args, **kwargs)
-
-    @contextmanager
-    def counted_units(atoms):
-        counts["units"] += 1
-        with real_units(atoms):
-            yield
 
     def counted_executor(self, *args, **kwargs):
         counts["executor"] += 1
@@ -1162,7 +1156,6 @@ def test_engine_routes_collection_through_dispatcher_and_single_point(
     monkeypatch.setattr(
         channel_module, "preflight_dispatch_request", counted_preflight
     )
-    monkeypatch.setattr(legacy_units, "legacy_hartree_job_calculators", counted_units)
     monkeypatch.setattr(Dispatcher, "_dispatch_legacy", counted_executor)
     monkeypatch.setattr(SinglePoint, "__init__", counted_sp_init)
     monkeypatch.setattr(
@@ -1180,7 +1173,6 @@ def test_engine_routes_collection_through_dispatcher_and_single_point(
     assert counts == {
         "resolve": 1,
         "preflight": 1,
-        "units": 1,
         "executor": 1,
         "sp": 1,
     }

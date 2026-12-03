@@ -268,18 +268,24 @@ def capture_raw_frame_result(
     *,
     forces_requested: bool,
 ) -> SPFrameResult:
-    """Copy canonical raw eV E/F immediately, before another frame advances."""
+    """Copy canonical E/F immediately, before another frame advances.
+
+    Calculator results are Hartree / Hartree/A (MAPLE convention); the frame
+    record keeps its eV schema, so both are converted once with EV2HARTREE.
+    """
+
+    from maple.function.calculator.calculator_base import EV2HARTREE
 
     results = getattr(_raw_calculator(atoms), "results", {}) or {}
     if "energy" not in results:
         raise RuntimeError("Single-point calculator did not retain raw energy_eV.")
-    energy = float(results["energy"])
+    energy = float(results["energy"]) / EV2HARTREE
     if not np.isfinite(energy):
         raise RuntimeError("Single-point raw energy_eV is nonfinite.")
     forces_record = None
     force_scope = None
     if forces_requested:
-        forces = np.array(results.get("forces"), dtype=np.float64, copy=True)
+        forces = np.array(results.get("forces"), dtype=np.float64, copy=True) / EV2HARTREE
         if forces.shape != (len(atoms), 3) or not np.isfinite(forces).all():
             raise RuntimeError("Single-point raw forces must be finite N-by-3.")
         forces_record = _cartesian_rows(forces)

@@ -33,7 +33,10 @@ def remember_initial(algorithm, energy, max_force, rms_force):
 
 
 def finish_direction(algorithm, title, records, energy_ts, reason, converged):
-    result = {"title": title, "records": records, "E_ts": energy_ts}
+    # Keys every IRC direction result carries (mainline batch/results contract);
+    # Route-2 non-MD runs add their termination fields below.
+    result = {"title": title, "records": records, "E_ts": energy_ts,
+              "iterations": len(records) - 1, "converged": converged}
     if is_nonmd(algorithm):
         last = records[-1] if records else None
         result.update(

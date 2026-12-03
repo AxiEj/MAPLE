@@ -15,7 +15,6 @@ from ase import Atoms
 from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.function.calculator.route2 import PureMACEPolarDDXCalculator
 from maple.function.calculator.route2 import is_pure_mace_polar_workflow_calculator
-from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
 from maple.function.dispatcher.dispatcher import Dispatcher
 from maple.function.calculator.set_calculator import SetCalculator
 from maple.function.read.command_control import CommandControl
@@ -30,9 +29,6 @@ def test_public_workflow_marker_is_not_calculator_identity():
     impostor = SimpleNamespace(workflow_kind="pure-frozen-total-pes")
     assert not is_pure_mace_polar_workflow_calculator(impostor)
     assert is_pure_mace_polar_workflow_calculator(_fake_calculator())
-    assert is_pure_mace_polar_workflow_calculator(
-        LegacyHartreeJobView(_fake_calculator())
-    )
 
 
 def test_legacy_pyddx_rejects_pure_total_pes_before_engine_construction(monkeypatch):
@@ -424,8 +420,10 @@ def test_pure_calculator_uses_total_pes_energy_without_legacy_double_counting() 
 
     assert calculator.workflow_kind == "pure-frozen-total-pes"
     assert calculator.solvent_correction is None
-    assert energy == pytest.approx(state.total_energy_eV)
-    assert energy != pytest.approx(state.total_energy_eV + state.vacuum_energy_eV)
+    assert energy == pytest.approx(state.total_energy_eV * EV2HARTREE)
+    assert energy != pytest.approx(
+        (state.total_energy_eV + state.vacuum_energy_eV) * EV2HARTREE
+    )
 
 
 def test_pure_calculator_reuses_one_total_state_for_same_geometry_energy_and_force() -> (
@@ -440,7 +438,7 @@ def test_pure_calculator_reuses_one_total_state_for_same_geometry_energy_and_for
     forces = atoms.get_forces()
 
     assert np.isfinite(energy)
-    np.testing.assert_allclose(forces, -atoms.positions)
+    np.testing.assert_allclose(forces, -atoms.positions * EV2HARTREE)
     assert pes.solve_calls == 1
     assert pes.force_calls == 1
 
@@ -491,7 +489,7 @@ def test_pure_calculator_hessian_is_cached_raw_eV_and_returned_by_copy() -> None
 
     assert pes.hessian_calls == 1
     assert calculator.last_hessian_evaluation.raw_hessian_eV_per_A2[0, 0] == 1.0
-    assert second[0, 0] == 1.0
+    assert second[0, 0] == EV2HARTREE
     assert calculator.last_hessian_evaluation.topology_guard_status == (
         "bounded-topology-noise-experimental"
     )
@@ -514,37 +512,40 @@ def test_pure_calculator_rejects_constrained_full_hessian() -> None:
         _fake_calculator().get_hessian(atoms)
 
 
-def test_pure_calculator_hvp_tuple_uses_public_eV_units() -> None:
+def test_pure_calculator_hvp_tuple_uses_hartree_units() -> None:
     atoms = _water()
     calculator = _fake_calculator()
     direction = np.linspace(-0.4, 0.4, 9).reshape(3, 3)
 
     hvp, forces, energy = calculator.get_hvp(atoms, direction)
 
-    np.testing.assert_allclose(np.asarray(hvp), direction.reshape(-1))
-    np.testing.assert_allclose(np.asarray(forces), -atoms.positions.reshape(-1))
+    np.testing.assert_allclose(np.asarray(hvp), direction.reshape(-1) * EV2HARTREE)
+    np.testing.assert_allclose(
+        np.asarray(forces), -atoms.positions.reshape(-1) * EV2HARTREE
+    )
     expected = 1.25 + 0.5 * float(np.vdot(atoms.positions, atoms.positions))
-    assert float(energy) == pytest.approx(expected)
+    assert float(energy) == pytest.approx(expected * EV2HARTREE)
 
 
-def test_legacy_job_view_converts_pure_hessian_and_hvp_exactly_once() -> None:
+def test_pure_hessian_and_hvp_convert_the_ev_records_exactly_once() -> None:
     atoms = _water()
     calculator = _fake_calculator()
-    view = LegacyHartreeJobView(calculator)
     direction = np.ones((3, 3))
 
-    np.testing.assert_allclose(view.get_hessian(atoms), np.eye(9) * EV2HARTREE)
-    hvp, forces, energy = view.get_hvp(atoms, direction)
+    np.testing.assert_allclose(calculator.get_hessian(atoms), np.eye(9) * EV2HARTREE)
+    np.testing.assert_allclose(
+        calculator.last_hessian_evaluation.hessian_eV_per_A2, np.eye(9)
+    )
+    hvp, forces, energy = calculator.get_hvp(atoms, direction)
     np.testing.assert_allclose(np.asarray(hvp), np.ones(9) * EV2HARTREE)
     np.testing.assert_allclose(
         np.asarray(forces), -atoms.positions.reshape(-1) * EV2HARTREE
     )
     expected = 1.25 + 0.5 * float(np.vdot(atoms.positions, atoms.positions))
     assert float(energy) == pytest.approx(expected * EV2HARTREE)
-    np.testing.assert_allclose(calculator.get_hessian(atoms), np.eye(9))
 
 
-def test_dispatcher_single_point_uses_pure_total_pes_through_legacy_boundary(
+def test_dispatcher_single_point_uses_pure_total_pes_in_hartree_once(
     tmp_path,
 ) -> None:
     atoms = _water()
@@ -557,7 +558,9 @@ def test_dispatcher_single_point_uses_pure_total_pes_through_legacy_boundary(
 
     assert atoms.calc is calculator
     state = calculator.last_energy_state
-    assert calculator.results["energy"] == pytest.approx(state.total_energy_eV)
+    assert calculator.results["energy"] == pytest.approx(
+        state.total_energy_eV * EV2HARTREE
+    )
     assert f"Energy: {state.total_energy_eV * EV2HARTREE:.10f} Hartree" in (
         output.read_text(encoding="utf-8")
     )

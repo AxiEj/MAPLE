@@ -8,8 +8,6 @@ import pytest
 import torch
 from ase import Atoms
 
-from maple.function.calculator.calculator_base import EV2HARTREE
-from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
 from maple.function.dispatcher.pure_nonmd_status import NonMDWorkflowFailure
 from maple.function.dispatcher.ts.algorithm.dimer import Dimer, DimerParams
 from maple.function.dispatcher.ts.algorithm.dimer_translation import (
@@ -26,6 +24,8 @@ def _set_item(container, key, value):
 
 
 class ExactQuadratic:
+    """Hartree-native quadratic PES publishing the MAPLE HVP tuple directly."""
+
     def __init__(self, hessian, *, fail_on_call=None):
         self.hessian = np.asarray(hessian, dtype=np.float64)
         self.fail_on_call = fail_on_call
@@ -41,9 +41,9 @@ class ExactQuadratic:
         force = -(self.hessian @ x)
         hvp = self.hessian @ direction
         return (
-            torch.as_tensor(hvp / EV2HARTREE, dtype=torch.float64),
-            torch.as_tensor(force / EV2HARTREE, dtype=torch.float64),
-            torch.tensor(energy / EV2HARTREE, dtype=torch.float64),
+            torch.as_tensor(hvp, dtype=torch.float64),
+            torch.as_tensor(force, dtype=torch.float64),
+            torch.tensor(energy, dtype=torch.float64),
         )
 
 
@@ -72,7 +72,7 @@ def _job(tmp_path, hessian, x, **overrides):
         "H2", positions=np.asarray(x, dtype=np.float64).reshape(2, 3),
         info={"charge": 0, "mult": 1},
     )
-    atoms.calc = LegacyHartreeJobView(calculator)
+    atoms.calc = calculator
     params = {
         "n_init": "given",
         "n_given": N.copy(),
@@ -359,7 +359,7 @@ def test_invalid_translation_control_is_rejected_before_physical_evaluation(
     hessian = np.diag([-1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
     calculator = ExactQuadratic(hessian)
     atoms = Atoms("H2", positions=np.zeros((2, 3)), info={"charge": 0, "mult": 1})
-    atoms.calc = LegacyHartreeJobView(calculator)
+    atoms.calc = calculator
     params = {"n_init": "given", "n_given": N, "remove_rigid": False, name: value}
 
     with pytest.raises((TypeError, ValueError)):
@@ -375,7 +375,7 @@ def test_trial_metrics_use_evaluated_geometry_displacement(tmp_path):
     atoms = Atoms(
         "H2", positions=initial.reshape(2, 3), info={"charge": 0, "mult": 1}
     )
-    atoms.calc = LegacyHartreeJobView(calculator)
+    atoms.calc = calculator
     job = Dimer(
         str(tmp_path / "adjusted.out"),
         atoms,

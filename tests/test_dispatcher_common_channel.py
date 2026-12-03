@@ -11,7 +11,6 @@ def test_legacy_executor_contains_only_task_execution_not_threshold_preparation(
     assert "_apply_v4_irc_threshold_precedence" not in source
     assert "is_pure_" not in source
 
-from contextlib import contextmanager
 from dataclasses import fields
 from types import SimpleNamespace
 
@@ -330,20 +329,12 @@ def test_preflight_failure_has_no_executor_or_sidecar(monkeypatch, tmp_path):
 
 
 def test_ordinary_request_uses_one_executor_and_keeps_raw_return(monkeypatch, tmp_path):
-    import maple.function.dispatcher.legacy_units as legacy_units
-
     monkeypatch.setattr(
         channel,
         "resolve_dispatch_request",
         lambda *args: _resolved(CanonicalFamily.ORDINARY),
     )
     monkeypatch.setattr(channel, "preflight_dispatch_request", lambda *args: None)
-
-    @contextmanager
-    def unchanged_units(atoms):
-        yield
-
-    monkeypatch.setattr(legacy_units, "legacy_hartree_job_calculators", unchanged_units)
     dispatcher = Dispatcher()
     sentinel = object()
     calls = []

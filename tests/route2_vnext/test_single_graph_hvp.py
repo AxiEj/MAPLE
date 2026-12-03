@@ -10,6 +10,7 @@ from ase import Atoms
 
 torch = pytest.importorskip("torch")
 
+from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.function.calculator.route2 import PureMACEPolarTorchCalculator
 from maple.function.route2_smd_profiles import route2_smd_profile_spec
 from maple.solvation.coupling.state_equation import geometry_sha256
@@ -575,9 +576,10 @@ def test_ase_hvp_accepts_any_3n_shape_and_returns_legacy_writable_tensors(shape)
     assert hvp.dtype == forces.dtype == energy.dtype == torch.float64
     assert hvp.device.type == forces.device.type == energy.device.type == "cpu"
     assert hvp.is_contiguous() and forces.is_contiguous()
-    np.testing.assert_allclose(hvp.numpy(), 2.0 * direction.reshape(-1))
-    np.testing.assert_allclose(forces.numpy(), 0.125)
-    assert float(energy) == pytest.approx(-2.5)
+    # Hartree-family tuple converted once from the eV evaluation record.
+    np.testing.assert_allclose(hvp.numpy(), 2.0 * EV2HARTREE * direction.reshape(-1))
+    np.testing.assert_allclose(forces.numpy(), 0.125 * EV2HARTREE)
+    assert float(energy) == pytest.approx(-2.5 * EV2HARTREE)
     hvp[0] = 99.0
     forces[0] = 99.0
 
@@ -606,9 +608,9 @@ def test_ase_hvp_returns_defensive_copies_on_repeated_calls():
 
     second = calculator.get_hvp(atoms, direction)
 
-    np.testing.assert_array_equal(second[0].numpy(), 2.0)
-    np.testing.assert_array_equal(second[1].numpy(), 0.125)
-    assert float(second[2]) == pytest.approx(-2.5)
+    np.testing.assert_allclose(second[0].numpy(), 2.0 * EV2HARTREE)
+    np.testing.assert_allclose(second[1].numpy(), 0.125 * EV2HARTREE)
+    assert float(second[2]) == pytest.approx(-2.5 * EV2HARTREE)
 
 
 def test_ase_hvp_passes_a_private_direction_copy_to_the_pes():

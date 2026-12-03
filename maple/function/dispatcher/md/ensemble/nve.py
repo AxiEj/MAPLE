@@ -191,8 +191,6 @@ class NVE(JobABC):
             atoms: ASE Atoms object with calculator
             paras: Parameters dictionary from CommandControl
         """
-        from ...legacy_units import require_legacy_hartree_workflow_view
-        require_legacy_hartree_workflow_view(atoms)
         super().__init__(output)
 
         if atoms.calc is None:

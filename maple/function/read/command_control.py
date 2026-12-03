@@ -1,4 +1,5 @@
 import re
+import os
 from dataclasses import dataclass
 from difflib import get_close_matches
 from typing import Any, Callable, Dict, List, Optional
@@ -52,11 +53,60 @@ def is_resolved_collection_parse_failure(error: BaseException) -> bool:
 class CommandControl:
     """
     Parse and validate input settings.
-    One task only: sp/opt/ts/scan/freq/irc/md.
+    One task only: sp/opt/ts/scan/freq/irc/md/parmfit.
     All other settings are global parameters.
     """
+    SUPPORTED_MODELS = {
+        'ani1x',
+        'ani1ccx',
+        'ani2x',
+        'ani1xnr',
+        'ani2xr',
+        'ani2dr',
+        'snn-ani2xr',
+        'ani-mbis',
+        'aimnet2',
+        'aimnet2-nse',
+        'aimnet2-rxn',
+        'aimnet2-pd',
+        'aimnet2-b973c',
+        'aimnet2-2025',
+        'mace-off-23s',
+        'mace-off-23m',
+        'mace-off-23l',
+        'mace-off-23bm',
+        'mace-off-24m',
+        'mace-les-off',
+        'egret-1',
+        'egret-1e',
+        'egret-1m',
+        'egret-1s',
+        'egret-1t',
+        'mace-omol-0',
+        'mace-polar-1s',
+        'mace-polar-1m',
+        'mace-polar-1l',
+        'fennix-bio-1s',
+        'fennix-bio-1m',
+        'grace-off-1s',
+        'grace-off-1m',
+        'grace-off-1l',
+        'grace-off-2s',
+        'grace-off-2m',
+        'grace-off-2l',
+        'so3lr',
+        'so3lr-tauri-s', 
+        'so3lr-tauri-m', 
+        'so3lr-tauri-l',
+        'allegro-fm-256',
+        'allegro-fm-512',
+        'nequip-t3-cosmo',
+        'nequip-t123-cosmo',
+        'nequip-t3-gas',
+        'uma',
+    }
 
-    SUPPORTED_TASKS = {"sp", "opt", "ts", "scan", "freq", "irc", "md"}
+    SUPPORTED_TASKS = {"sp", "opt", "ts", "scan", "freq", "irc", "md", "parmfit"}
 
     SUPPORTED_UMA_TASKS = {"omol", "omat", "oc20", "odac", "omc", "oc22", "oc25"}
     SUPPORTED_UMA_SIZES = {"uma-s-1p1", "uma-s-1p2", "uma-m-1p1"}
@@ -64,6 +114,7 @@ class CommandControl:
     UMA_DEFAULT_SIZE = "uma-s-1p1"  # keep in sync with _uma_calculator.UMA_DEFAULT_SIZE
     SUPPORTED_HESSIAN_MODES = {"analytic", "numerical"}
 
+    # Defaults assigned only when task is selected
     DEFAULTS = {
         "model": None,
         "device": None,
@@ -73,6 +124,7 @@ class CommandControl:
         "ts": {},
         "irc": {"method": "gs"},
         "scan": {},
+        "parmfit": {},
         "freq": {
             "method": "mw",
             "temperature": 298.15,
@@ -116,11 +168,12 @@ class CommandControl:
     IMPLEMENTATION_MAP = {
         "opt": {"lbfgs", "rfo", "sd", "cg", "sdcg", ""},
         "scan": {"lbfgs", "rfo", "sd", "cg", "sdcg"},
-        "ts": {"prfo", "string", "neb", "dimer", "autoneb"},
+        "ts": {"prfo", "string", "neb", "dimer", "autoneb", "dmf"},
         "freq": {"mw", "nonmw", "both", "cartesian-curvature"},
         "sp": set(),
         "irc": {"gs", "hpc", "eulerpc", "lqa"},
         "md": {"nve", "nvt", "npt"},
+        "parmfit": {"refinement", "ncaa", "metalaa"},
     }
     GLOBAL_PARAMS = {
         "model",
@@ -230,6 +283,7 @@ class CommandControl:
     TS_REFINE_MAP = {
         "neb": {"cineb", "nebts"},
         "string": {"cistring", "stringts"},
+        "dmf": {"prfo", "dimer"},
     }
 
     def __init__(self, params: Dict[str, Any], task: str, output_path: Optional[str] = None):
@@ -301,7 +355,7 @@ class CommandControl:
             if paren_val is not None and assign_val is not None:
                 sub = {}
                 cls._parse_nested(sub, paren_val)
-                params[key] = cls._auto_cast(assign_val.strip())
+                params[key] = cls._auto_cast(assign_val.strip(), key)
                 params[f"{key}_options"] = sub
                 log_lines.append(f"Global parameter: {key} = {params[key]} with options {sub}\n")
                 continue
@@ -319,7 +373,7 @@ class CommandControl:
                 continue
 
             if assign_val:
-                value = cls._auto_cast(assign_val.strip())
+                value = cls._auto_cast(assign_val.strip(), key)
                 params[key] = value
                 log_lines.append(f"Global parameter: {key} = {value}\n")
                 continue
@@ -333,6 +387,10 @@ class CommandControl:
             log_lines.append("No task specified. Defaulting to 'sp'.\n")
 
         cls._normalize_params(params)
+        if 'batch_size' in params:
+            size = params['batch_size']
+            if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+                raise ValueError('batch_size must be a positive integer')
         cls._normalize_method_flags(params, task, output_path)
         if _parse_observer is not None:
             _parse_observer(task, params, tuple(log_lines))
@@ -398,7 +456,8 @@ class CommandControl:
             kv = kv.strip()
             if "=" in kv:
                 k, v = kv.split("=", 1)
-                target[CommandControl._normalize_key(k)] = CommandControl._auto_cast(v.strip())
+                nk = CommandControl._normalize_key(k)
+                target[nk] = CommandControl._auto_cast(v.strip(), nk)
             else:
                 target[CommandControl._normalize_key(kv)] = True
 
@@ -427,9 +486,12 @@ class CommandControl:
         return cellpar
 
     @staticmethod
-    def _auto_cast(value: str) -> Any:
+    def _auto_cast(value: str, key: str = "") -> Any:
         if value.lower() in {"true", "false"}:
             return value.lower() == "true"
+        if key == "ion_ff":
+            # ion_ff values like 12_6 are identifiers, not Python numeric literals.
+            return value
         try:
             return int(value)
         except Exception:
@@ -561,6 +623,7 @@ class CommandControl:
             method_params = set().union(*cls.OPT_METHOD_PARAMS.values())
 
         allowed.add("method")
+        allowed.add("batch_size")
         allowed.update(method_params)
         if task == "scan":
             allowed.update(cls.SCAN_PARAMS)

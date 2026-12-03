@@ -263,14 +263,27 @@ def test_string_refinement_reuses_immutable_calculator_and_keeps_typed_failure(m
     assert result['termination_class'] == 'bounded_nonconvergence'
 
 
-def test_cineb_initially_converged_path_has_finite_complete_metrics(tmp_path):
+def _declared_single_point(atoms, **results):
+    """ASE SinglePointCalculator that declares its properties.
+
+    Mainline batch evaluation (``_batch.calculate_batch``) accepts only
+    properties a calculator declares in ``implemented_properties``.
+    """
     from ase.calculators.singlepoint import SinglePointCalculator
+
+    class _Declared(SinglePointCalculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+    return _Declared(atoms, **results)
+
+
+def test_cineb_initially_converged_path_has_finite_complete_metrics(tmp_path):
     from maple.function.dispatcher.ts.algorithm.neb import NEB
     images = []
     for x, energy in ((0.0, 0.0), (1.0, 1.0), (2.0, 0.0)):
         atoms = Atoms('H', positions=[[x, 0, 0]])
-        atoms.calc = SinglePointCalculator(atoms, energy=energy, free_energy=energy,
-                                           forces=np.zeros((1, 3)))
+        atoms.calc = _declared_single_point(atoms, energy=energy, free_energy=energy,
+                                            forces=np.zeros((1, 3)))
         images.append(atoms)
     from maple.function.utility import Molecules
     neb = NEB(str(tmp_path / 'ci.out'), Molecules(images),
@@ -285,13 +298,12 @@ def test_cineb_initially_converged_path_has_finite_complete_metrics(tmp_path):
 
 
 def test_v4_cineb_labels_hei_as_candidate(monkeypatch, tmp_path):
-    from ase.calculators.singlepoint import SinglePointCalculator
     from maple.function.dispatcher.ts.algorithm.neb import NEB
     from maple.function.utility import Molecules
     images = []
     for x, energy in ((0.0, 0.0), (1.0, 1.0), (2.0, 0.0)):
         atoms = Atoms('H', positions=[[x, 0, 0]])
-        atoms.calc = SinglePointCalculator(
+        atoms.calc = _declared_single_point(
             atoms, energy=energy, free_energy=energy, forces=np.zeros((1, 3))
         )
         images.append(atoms)
@@ -324,15 +336,22 @@ def test_v4_autoneb_writes_candidate_list_not_transition_states(monkeypatch, tmp
     job.output = str(tmp_path / 'autoneb.out')
     job.final_images = [atoms]
     job.final_energies = [0.0]
+    job.final_forces = [np.zeros((len(atoms), 3))]
     job.all_intermediates = []
     job.path_tree = {
         'root': SimpleNamespace(
             status='converged', depth=0, images=[atoms], parent=None,
             children=[], hei_idx=0, iteration=1, energies=[0.0], path_id='root',
+            forces=[np.zeros((1, 3))],
         )
     }
     job.root_path_id = 'root'
-    job._collect_all_ts = lambda: setattr(job, 'all_ts', [atoms])
+    def _collect_all_ts():  # mirrors AutoNEB._collect_all_ts: TS list + its E/F
+        job.all_ts = [atoms]
+        job.ts_energies = [0.0]
+        job.ts_forces = [np.zeros((len(atoms), 3))]
+
+    job._collect_all_ts = _collect_all_ts
     job._write_outputs()
     assert (tmp_path / 'autoneb_autoneb_candidate_list.xyz').is_file()
     assert not (tmp_path / 'autoneb_autoneb_ts_list.xyz').exists()

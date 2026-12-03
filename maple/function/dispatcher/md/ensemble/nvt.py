@@ -216,8 +216,6 @@ class NVT(JobABC):
     _THERMOSTAT_CHOICES = {'langevin', 'v-rescale'}
 
     def __init__(self, output: str, atoms: Atoms, paras: Optional[dict] = None):
-        from ...legacy_units import require_legacy_hartree_workflow_view
-        require_legacy_hartree_workflow_view(atoms)
         super().__init__(output)
 
         if atoms.calc is None:

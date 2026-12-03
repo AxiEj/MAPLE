@@ -64,11 +64,12 @@ class _CanonicalFrameCalculator(Calculator):
         self.calculate_calls += 1
         self.requested_properties.append(requested)
         x = float(atoms.positions[0, 0])
-        self.results = {"energy": x * x + 1.0}
+        # MAPLE calculators publish Hartree; SP records convert back to eV.
+        self.results = {"energy": (x * x + 1.0) * EV2HARTREE}
         if "forces" in requested:
             self.results["forces"] = np.array(  # type: ignore[assignment]
                 [[-2.0 * x, 0.0, 0.0]]
-            )
+            ) * EV2HARTREE
 
 
 @dataclass

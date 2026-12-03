@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.function.calculator.route2._mace_polar_frozen_ddx_calculator import (
     PureMACEPolarDDXCalculator,
 )
@@ -90,7 +91,7 @@ def test_energy_then_forces_reuses_the_energy_state() -> None:
     forces = atoms.get_forces()
 
     assert np.isfinite(energy)
-    np.testing.assert_allclose(forces, -atoms.positions)
+    np.testing.assert_allclose(forces, -atoms.positions * EV2HARTREE)
     assert pes.solve_calls == 1
     assert pes.force_calls == 1
     assert pes.force_central_states == [energy_state]
@@ -107,7 +108,7 @@ def test_forces_then_energy_uses_the_force_central_state() -> None:
     force_state = calculator.last_energy_state
     energy = atoms.get_potential_energy()
 
-    np.testing.assert_allclose(forces, -atoms.positions)
+    np.testing.assert_allclose(forces, -atoms.positions * EV2HARTREE)
     assert np.isfinite(energy)
     assert pes.solve_calls == 1
     assert pes.force_calls == 1

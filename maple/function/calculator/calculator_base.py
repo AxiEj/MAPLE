@@ -134,26 +134,38 @@ def parse_bool_option(value, *, name='option'):
 
 
 EV2HARTREE = 1.0 / 27.211386245988
-HARTREE2EV = 1.0 / EV2HARTREE
+
+
+def _convert_properties(result, *, source_unit):
+    """Convert native properties to Hartree/Å conventions; stress stays eV/Å³.
+
+    Multiplication preserves array/Tensor dtype, device and derivative graphs.
+    Neither the input dictionary nor its values are modified.
+    """
+    if source_unit not in ('eV', 'hartree'):
+        raise ValueError(
+            f"Unknown source_unit: {source_unit!r}; expected 'eV' or 'hartree'."
+        )
+    converted = dict(result)
+    if source_unit == 'eV':
+        def convert(value):
+            if isinstance(value, (list, tuple)):
+                return type(value)(convert(item) for item in value)
+            return value * EV2HARTREE
+
+        for name in ('energy', 'free_energy', 'forces', 'hessian', 'hvp', 'virial'):
+            value = result.get(name)
+            if value is not None:
+                converted[name] = convert(value)
+    elif result.get('stress') is not None:
+        converted['stress'] = result['stress'] / EV2HARTREE
+    return converted
 
 
 def _convert_energy_force_units(energy, forces, *, source_unit):
-    """Convert backend outputs to ASE's public eV and eV/Å units.
-
-    Backends declare ``MODEL_ENERGY_UNIT`` honestly.  The exact reciprocal
-    constants above are MAPLE's versioned conversion contract; do not replace
-    them with a runtime ASE/CODATA value because legacy Hartree job output must
-    round-trip without numerical drift.
-    """
-    if source_unit == 'eV':
-        return energy, forces
-    if source_unit == 'hartree':
-        energy_ev = energy * HARTREE2EV
-        forces_ev = forces * HARTREE2EV if forces is not None else None
-        return energy_ev, forces_ev
-    raise ValueError(
-        f"Unknown source_unit: {source_unit!r}; expected 'eV' or 'hartree'."
-    )
+    """Convert backend (energy, forces) to Hartree and Hartree/Å."""
+    result = _convert_properties({'energy': energy, 'forces': forces}, source_unit=source_unit)
+    return result['energy'], result['forces']
 
 
 def init_implicit_solvent(calc, implicit, solvent, device):
@@ -187,67 +199,9 @@ def reject_periodic_atoms(atoms, backend_name: str) -> None:
 
 
 def numerical_hessian_from_atoms(calc, atoms, delta=0.002):
-    """Numerical Hessian via central finite difference on forces.
-
-    Polymorphic: works for any calculator with the ASE protocol
-    (calc.calculate(atoms, properties=['forces'], system_changes=...) writes
-    calc.results['forces'] as a (N, 3) ndarray). Returns float64 ndarray of
-    shape (3N, 3N).
-    """
-    from ase.constraints import FixAtoms
-    from ase.calculators.calculator import all_changes
-
-    old_results = dict(getattr(calc, 'results', {}) or {})
-    old_atoms = getattr(calc, 'atoms', None)
-    try:
-        N = len(atoms)
-        pos0 = atoms.get_positions().copy()
-        fixed = {
-            i
-            for c in getattr(atoms, 'constraints', []) or []
-            if isinstance(c, FixAtoms)
-            for i in c.get_indices()
-        }
-        movable = [i for i in range(N) if i not in fixed]
-
-        H = np.zeros((3 * N, 3 * N), dtype=np.float64)
-        if not movable:
-            return H
-
-        def force_at(positions):
-            at = atoms.copy()
-            at.set_positions(positions)
-            if getattr(atoms, 'constraints', None):
-                at.set_constraint(atoms.constraints)
-            calc.calculate(at, properties=['forces'], system_changes=all_changes)
-            return np.asarray(calc.results['forces'], dtype=np.float64)
-
-        for a in movable:
-            for k in range(3):
-                # Displacing DOF j and measuring all forces yields -dF_i/dx_j = H[i, j],
-                # i.e. column j of the Hessian. Fill the column, then symmetrize to
-                # absorb finite-difference noise (the exact Hessian is symmetric).
-                col = 3 * a + k
-                pos_p = pos0.copy(); pos_p[a, k] += delta
-                Fp = force_at(pos_p)
-                pos_m = pos0.copy(); pos_m[a, k] -= delta
-                Fm = force_at(pos_m)
-                H[:, col] = (-(Fp - Fm) / (2.0 * delta)).reshape(-1)
-
-        H = 0.5 * (H + H.T)
-        if fixed:
-            # PHVA embedding: a frozen atom contributes no Hessian row/column.
-            # Symmetrization would otherwise smear the movable->fixed force
-            # couplings (read from the raw, unconstrained results['forces']) into
-            # the fixed DOFs; zero them so fixed atoms decouple cleanly. No-op when
-            # there are no constraints, so the common path is unchanged.
-            fixed_dofs = [3 * i + k for i in sorted(fixed) for k in range(3)]
-            H[fixed_dofs, :] = 0.0
-            H[:, fixed_dofs] = 0.0
-        return H
-    finally:
-        calc.results = old_results
-        calc.atoms = old_atoms
+    """Central force differences using MAPLE batch or plain ASE evaluation."""
+    from ._batch import numerical_hessian
+    return numerical_hessian(calc, atoms, delta)
 
 
 def hessian_via_double_autograd(energy_fn, leaf):
@@ -256,8 +210,8 @@ def hessian_via_double_autograd(energy_fn, leaf):
     Shared by every CalcABC backend whose ``_analytic_hessian`` builds the
     Hessian one column at a time. ``leaf`` is the position tensor created with
     ``requires_grad=True``; ``energy_fn()`` must return a scalar energy tensor
-    that depends on ``leaf`` in the backend's historical Hessian unit.  The
-    public ``get_hessian`` boundary below converts that array to eV/Å².
+    that depends on ``leaf`` **already in the target unit** (eV-native backends
+    multiply by ``EV2HARTREE`` inside ``energy_fn``; ANI is Hartree-native).
 
     Returns a ``(3N, 3N)`` float ndarray. Polymorphic over ``leaf`` shape —
     ``(N, 3)`` for MACE-style backends and ``(1, N, 3)`` for ANI both flatten to
@@ -275,33 +229,24 @@ def hessian_via_double_autograd(energy_fn, leaf):
     return hessian.detach().cpu().numpy()
 
 
-class _PublicHessianArray(np.ndarray):
-    """Internal marker preventing a second conversion in ``results``."""
-
-
-def _public_hessian(hessian, *, source_unit: str):
-    array = np.asarray(hessian, dtype=float)
-    if source_unit == "hartree":
-        array = array * HARTREE2EV
-    elif source_unit != "eV":
-        raise ValueError(
-            f"Unknown Hessian source unit {source_unit!r}; expected 'eV' or 'hartree'."
-        )
-    return array.view(_PublicHessianArray)
-
-
 def _property_list(properties):
-    return ['energy'] if properties is None else properties
+    return ['energy'] if properties is None else ([properties] if isinstance(properties, str) else list(properties))
+
+
+def _state_value(value):
+    if isinstance(value, np.ndarray):
+        return (value.shape, value.dtype.str, value.tobytes())
+    if isinstance(value, dict):
+        return tuple((key, _state_value(item)) for key, item in sorted(value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_state_value(item) for item in value)
+    return value if isinstance(value, (str, int, float, bool, type(None))) else str(value)
 
 
 class CalcABC(ase.calculators.calculator.Calculator):
     # Protocol attributes — each subclass overrides what's relevant.
     MODEL_NAMES: tuple = ()
     MODEL_ENERGY_UNIT: str = 'eV'
-    # Existing analytic implementations historically differentiate an
-    # explicitly Hartree-scaled energy.  Keep that private convention while
-    # exposing only ASE-standard eV/Å² from get_hessian/results.
-    ANALYTIC_HESSIAN_UNIT: str = 'hartree'
     SUPPORTED_HESSIAN_MODES: tuple = ('numerical',)
     SUPPORTS_CHARGE_MULT: bool = False
     SUPPORTS_PBC: bool = False
@@ -310,14 +255,48 @@ class CalcABC(ase.calculators.calculator.Calculator):
     # None keeps legacy/plugins permissive. Shipped backends set an explicit
     # tuple so input typos fail before a model is loaded.
     OPTION_KEYS: tuple | None = None
-    # Constructor kwarg that accepts an explicit user model_path, if any.
-    MODEL_PATH_OPTION: str | None = None
     RESULT_COMPOSITION = ResultComposition.NATIVE_PLUS_OPTIONAL_ADDITIVE
 
     def __init__(self):
         super().__init__()
+        self._input_state = None
+
+    def _calculation_state(self, atoms):
+        info = getattr(atoms, 'info', {})
+        arrays = getattr(atoms, 'arrays', {})
+        keys = ('charge', 'total_charge', 'mult', 'multiplicity', 'external_field', 'external_potential')
+        config = ('device', 'dtype', 'lr', 'lr_cutoff', 'hessian', 'd4', 'implicit', 'solvent')
+        return _state_value(([(key, info.get(key)) for key in keys],
+                             [(key, arrays.get(key)) for key in ('external_field', 'external_potential')],
+                             [(key, getattr(self, key, None)) for key in config]))
+
+    def check_state(self, atoms, tol=1e-15):
+        changes = super().check_state(atoms, tol=tol)
+        if self._input_state != self._calculation_state(atoms):
+            changes.append('calculation_context')
+        return changes
+
+    def calculate_batch(self, atoms_list, properties=None, batch_size=None):
+        from ._batch import calculate_batch
+        return calculate_batch(self, atoms_list, properties, batch_size)
+
+    def _calculate_batch(self, atoms_list, properties):
+        return NotImplemented
+
+    def _batch_key(self, atoms):
+        return ()
+
+    def _store_properties(self, atoms, result):
+        self._finalize_results(atoms, energy=result['energy'][0],
+                               forces=result.get('forces', [None])[0],
+                               hessian=result.get('hessian', [None])[0], unit='hartree')
+        for name, values in result.items():
+            if name not in {'energy', 'forces', 'hessian'}:
+                self.results[name] = values[0]
 
     def _reject_unsupported_pbc(self, atoms) -> None:
+        if getattr(self, 'solvent_correction', None) is not None and atoms_has_pbc(atoms):
+            raise ValueError('Implicit GBSA/QEq solvent correction has no periodic implementation')
         if not self.SUPPORTS_PBC:
             reject_periodic_atoms(atoms, type(self).__name__)
 
@@ -347,7 +326,8 @@ class CalcABC(ase.calculators.calculator.Calculator):
 
     @staticmethod
     def _total_charge_from_atoms(atoms) -> float:
-        charge = getattr(atoms, "info", {}).get("charge", None)
+        info = getattr(atoms, 'info', {})
+        charge = info.get('total_charge', info.get('charge'))
         if charge is not None:
             return float(charge)
 
@@ -364,12 +344,37 @@ class CalcABC(ase.calculators.calculator.Calculator):
         properties=None,
         system_changes=ase.calculators.calculator.all_changes,
     ):
+        """Evaluate one ASE request and store its results through the shared lifecycle."""
+        properties = self._normalize_properties(properties)
         self._validate_result_composition()
         target_atoms = atoms if atoms is not None else getattr(self, 'atoms', None)
+        # A failed direct request must never leave a prior geometry/state's
+        # results attached to ASE's newly copied atoms.
+        self.results = {}
         self._reject_unsupported_pbc(target_atoms)
         properties = reject_implicit_solvent_derivatives(self, properties)
+        unknown = set(properties) - set(self.implemented_properties)
+        if unknown:
+            raise ase.calculators.calculator.PropertyNotImplementedError(
+                f'Unsupported calculator properties: {sorted(unknown)}')
+        if system_changes is None:
+            system_changes = ase.calculators.calculator.all_changes
         super().calculate(atoms, properties, system_changes)
-        return target_atoms
+        self._input_state = self._calculation_state(target_atoms)
+        evaluate = getattr(self, '_calculate', None)
+        if evaluate is None:
+            # Legacy calculators call super() before performing their own evaluation.
+            return target_atoms
+        requested = ['energy' if name == 'free_energy' else name for name in properties]
+        requested = list(dict.fromkeys(['energy', *requested]))
+        numerical = ('hessian' in requested and
+                     getattr(self, 'hessian', self.SUPPORTED_HESSIAN_MODES[0]) == 'numerical')
+        if numerical:
+            requested.remove('hessian')
+        result = evaluate([target_atoms], requested)
+        if numerical:
+            result['hessian'] = [self.get_hessian(target_atoms)]
+        self._store_properties(target_atoms, result)
 
     @classmethod
     def build_kwargs_from_options(cls, model, model_options, *, resolved_model_path=None):
@@ -385,17 +390,15 @@ class CalcABC(ase.calculators.calculator.Calculator):
         """Single entry: unit conversion + implicit-solvent + write self.results.
 
         Backends pass the pure model outputs (in the unit declared by
-        MODEL_ENERGY_UNIT). This method converts to ASE public units (eV and
-        eV/Å), then optionally adds the Hartree-native implicit-solvent
-        correction after an explicit conversion, then writes self.results.
+        MODEL_ENERGY_UNIT). This method converts to Hartree, then optionally
+        adds the implicit-solvent correction, then writes self.results.
         """
         self._validate_result_composition()
         source_unit = unit if unit is not None else self.MODEL_ENERGY_UNIT
-        energy_ev, forces_ev = _convert_energy_force_units(
+        energy_ha, forces_ha = _convert_energy_force_units(
             energy, forces, source_unit=source_unit
         )
-        gas_energy_ev = float(energy_ev)
-        gas_energy_ha = gas_energy_ev * EV2HARTREE
+        gas_energy_ha = float(energy_ha)
         structured_solvation_result = None
 
         if getattr(self, 'solvent_correction', None) is not None:
@@ -412,59 +415,52 @@ class CalcABC(ase.calculators.calculator.Calculator):
                 ):
                     solvent_result = self.solvent_correction.evaluate(
                         atoms,
-                        need_forces=forces_ev is not None,
+                        need_forces=forces_ha is not None,
                         calculator=self,
                     )
                 else:
                     solvent_result = self.solvent_correction.evaluate(
                         atoms,
-                        need_forces=forces_ev is not None,
+                        need_forces=forces_ha is not None,
                     )
-                energy_ev = energy_ev + (
-                    float(solvent_result.energy_hartree) * HARTREE2EV
-                )
-                if forces_ev is not None:
+                energy_ha = energy_ha + float(solvent_result.energy_hartree)
+                if forces_ha is not None:
                     if solvent_result.forces_hartree_per_angstrom is None:
                         raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
-                    forces_ev = np.asarray(forces_ev) + np.asarray(
+                    forces_ha = np.asarray(forces_ha) + np.asarray(
                         solvent_result.forces_hartree_per_angstrom
-                    ) * HARTREE2EV
+                    )
                 self.solvation_result = solvent_result
                 structured_solvation_result = solvent_result
             else:
-                if forces_ev is not None:
+                if forces_ha is not None:
                     raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
                 solvent_energy = self.implicit_solv_energy(atoms)
                 se = solvent_energy.item() if hasattr(solvent_energy, 'item') else float(solvent_energy)
-                energy_ev = energy_ev + se * HARTREE2EV
+                energy_ha = energy_ha + se
 
         # Sole results-writing chokepoint for every CalcABC backend: clear first
         # so an energy-only call cannot inherit stale forces/hessian from a
         # previous forces/hessian call on the same calculator instance.
         self.results = {}
-        self.results['energy'] = float(energy_ev)
-        self.results['free_energy'] = float(energy_ev)
-        if forces_ev is not None:
-            self.results['forces'] = forces_ev
+        self.results['energy'] = float(energy_ha)
+        self.results['free_energy'] = float(energy_ha)
+        if forces_ha is not None:
+            self.results['forces'] = forces_ha
         if hessian is not None:
-            if isinstance(hessian, _PublicHessianArray):
-                self.results['hessian'] = np.asarray(hessian)
-            else:
-                # Direct backend forward Hessians predate get_hessian and are
-                # Hartree/Å².  Convert exactly once at the results boundary.
-                self.results['hessian'] = np.asarray(hessian) * HARTREE2EV
+            self.results['hessian'] = hessian
         if structured_solvation_result is not None:
             result = structured_solvation_result
             self.results['solvation'] = {
                 # Backward-compatible key plus an explicit role/name.  This is
-                # the additive solvation correction, never the combined ASE
-                # total stored in results['energy'].
+                # the additive solvation correction, never the combined total
+                # stored in results['energy'].
                 'energy_hartree': float(result.energy_hartree),
                 'energy_role': 'solvation_correction',
                 'solvation_correction_hartree': float(result.energy_hartree),
                 'delta_g_solv_hartree': float(result.energy_hartree),
                 'gas_energy_hartree': gas_energy_ha,
-                'combined_energy_hartree': float(energy_ev) * EV2HARTREE,
+                'combined_energy_hartree': float(energy_ha),
                 'components_hartree': dict(result.components_hartree),
                 'leaf_components_hartree': dict(result.leaf_components_hartree),
                 'derived_totals_hartree': dict(result.derived_totals_hartree),
@@ -476,22 +472,17 @@ class CalcABC(ase.calculators.calculator.Calculator):
 
     def get_hessian(self, atoms, delta: float = 0.002):
         """Dispatch on self.hessian. Subclasses may override for backend autograd."""
-        self._reject_unsupported_pbc(atoms)
         mode = getattr(self, 'hessian', self.SUPPORTED_HESSIAN_MODES[0])
         if mode == 'analytic':
+            self._reject_unsupported_pbc(atoms)
             if getattr(self, 'solvent_correction', None) is not None:
                 raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
-            return _public_hessian(
-                self._analytic_hessian(atoms),
-                source_unit=self.ANALYTIC_HESSIAN_UNIT,
-            )
+            return np.asarray(self._analytic_hessian(atoms))
         if mode == 'numerical':
             if getattr(self, 'solvent_correction', None) is not None:
                 raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
-            return _public_hessian(
-                numerical_hessian_from_atoms(self, atoms, delta),
-                source_unit="eV",
-            )
+            from ._batch import numerical_hessian
+            return numerical_hessian(self, atoms, delta)
         raise ValueError(f"Unknown hessian mode: {mode!r}")
 
     def _analytic_hessian(self, atoms):

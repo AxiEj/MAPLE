@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from ase.calculators.calculator import all_changes
 
-from maple.function.calculator.calculator_base import CalcABC, ResultComposition
+from maple.function.calculator.calculator_base import CalcABC, EV2HARTREE, ResultComposition
 from maple.function.calculator.extra_correction.implicit.route2_domain import (
     validate_route2_domain,
 )
@@ -73,7 +73,11 @@ def _validate_cuda_device(device: str) -> None:
 
 
 class PureMACEPolarDDXCalculator(CalcABC):
-    """Expose one source-bound total PES through ASE-standard eV units.
+    """Expose one source-bound total PES to MAPLE jobs in Hartree units.
+
+    Public results, Hessians and HVPs follow MAPLE's mainline calculator
+    convention (Hartree, Hartree/A, Hartree/A^2); the PES evaluation records
+    stay in eV and are converted here exactly once.
 
     Production construction always loads the official MACE-POLAR-1-M
     CPU/float64 adapter and then calls the exact registered point-l1 ddPCM +
@@ -438,7 +442,7 @@ class PureMACEPolarDDXCalculator(CalcABC):
                 "The pure frozen workflow fixes the Richardson coarse step at 0.004 A."
             )
         evaluation = self.get_hessian_evaluation(atoms)
-        return np.array(evaluation.hessian_eV_per_A2, dtype=float, copy=True)
+        return np.array(evaluation.hessian_eV_per_A2, dtype=float, copy=True) * EV2HARTREE
 
     def get_hvp(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, atoms, n: np.ndarray
@@ -457,22 +461,25 @@ class PureMACEPolarDDXCalculator(CalcABC):
         energy_sample = getattr(force_evaluation, "energy_sample", None)
         energy = getattr(energy_sample, "energy_eV", None)
         if forces is None or energy is None:
+            # Public results are already Hartree / Hartree/A.
             self.calculate(atoms, properties=["energy", "forces"], system_changes=[])
-            forces = self.results["forces"]
-            energy = self.results["energy"]
+            forces = np.asarray(self.results["forces"], dtype=float)
+            energy = float(self.results["energy"])
+        else:
+            forces = np.asarray(forces, dtype=float) * EV2HARTREE
+            energy = float(energy) * EV2HARTREE
+        hvp_hartree = np.asarray(evaluation.hvp_eV_per_A2, dtype=float) * EV2HARTREE
         try:
             import torch
 
             dtype = torch.float64
-            hvp = torch.as_tensor(
-                np.asarray(evaluation.hvp_eV_per_A2).reshape(-1), dtype=dtype
-            )
+            hvp = torch.as_tensor(hvp_hartree.reshape(-1), dtype=dtype)
             force_tensor = torch.as_tensor(np.asarray(forces).reshape(-1), dtype=dtype)
             energy_tensor = torch.as_tensor(float(energy), dtype=dtype)
             return hvp, force_tensor, energy_tensor
         except ImportError:
             return (
-                np.asarray(evaluation.hvp_eV_per_A2).reshape(-1),
+                hvp_hartree.reshape(-1),
                 np.asarray(forces).reshape(-1),
                 float(energy),
             )
@@ -487,7 +494,6 @@ def is_pure_mace_polar_workflow_calculator(calculator: object) -> bool:
     match the registry.
     """
 
-    from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
     from ._mace_polar_torch_calculator import (
         is_pure_mace_polar_torch_calculator,
     )
@@ -496,8 +502,6 @@ def is_pure_mace_polar_workflow_calculator(calculator: object) -> bool:
         return True
 
     candidate = calculator
-    if type(candidate) is LegacyHartreeJobView:
-        candidate = candidate.raw_calculator
     if type(candidate) is not PureMACEPolarDDXCalculator:
         return False
     if not isinstance(candidate.profile_spec, Route2SMDProfileSpec):
@@ -525,11 +529,7 @@ def is_pure_mace_polar_workflow_calculator(calculator: object) -> bool:
 def is_pure_mace_polar_nonmd_calculator(calculator: object) -> bool:
     """Return whether a calculator has an exact canonical v2 non-MD identity."""
 
-    from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
-
     candidate = calculator
-    if type(candidate) is LegacyHartreeJobView:
-        candidate = candidate.raw_calculator
     return bool(
         type(candidate) is PureMACEPolarDDXCalculator
         and is_pure_mace_polar_workflow_calculator(calculator)

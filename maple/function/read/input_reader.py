@@ -10,7 +10,7 @@ import torch
 from .filereader import XYZReader
 from .filereader import PostReader
 from .filereader import XYZTrajReader
-from .filereader import MOL2Reader
+from .filereader import MOL2Reader, PDBReader
 from .command_control import CommandControl, command_control_parse_context
 
 from .header.header import banner_text, print_banner
@@ -116,8 +116,8 @@ class InputReader():
             #   1) SETTINGS  : consecutive lines starting with '#' at the top
             #                  (blank lines allowed; they are not part of settings)
             #   2) MOLECULES : lines that are either blank, '&',
-            #                  'XYZ /abs/path', 'MOL2 /abs/path', or atomic
-            #                  lines 'Elem x y z'
+            #                  'XYZ /abs/path', 'MOL2 /abs/path', 'PDB /abs/path',
+            #                  or atomic lines 'Elem x y z'
             #                  (supports scientific notation). Arbitrary blank
             #                  lines INSIDE this section are allowed.
             #                  The section ends at the first non-matching, non-blank line.
@@ -172,10 +172,14 @@ class InputReader():
             def is_valid_inline_atom_line(s: str) -> bool:
                 return atom_line_re.match(s) is not None and len(s.split()) in (4, 7)
 
+            def is_pdb_ref(s: str) -> bool:
+                parts = s.split(maxsplit=1)
+                return bool(parts) and parts[0].upper() == 'PDB'
+
             def is_coord_like(s: str) -> bool:
                 if s == '' or s == '&':
                     return True
-                if is_xyz_ref(s):
+                if is_xyz_ref(s) or is_pdb_ref(s):
                     return True
                 if charge_mult_re.match(s):
                     return True
@@ -441,7 +445,13 @@ class InputReader():
 
         # Return Atoms if single structure, Molecules if multiple
         if isinstance(atoms_or_list, list):
-            return Molecules(atoms_or_list)
+            # Groups refer to the final post-processed objects, in file order.
+            offset = 0
+            input_groups = []
+            for size in self._input_group_sizes:
+                input_groups.append(atoms_or_list[offset:offset + size])
+                offset += size
+            return Molecules(atoms_or_list, input_groups=input_groups)
         else:
             return atoms_or_list
 
@@ -717,6 +727,7 @@ class InputReader():
                 raise ValueError("No coordinate groups found in the input.")
 
             atoms_list: List[Atoms] = []
+            self._input_group_sizes = []
             group_counter = 0
 
             # Get input file directory for resolving relative paths
@@ -779,6 +790,75 @@ class InputReader():
 
                 all_xyz = all(is_file_reference(t) for t in tokens)
                 any_xyz = any(is_file_reference(t) for t in tokens)
+                all_pdb = all(t.upper().startswith("PDB ") for t in tokens)
+                any_pdb = any(t.upper().startswith("PDB ") for t in tokens)
+
+                if any_pdb and self._collection_mode:
+                    raise ValueError(
+                        "SP mode=collection snapshots XYZ, XYZTRAJ, MOL2 and inline "
+                        "coordinates only; PDB references are not supported."
+                    )
+                if self.jobtype == "parmfit" and all_pdb:
+                    if len(blocks) != 1 or len(tokens) != 1:
+                        raise ValueError("parmfit requires exactly one PDB file reference block: PDB <path>.")
+                    parts = tokens[0].split(maxsplit=1)
+                    if len(parts) != 2:
+                        raise ValueError(f"Invalid PDB reference line: '{tokens[0]}'")
+
+                    file_path = parts[1]
+                    resolved = PDBReader.resolve_path(file_path, base_dir=input_dir)
+                    self.command_control.params["pdb"] = resolved
+                    atoms = Atoms("H", positions=np.array([[0.0, 0.0, 0.0]], dtype=np.float64))
+                    atoms_list.append(atoms)
+                    self._input_group_sizes.append(1)
+
+                    group_counter += 1
+                    info_message.append(f"\nGroup {group_counter} (PDB File)\n")
+                    info_message.append(f"Resolved PDB: {resolved}\n")
+                    info_message.append("PDB coordinates are parsed by the parmfit route at runtime.\n")
+                    info_message.append('-' * 20 + '\n')
+                    continue
+
+                if all_pdb:
+                    for pdb_line in tokens:
+                        parts = pdb_line.split(maxsplit=1)
+                        if len(parts) != 2:
+                            raise ValueError(f"Invalid PDB reference line: '{pdb_line}'")
+                        file_path = parts[1]
+
+                        pdb_obj = PDBReader(file_path, base_dir=input_dir)
+                        pdb_frames = pdb_obj.multiatoms if isinstance(pdb_obj, Molecules) else [pdb_obj]
+
+                        if self.pbc is not None:
+                            from ase.cell import Cell
+                            for pdb_atoms in pdb_frames:
+                                pdb_atoms.set_pbc([True, True, True])
+                                pdb_atoms.set_cell(Cell.fromcellpar(self.pbc))
+
+                        atoms_list.extend(pdb_frames)
+                        self._input_group_sizes.append(len(pdb_frames))
+                        group_counter += len(pdb_frames)
+                        if isinstance(pdb_obj, Molecules):
+                            info_message.append(f"\nLoaded {len(pdb_frames)} frames from PDB: {file_path}\n")
+                        else:
+                            info_message.append(f"\nGroup {group_counter} (from PDB: {file_path})\n")
+                        if self.pbc is not None:
+                            info_message.append(f"PBC applied to PDB coordinates: cell = [{self.pbc[0]:.3f}, {self.pbc[1]:.3f}, {self.pbc[2]:.3f}] Angstrom\n")
+                        info_message.append('-' * 20 + '\n')
+                        for frame_index, pdb_atoms in enumerate(pdb_frames, start=1):
+                            if len(pdb_frames) > 1:
+                                info_message.append(f"Frame {frame_index}\n")
+                            syms = pdb_atoms.get_chemical_symbols()
+                            poss = pdb_atoms.get_positions()
+                            for i, (e, (x, y, z)) in enumerate(zip(syms, poss), start=1):
+                                info_message.append(f"{i:<4} {e:<2} {x:>20.6f} {y:>20.6f} {z:>20.6f}\n")
+                    continue
+
+                if any_pdb:
+                    raise ValueError(
+                        "Mixed PDB file references and other coordinate inputs in the same group. "
+                        "Please separate them with a blank line or '&'."
+                    )
 
                 if all_xyz:
                     for xyz_line in tokens:
@@ -814,6 +894,7 @@ class InputReader():
                                 (source_ordinal, (index, index + 1))
                                 for index in range(len(molecules_obj.multiatoms))
                             )
+                            self._input_group_sizes.append(len(molecules_obj.multiatoms))
 
                             group_counter += len(molecules_obj.multiatoms)
                             info_message.append(f"\nLoaded {len(molecules_obj.multiatoms)} frames from trajectory: {file_path}\n")
@@ -821,31 +902,34 @@ class InputReader():
                                 info_message.append(f"PBC applied to trajectory: cell = [{self.pbc[0]:.3f}, {self.pbc[1]:.3f}, {self.pbc[2]:.3f}] Angstrom\n")
                             info_message.append('-' * 20 + '\n')
                         elif keyword == 'XYZ':
-                            # Regular XYZ file
+                            # One file may contain multiple complete structures.
                             atoms = XYZReader(
                                 file_path, charge=block_charge, mult=block_mult,
                                 base_dir=input_dir, snapshot_data=snapshot_data,
                             )
+                            xyz_atoms = atoms if isinstance(atoms, list) else [atoms]
+                            self._input_group_sizes.append(len(xyz_atoms))
 
-                            # Apply PBC if specified
-                            if self.pbc is not None:
-                                from ase.cell import Cell
-                                atoms.set_pbc([True, True, True])
-                                # PBC format: [a, b, c, alpha, beta, gamma]
-                                atoms.set_cell(Cell.fromcellpar(self.pbc))
+                            for frame_index, atoms in enumerate(xyz_atoms):
+                                # Apply PBC if specified.
+                                if self.pbc is not None:
+                                    from ase.cell import Cell
+                                    atoms.set_pbc([True, True, True])
+                                    # PBC format: [a, b, c, alpha, beta, gamma]
+                                    atoms.set_cell(Cell.fromcellpar(self.pbc))
 
-                            atoms_list.append(atoms)
-                            self._collection_frame_sources.append(
-                                (source_ordinal, (0, 1))
-                            )
+                                atoms_list.append(atoms)
+                                self._collection_frame_sources.append(
+                                    (source_ordinal, (frame_index, frame_index + 1))
+                                )
 
-                            group_counter += 1
-                            info_message.append(f"\nGroup {group_counter} (from file: {file_path})\n")
-                            info_message.append('-' * 20 + '\n')
-                            syms = atoms.get_chemical_symbols()
-                            poss = atoms.get_positions()
-                            for i, (e, (x, y, z)) in enumerate(zip(syms, poss), start=1):
-                                info_message.append(f"{i:<4} {e:<2} {x:>20.6f} {y:>20.6f} {z:>20.6f}\n")
+                                group_counter += 1
+                                info_message.append(f"\nGroup {group_counter} (from file: {file_path})\n")
+                                info_message.append('-' * 20 + '\n')
+                                syms = atoms.get_chemical_symbols()
+                                poss = atoms.get_positions()
+                                for i, (e, (x, y, z)) in enumerate(zip(syms, poss), start=1):
+                                    info_message.append(f"{i:<4} {e:<2} {x:>20.6f} {y:>20.6f} {z:>20.6f}\n")
                         elif keyword == 'MOL2':
                             charge_options = self.command_control.params.get("charge", {})
                             validate_charge = charge_options.get("source") == "mol2"
@@ -860,6 +944,7 @@ class InputReader():
                             if self.pbc is not None:
                                 raise ValueError("MOL2 implicit-solvent input is non-periodic; remove #pbc.")
                             atoms_list.append(atoms)
+                            self._input_group_sizes.append(1)
                             self._collection_frame_sources.append(
                                 (source_ordinal, (0, 1))
                             )
@@ -952,6 +1037,7 @@ class InputReader():
                 self._collection_frame_sources.append(
                     (0, (block_index, block_index + 1))
                 )
+                self._input_group_sizes.append(1)
 
                 group_counter += 1
                 info_message.append(f"\nGroup {group_counter} (inline)\n")

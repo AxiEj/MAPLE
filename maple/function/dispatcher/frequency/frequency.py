@@ -15,6 +15,8 @@ from typing import Callable, Tuple, Optional, Dict, Tuple as Tup, Literal
 from ase import Atoms
 from ..jobABC import JobABC
 from .quantities import FrequencyQuantityResult
+from maple.function.calculator._batch import calculate_batch, hessian_single
+from maple.function.utility import Molecules
 
 from maple.function.timer import timer
 
@@ -62,6 +64,9 @@ def _eigenvalues_to_wavenumbers(
     """Convert signed mass-weighted curvatures to signed wavenumbers."""
     values = np.asarray(eigenvalues)
     return np.sign(values) * np.sqrt(np.abs(values)) * conversion_cm1
+
+# Grimme (2012), doi:10.1002/chem.201200497: B_av = 10⁻⁴⁴ kg·m².
+GRIMME_BAV_AMU_A2 = 1e-44 / (AMU * ANG2_TO_M2)
 
 # ======================================================================
 # Unit conversions (kJ <-> kcal / Hartree)
@@ -134,6 +139,7 @@ class FrequencyParams:
     treat_imag_as_real: bool = False
     pressure_kpa: float = 101.325
     device: str = "cpu"
+    batch_size: Optional[int] = None
 
 @dataclass
 class PrintParams:
@@ -218,6 +224,7 @@ class FrequencyBase(JobABC):
         omega0_cm1: float = 100.0,
         nu_floor_cm1: float = 1.0,
         device: str = "cpu",            
+        batch_size: Optional[int] = None,
     ):
         """
         Initialize the frequency analysis job.
@@ -249,6 +256,7 @@ class FrequencyBase(JobABC):
 
        # ---- Parse device string: support cpu / auto / gpu / gpu0 / gpu1 / cuda:0, etc. ----
         self.device = self._parse_device(device)
+        self.batch_size = batch_size
 
         # User/print-surface injection points (set by FrequencyDriver)
         self.verbosity: int = 1
@@ -281,6 +289,8 @@ class FrequencyBase(JobABC):
                 freqs_cm1 = np.where(freqs_cm1 < -tol, freqs_cm1, np.abs(freqs_cm1))
 
             thermo = self.compute_thermo(freqs_cm1)
+            self.results = dict(atoms=self.atoms, hessian=hessian,
+                                freqs_cm1=freqs_cm1, modes_cart=modes_cart, thermo=thermo)
 
             self._write_output(freqs_cm1, modes_cart, thermo)
             self.log_info(["Frequency analysis completed", f"Output file: {self.output}"])
@@ -294,8 +304,11 @@ class FrequencyBase(JobABC):
             self.log_error(f"Frequency analysis failed: {str(e)}")
             raise
 
-    def run(self) -> None:
-        self._execute_hessian(self.get_hessian)
+    def run(self, hessian=None) -> None:
+        if hessian is None:
+            self._execute_hessian(self.get_hessian)
+        else:
+            self._execute_hessian(lambda: self.get_hessian(hessian))
 
     # ---------------------- helpers ----------------------
     def _parse_device(self, s: str) -> str:
@@ -334,7 +347,7 @@ class FrequencyBase(JobABC):
         else:
             return np.linalg.eigh(np.asarray(mat))
 
-    def get_hessian(self) -> np.ndarray:
+    def get_hessian(self, hessian=None) -> np.ndarray:
         """
         Retrieve the Cartesian Hessian and fix common shape issues.
 
@@ -345,11 +358,11 @@ class FrequencyBase(JobABC):
             RuntimeError: If the calculator lacks `get_hessian`.
             ValueError: If the Hessian shape does not match (3N, 3N).
         """
-        calc = self.atoms.calc
-        if calc is None or not hasattr(calc, "get_hessian"):
-            raise RuntimeError("Atom calculator must implement get_hessian method")
-
-        hessian = calc.get_hessian(self.atoms)
+        if hessian is None:
+            calc = self.atoms.calc
+            if calc is None or not hasattr(calc, "get_hessian"):
+                raise RuntimeError("Atom calculator must implement get_hessian method")
+            hessian = hessian_single(calc, self.atoms, self.batch_size)
 
         # Convert to numpy array defensively.
         if _TORCH_OK and isinstance(hessian, torch.Tensor):
@@ -389,83 +402,174 @@ class FrequencyBase(JobABC):
      
         raise NotImplementedError("Subclasses must implement compute_frequencies().")
 
-    def _build_translation_rotation_basis(self, masses: np.ndarray, positions: np.ndarray) -> np.ndarray:
+    def _compute_mw(self, hessian_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Construct orthogonal basis for translations and rotations (mass-weighted).
-        
+        Diagonalize mass-weighted Hessian to obtain frequencies and modes (ORCA-compatible).
+
+        UNIT CONVENTION:
+            - Input Hessian: Hartree/Angstrom² (NOT Bohr²!)
+            - Masses: amu (atomic mass units)
+            - Output frequencies: cm⁻¹
+
         Args:
-            masses: Atomic masses (N,)
-            positions: Atomic positions (N, 3) in Angstrom
-        
+            hessian_matrix: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
+
         Returns:
-            D: Translation + rotation basis vectors (3N, 6) in mass-weighted space
+            Tuple[np.ndarray, np.ndarray]:
+                - frequencies_cm1: Sorted frequencies in cm⁻¹
+                - modes_cart: Mass-weighted normalized normal modes
         """
-        n_atoms = len(masses)
-        D = np.zeros((3 * n_atoms, 6))
-        
-        # Center of mass
-        total_mass = np.sum(masses)
-        com = np.sum(positions * masses[:, None], axis=0) / total_mass
-        
-        # Translation modes (columns 0-2)
-        for i in range(n_atoms):
-            sqrt_m = np.sqrt(masses[i])
-            D[3*i:3*i+3, 0] = [sqrt_m, 0, 0]      # x-translation
-            D[3*i:3*i+3, 1] = [0, sqrt_m, 0]      # y-translation
-            D[3*i:3*i+3, 2] = [0, 0, sqrt_m]      # z-translation
-        
-        # Rotation modes (columns 3-5)
-        # δr = ω × r, where r is position relative to COM
-        for i in range(n_atoms):
-            r = positions[i] - com
-            sqrt_m = np.sqrt(masses[i])
-            
-            # Rotation around x-axis: δr = (0, r_z, -r_y)
-            D[3*i:3*i+3, 3] = sqrt_m * np.array([0, r[2], -r[1]])
-            
-            # Rotation around y-axis: δr = (-r_z, 0, r_x)
-            D[3*i:3*i+3, 4] = sqrt_m * np.array([-r[2], 0, r[0]])
-            
-            # Rotation around z-axis: δr = (r_y, -r_x, 0)
-            D[3*i:3*i+3, 5] = sqrt_m * np.array([r[1], -r[0], 0])
-        
-        return D
-        
+        masses = np.asarray(self.atoms.get_masses())
+
+        # Step 1: Mass-weighting transformation
+        # H_mw = M^{-1/2} @ H @ M^{-1/2}
+        # where M is in amu (consistent with Hessian in Angstrom²)
+        inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
+        h_mw = hessian_matrix * inv_sqrt_m[None, :] * inv_sqrt_m[:, None]
+
+        # Step 2: Project rigid motions in the same mass-weighted space.
+        if self.verbosity >= 2:
+            self.log_info(["Projecting out translations and rotations...\n"])
+        h_mw = self._project_hessian(h_mw)
+
+        # Step 3: Diagonalize mass-weighted Hessian
+        evals, evecs_mw = self._eigh(h_mw)
+
+        # Step 4: Convert eigenvalues to frequencies (cm⁻¹):
+        # nu = sqrt(|lambda| E_h / (amu A^2)) / (2 pi c), i.e. 2720.2286 cm^-1
+        # per sqrt(Hartree/(amu A^2)) from the CODATA constants above.  The
+        # former literal 2721.1383 equals 100 x (eV per Hartree): +0.0334 %.
+        freqs_cm1 = _eigenvalues_to_wavenumbers(
+            evals, HARTREE_PER_ANGSTROM2_AMU_TO_CM1
+        )
+
+        # Step 5: Transform eigenvectors back to Cartesian coordinates
+        modes_cart = evecs_mw.T * inv_sqrt_m[None, :]
+
+        # Step 6: Apply mass-weighted normalization (ORCA convention: Q^T M Q = 1)
+        M_diag = np.repeat(masses, 3)
+
+        for i in range(len(modes_cart)):
+            norm_mw = np.sqrt(np.sum(modes_cart[i]**2 * M_diag))
+            if norm_mw > 1e-10:
+                modes_cart[i] /= norm_mw
+
+        # Step 7: Sort modes in ORCA order
+        zero_tol = 5.0
+
+        zero_mask = np.abs(freqs_cm1) < zero_tol
+        imag_mask = (freqs_cm1 < -zero_tol)
+        real_mask = (freqs_cm1 > zero_tol)
+
+        zero_indices = np.where(zero_mask)[0]
+        imag_indices = np.where(imag_mask)[0]
+        real_indices = np.where(real_mask)[0]
+
+        zero_indices = zero_indices[np.argsort(np.abs(freqs_cm1[zero_indices]))]
+        imag_indices = imag_indices[np.argsort(freqs_cm1[imag_indices])]
+        real_indices = real_indices[np.argsort(freqs_cm1[real_indices])]
+
+        sorted_indices = np.concatenate([zero_indices, imag_indices, real_indices])
+
+        freqs_sorted = freqs_cm1[sorted_indices]
+        modes_sorted = modes_cart[sorted_indices]
+
+        # Diagnostic output
+        if self.verbosity >= 1:
+            n_zero = len(zero_indices)
+            n_imag = len(imag_indices)
+            n_real = len(real_indices)
+            self.log_info([
+                f"\nFrequency analysis summary:\n",
+                f"  Zero frequencies (|ν| < {zero_tol} cm⁻¹):    {n_zero}\n",
+                f"  Imaginary frequencies (ν < -{zero_tol} cm⁻¹): {n_imag}\n",
+                f"  Real frequencies (ν > {zero_tol} cm⁻¹):       {n_real}\n\n",
+            ])
+
+            if not self._is_linear_molecule() and n_zero >= 6:
+                max_zero_freq = np.max(np.abs(freqs_sorted[:6]))
+                if max_zero_freq > 1.0:
+                    self.log_info([
+                        f"  WARNING: First 6 frequencies not all near zero.\n",
+                        f"           Max |freq| in first 6: {max_zero_freq:.2f} cm⁻¹\n",
+                        f"           This may indicate poor Hessian quality or projection issues.\n\n"
+                    ])
+
+        return freqs_sorted, modes_sorted
+
+    def _compute_nonmw(self, hessian_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Diagonalize the Cartesian Hessian without mass-weighting.
+
+        UNIT CONVENTION:
+            - Input Hessian: Hartree/Angstrom²
+            - Output frequencies: cm⁻¹ (but physically incorrect without masses!)
+
+        Args:
+            hessian_matrix: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
+
+        Returns:
+            Tuple[np.ndarray, np.ndarray]: (frequencies_cm1, modes_in_cartesian)
+        """
+        evals, evecs = self._eigh(hessian_matrix)
+
+        # This conversion is only valid for mass-weighted systems
+        # Using it here gives incorrect results - use MW method instead!
+        freqs_cm1 = _eigenvalues_to_wavenumbers(
+            evals, HARTREE_PER_ANGSTROM2_AMU_TO_CM1
+        )
+
+        modes_cart = evecs.T
+        return freqs_cm1, modes_cart
+
+    def _mass_weighted_rigid_basis(self) -> np.ndarray:
+        """Build an orthonormal basis of mass-weighted rigid motions."""
+        atoms = self.atoms
+        masses = np.asarray(atoms.get_masses(), dtype=float)
+        positions = np.asarray(atoms.get_positions(), dtype=float)
+        n_atoms = len(atoms)
+
+        sqrt_masses = np.sqrt(masses)
+        translations = np.zeros((3 * n_atoms, 3))
+        for atom_index, sqrt_mass in enumerate(sqrt_masses):
+            block = slice(3 * atom_index, 3 * atom_index + 3)
+            translations[block] = sqrt_mass * np.eye(3)
+        translations /= np.sqrt(np.sum(masses))
+
+        center = np.average(positions, axis=0, weights=masses)
+        rotations = np.zeros((3 * n_atoms, 3))
+        for atom_index, (position, sqrt_mass) in enumerate(
+            zip(positions - center, sqrt_masses)
+        ):
+            block = slice(3 * atom_index, 3 * atom_index + 3)
+            rotations[block, 0] = sqrt_mass * np.array([0, position[2], -position[1]])
+            rotations[block, 1] = sqrt_mass * np.array([-position[2], 0, position[0]])
+            rotations[block, 2] = sqrt_mass * np.array([position[1], -position[0], 0])
+
+        rotations -= translations @ (translations.T @ rotations)
+        rotation_vectors, singular_values, _ = np.linalg.svd(
+            rotations, full_matrices=False
+        )
+        tolerance = (
+            max(rotations.shape)
+            * np.finfo(rotations.dtype).eps
+            * singular_values[0]
+        )
+        retained_rotations = rotation_vectors[:, singular_values > tolerance]
+        combined = np.column_stack((translations, retained_rotations))
+        return np.linalg.qr(combined, mode="reduced")[0]
+
     def _project_hessian(self, hessian: np.ndarray) -> np.ndarray:
+        """Project rigid translations and rotations from a mass-weighted Hessian.
+
+        The rigid basis and Hessian must use the same mass-weighted coordinate
+        space. Projecting the Cartesian Hessian with a mass-weighted basis and
+        applying mass weighting afterward changes the vibrational eigenproblem.
         """
-        Project out translation and rotation components from Hessian.
-        
-        Principle:
-            H_proj = P^T @ H @ P
-            where P = I - Q @ Q^T, Q is orthonormal translation-rotation basis
-        
-        Args:
-            hessian: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
-        
-        Returns:
-            Projected Hessian (3N, 3N)
-        """
-        masses = self.atoms.get_masses()
-        positions = self.atoms.get_positions()
-        
-        # Step 1: Build translation-rotation basis
-        D = self._build_translation_rotation_basis(masses, positions)
-        
-        # Step 2: Orthonormalize via QR decomposition
-        Q, _ = np.linalg.qr(D)
-        
-        # Step 3: Construct projection operator
-        # P = I - Q @ Q^T projects onto the subspace orthogonal to translations/rotations
-        n_dof = len(hessian)
-        P = np.eye(n_dof) - Q @ Q.T
-        
-        # Step 4: Project Hessian
-        H_projected = P @ hessian @ P
-        
-        # Step 5: Symmetrize to eliminate floating-point asymmetry
-        H_projected = 0.5 * (H_projected + H_projected.T)
-        
-        return H_projected
+        Q = self._mass_weighted_rigid_basis()
+        P = np.eye(len(hessian)) - Q @ Q.T
+        projected = P @ hessian @ P
+        return 0.5 * (projected + projected.T)
 
     def compute_thermo(self, frequencies_cm1: np.ndarray) -> ThermoResults:
         """
@@ -565,7 +669,9 @@ class FrequencyBase(JobABC):
 
     def _grimme_entropy(self, nu_cm1: float, T: float, s_harmonic: float) -> float:
         """
-        Entropy interpolation between harmonic oscillator and free-rotor.
+        Grimme qRRHO entropy: w S_HO + (1 - w) S_rotor.
+
+        See Pracht & Grimme (2021), doi:10.1039/D1SC00621E, Eq. (7).
 
         Args:
             nu_cm1: Mode frequency (cm⁻¹).
@@ -576,7 +682,7 @@ class FrequencyBase(JobABC):
             float: Interpolated entropy (J/mol/K).
         """
         w = self._weight_w(nu_cm1)
-        s_rotor = self._rotor_entropy(T, nu_cm1)
+        s_rotor = self._free_rotor_entropy(nu_cm1, T, Bav_amuA2=GRIMME_BAV_AMU_A2)
         return w * s_harmonic + (1.0 - w) * s_rotor
 
     def _weight_w(self, nu_cm1: float) -> float:
@@ -593,27 +699,6 @@ class FrequencyBase(JobABC):
         w0 = max(self.omega0_cm1, 1e-12)
         return 1.0 / (1.0 + (w0 / nu) ** 4)
 
-    def _rotor_entropy(self, T: float, nu_cm1: float) -> float:
-        """
-        Reference rotor-based entropy used in interpolation.
-
-        Args:
-            T: Temperature (K).
-            nu_cm1: Mode frequency (cm⁻¹).
-
-        Returns:
-            float: A smoothed rotor-reference entropy (J/mol/K).
-        """
-        nu = max(float(nu_cm1), 1e-12)
-        theta_eff = (H * C * (nu / CM_TO_M)) / K_B
-        x = theta_eff / max(T, 1e-12)
-        s_harm = R_GAS * (x / (np.exp(x) - 1 + 1e-300) - np.log(1 - np.exp(-x) + 1e-300))
-        s_ref = R_GAS * np.log(1.0 + (8.0 * np.pi**2 * K_B * T * 1e-44) / (H**2))
-        return max(0.0, s_harm + s_ref)
-
-    # =========================
-    # New helper methods (used by ilowfreq==3)
-    # =========================
     def _headgordon_weight(self, nu_cm1, omega0_cm1=100.0, alpha=4):
         """
         Smooth damping weight: w = 1 / (1 + (omega0/nu)^alpha).
@@ -634,6 +719,8 @@ class FrequencyBase(JobABC):
         """
         Free-rotor entropy per mode for interpolation (J/mol/K).
 
+        See Pracht & Grimme (2021), doi:10.1039/D1SC00621E, Eqs. (5)–(6).
+
         Args:
             nu_cm1: Scalar or array-like frequencies (cm⁻¹).
             T: Temperature (K).
@@ -653,7 +740,7 @@ class FrequencyBase(JobABC):
         mu = h / (8.0 * pi * pi * np.where(nu_hz <= 0.0, 1e-12, nu_hz))
 
         if Bav_amuA2 is not None:
-            Bav = Bav_amuA2 * 1.66053906660e-27 * 1e-20
+            Bav = Bav_amuA2 * AMU * ANG2_TO_M2
             mu_eff = (mu * Bav) / (mu + Bav)
         else:
             mu_eff = mu
@@ -916,7 +1003,8 @@ class FrequencyBase(JobABC):
             self.log_info(["\n"])
 
     # ---------------------- verbosity=10 summary writer ----------------------
-    def _write_summary(self, freqs: np.ndarray, modes: np.ndarray, thermo: ThermoResults) -> None:
+    def _write_summary(self, freqs: np.ndarray, modes: np.ndarray, thermo: ThermoResults,
+                       mode: str = "w", title: str = "") -> None:
         """
         Write a concise summary file (*_summary.out) for verbosity=10.
         
@@ -943,7 +1031,9 @@ class FrequencyBase(JobABC):
         n_atoms = len(self.atoms)
         T = self.temperature
         
-        with open(summary_path, 'w', encoding='utf-8') as f:
+        with open(summary_path, mode, encoding='utf-8') as f:
+            if title:
+                f.write(f"\n{title}\n")
             # ==================== Section 1: Thermodynamic Summary ====================
             f.write("=" * 70 + "\n")
             f.write("THERMODYNAMIC SUMMARY\n")
@@ -1039,107 +1129,15 @@ class FrequencyBase(JobABC):
 # ======================================================================
 class MWFrequency(FrequencyBase):
     def compute_frequencies(self, hessian_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Diagonalize mass-weighted Hessian to obtain frequencies and modes (ORCA-compatible).
-        
-        UNIT CONVENTION:
-            - Input Hessian: Hartree/Angstrom² (NOT Bohr²!)
-            - Masses: amu (atomic mass units)
-            - Output frequencies: cm⁻¹
-        
-        Args:
-            hessian_matrix: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
-        
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: 
-                - frequencies_cm1: Sorted frequencies in cm⁻¹
-                - modes_cart: Mass-weighted normalized normal modes
-        """
-        masses = np.asarray(self.atoms.get_masses())
-        
-        # Step 1: Project out translations and rotations
-        if self.verbosity >= 2:
-            self.log_info(["Projecting out translations and rotations...\n"])
-        
-        hessian_proj = self._project_hessian(hessian_matrix)
-        
-        # Step 2: Mass-weighting transformation
-        # H_mw = M^{-1/2} @ H @ M^{-1/2}
-        # where M is in amu (consistent with Hessian in Angstrom²)
-        inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
-        h_mw = hessian_proj * inv_sqrt_m[None, :] * inv_sqrt_m[:, None]
-        
-        # Step 3: Diagonalize mass-weighted Hessian
-        evals, evecs_mw = self._eigh(h_mw)
-        
-        # Step 4: Convert eigenvalues to frequencies (cm⁻¹)
-        freqs_cm1 = _eigenvalues_to_wavenumbers(
-            evals,
-            HARTREE_PER_ANGSTROM2_AMU_TO_CM1,
-        )
-        
-        # Step 5: Transform eigenvectors back to Cartesian coordinates
-        modes_cart = evecs_mw.T * inv_sqrt_m[None, :]
-        
-        # Step 6: Apply mass-weighted normalization (ORCA convention: Q^T M Q = 1)
-        M_diag = np.repeat(masses, 3)
-        
-        for i in range(len(modes_cart)):
-            norm_mw = np.sqrt(np.sum(modes_cart[i]**2 * M_diag))
-            if norm_mw > 1e-10:
-                modes_cart[i] /= norm_mw
-        
-        # Step 7: Sort modes in ORCA order
-        zero_tol = 5.0
-        
-        zero_mask = np.abs(freqs_cm1) < zero_tol
-        imag_mask = (freqs_cm1 < -zero_tol)
-        real_mask = (freqs_cm1 > zero_tol)
-        
-        zero_indices = np.where(zero_mask)[0]
-        imag_indices = np.where(imag_mask)[0]
-        real_indices = np.where(real_mask)[0]
-        
-        zero_indices = zero_indices[np.argsort(np.abs(freqs_cm1[zero_indices]))]
-        imag_indices = imag_indices[np.argsort(freqs_cm1[imag_indices])]
-        real_indices = real_indices[np.argsort(freqs_cm1[real_indices])]
-        
-        sorted_indices = np.concatenate([zero_indices, imag_indices, real_indices])
-        
-        freqs_sorted = freqs_cm1[sorted_indices]
-        modes_sorted = modes_cart[sorted_indices]
-        
-        # Diagnostic output
-        if self.verbosity >= 1:
-            n_zero = len(zero_indices)
-            n_imag = len(imag_indices)
-            n_real = len(real_indices)
-            self.log_info([
-                f"\nFrequency analysis summary:\n",
-                f"  Zero frequencies (|ν| < {zero_tol} cm⁻¹):    {n_zero}\n",
-                f"  Imaginary frequencies (ν < -{zero_tol} cm⁻¹): {n_imag}\n",
-                f"  Real frequencies (ν > {zero_tol} cm⁻¹):       {n_real}\n\n",
-            ])
-            
-            if not self._is_linear_molecule() and n_zero >= 6:
-                max_zero_freq = np.max(np.abs(freqs_sorted[:6]))
-                if max_zero_freq > 1.0:
-                    self.log_info([
-                        f"  WARNING: First 6 frequencies not all near zero.\n",
-                        f"           Max |freq| in first 6: {max_zero_freq:.2f} cm⁻¹\n",
-                        f"           This may indicate poor Hessian quality or projection issues.\n\n"
-                    ])
-        
-        return freqs_sorted, modes_sorted
+        return self._compute_mw(hessian_matrix)
 
 
 class PureFrozenMWFrequency(FrequencyBase):
     """Internal-mode analysis for the pure frozen total-PES workflow.
 
-    The calculator evaluation is always in the public ASE eV unit contract,
-    even when this job is reached through ``LegacyHartreeJobView``.  Keeping
-    the evaluation intact here avoids a second or missing eV/Hartree
-    conversion at the legacy dispatcher boundary.
+    The calculator's Hessian evaluation record carries its own eV-family
+    units (eV/A^2); this job converts it explicitly, independently of the
+    calculator's Hartree ASE results.
     """
 
     def _bind_evaluation(self, evaluation, analysis) -> None:
@@ -1366,30 +1364,7 @@ class NonMWFrequency(FrequencyBase):
     """
 
     def compute_frequencies(self, hessian_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Diagonalize the Cartesian Hessian without mass-weighting.
-        
-        UNIT CONVENTION:
-            - Input Hessian: Hartree/Angstrom²
-            - Output frequencies: cm⁻¹ (but physically incorrect without masses!)
-        
-        Args:
-            hessian_matrix: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
-        
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: (frequencies_cm1, modes_in_cartesian)
-        """
-        evals, evecs = self._eigh(hessian_matrix)
-
-        # This conversion is only valid for mass-weighted systems
-        # Using it here gives incorrect results - use MW method instead!
-        freqs_cm1 = _eigenvalues_to_wavenumbers(
-            evals,
-            HARTREE_PER_ANGSTROM2_AMU_TO_CM1,
-        )
-
-        modes_cart = evecs.T
-        return freqs_cm1, modes_cart
+        return self._compute_nonmw(hessian_matrix)
 
 
 class BothFrequency(FrequencyBase):
@@ -1398,49 +1373,6 @@ class BothFrequency(FrequencyBase):
     
     Produces both mass-weighted and non-mass-weighted results in one run.
     """
-
-    def _compute_mw(self, hessian: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Build and diagonalize the mass-weighted Hessian.
-        
-        Args:
-            hessian: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
-        
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: (frequencies_cm1, modes_in_cartesian)
-        """
-        masses = np.asarray(self.atoms.get_masses())
-        inv_sqrt_m = np.repeat(1.0 / np.sqrt(masses), 3)
-        h_m = hessian * inv_sqrt_m[None, :] * inv_sqrt_m[:, None]
-        evals, evecs_mw = self._eigh(h_m)
-
-        freqs_cm1 = _eigenvalues_to_wavenumbers(
-            evals,
-            HARTREE_PER_ANGSTROM2_AMU_TO_CM1,
-        )
-        modes_cart = evecs_mw.T * inv_sqrt_m[None, :]
-
-        return freqs_cm1, modes_cart
-
-    def _compute_nonmw(self, hessian: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Diagonalize the Cartesian Hessian without mass-weighting.
-        
-        Args:
-            hessian: Cartesian Hessian (3N, 3N) in Hartree/Angstrom²
-        
-        Returns:
-            Tuple[np.ndarray, np.ndarray]: (frequencies_cm1, modes_in_cartesian)
-        """
-        evals, evecs = self._eigh(hessian)
-
-        freqs_cm1 = _eigenvalues_to_wavenumbers(
-            evals,
-            HARTREE_PER_ANGSTROM2_AMU_TO_CM1,
-        )
-        modes_cart = evecs.T
-
-        return freqs_cm1, modes_cart
 
     def _write_combined_output(self, mw_freqs: np.ndarray, mw_modes: np.ndarray,
                                mw_thermo: ThermoResults, nonmw_freqs: np.ndarray,
@@ -1456,33 +1388,35 @@ class BothFrequency(FrequencyBase):
             nonmw_modes: Non-mass-weighted normal modes (Cartesian).
             nonmw_thermo: Thermochemistry from non-MW frequencies.
         """
-        with open(self.output, 'w', encoding='utf-8') as f:
-            # Common header
-            self._write_header(f)
+        self.log_info(["\nMASS-WEIGHTED ANALYSIS\n"])
+        self._write_output(mw_freqs, mw_modes, mw_thermo)
+        self.log_info(["\nNON-MASS-WEIGHTED ANALYSIS\n"])
+        self._write_output(nonmw_freqs, nonmw_modes, nonmw_thermo)
 
-            # MW section
-            f.write("\n" + "="*60 + "\n")
-            f.write("MASS-WEIGHTED ANALYSIS\n")
-            f.write("="*60 + "\n")
-            self._write_thermochemistry(f, mw_thermo)
-            self._write_frequencies(f, mw_freqs)
-            self._write_normal_modes(f, mw_freqs, mw_modes)
-
-            # Non-MW section
-            f.write("\n" + "="*60 + "\n")
-            f.write("NON-MASS-WEIGHTED ANALYSIS\n")
-            f.write("="*60 + "\n")
-            self._write_thermochemistry(f, nonmw_thermo)
-            self._write_frequencies(f, nonmw_freqs)
-            self._write_normal_modes(f, nonmw_freqs, nonmw_modes)
+    def run(self, hessian=None) -> None:
+        hessian = self.get_hessian(hessian)
+        self.results = dict(atoms=self.atoms, hessian=hessian)
+        for name, compute in (("mw", self._compute_mw), ("nonmw", self._compute_nonmw)):
+            freqs_cm1, modes_cart = compute(hessian)
+            if self.treat_imag_as_real:
+                tol = float(self._print.imag_tol_cm1)
+                freqs_cm1 = np.where(freqs_cm1 < -tol, freqs_cm1, np.abs(freqs_cm1))
+            thermo = self.compute_thermo(freqs_cm1)
+            self.results[name] = dict(freqs_cm1=freqs_cm1, modes_cart=modes_cart, thermo=thermo)
+        mw, nonmw = self.results["mw"], self.results["nonmw"]
+        self._write_combined_output(mw["freqs_cm1"], mw["modes_cart"], mw["thermo"],
+                                    nonmw["freqs_cm1"], nonmw["modes_cart"], nonmw["thermo"])
+        if self.verbosity == 10:
+            self._write_summary(mw["freqs_cm1"], mw["modes_cart"], mw["thermo"],
+                                title="MASS-WEIGHTED ANALYSIS")
+            self._write_summary(nonmw["freqs_cm1"], nonmw["modes_cart"], nonmw["thermo"],
+                                mode="a", title="NON-MASS-WEIGHTED ANALYSIS")
 
 # ======================================================================
 # Front driver 
 # ======================================================================
 class Frequency:
     def __init__(self, output: str, atoms: Atoms, params: Optional[FrequencyParams] = None, paras: Optional[dict] = None):
-        from ..legacy_units import require_legacy_hartree_workflow_view
-        require_legacy_hartree_workflow_view(atoms)
         self.output = output
         self.atoms = atoms
         self.params = params if params is not None else FrequencyParams()
@@ -1533,82 +1467,119 @@ class Frequency:
      
   
 
+    def _run_single(self, atoms, output, hessian=None):
+        from maple.function.calculator.route2 import (
+            is_pure_mace_polar_workflow_calculator,
+        )
+        from ..pure_nonmd_status import is_pure_torch_v4
+        from maple.function.route2_smd_profiles import (
+            normalize_frequency_method_request,
+        )
+
+        pure_frozen_workflow = is_pure_mace_polar_workflow_calculator(atoms.calc)
+        pure_torch_v4 = is_pure_torch_v4(atoms)
+        frequency_request = normalize_frequency_method_request(
+            self.params.method, pure_torch_v4=pure_torch_v4
+        )
+        method = frequency_request.canonical_method
+        if pure_frozen_workflow:
+            if method != "mw" and not (
+                pure_torch_v4 and method in {"cartesian-curvature", "both"}
+            ):
+                raise ValueError(
+                    "pure frozen total-PES FREQ requires method='mw'."
+                )
+            if bool(self.params.treat_imag_as_real):
+                raise ValueError(
+                    "pure frozen total-PES FREQ forbids treat_imag_as_real; "
+                    "raw mode signs and uncertainty must be preserved."
+                )
+
+        if pure_torch_v4 and method in {"cartesian-curvature", "both"}:
+            job = PureTorchV4FrequencyQuantities(
+                method=method,
+                deprecated_alias=frequency_request.deprecated_alias,
+                output=output,
+                atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq,
+                device=self.params.device,
+            )
+        elif pure_frozen_workflow:
+            job = PureFrozenMWFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+            )
+        elif method == "both":
+            job = BothFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+                batch_size=self.params.batch_size,
+            )
+        elif method == "nonmw":
+            job = NonMWFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+                batch_size=self.params.batch_size,
+            )
+        else:  # "mw"
+            job = MWFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+                batch_size=self.params.batch_size,
+            )
+        job.verbosity = int(self.params.verbose)
+        job.treat_imag_as_real = bool(self.params.treat_imag_as_real)
+        # pass print-layer params if available
+        if hasattr(self, "print_params"):
+            job._print = self.print_params
+        # Route-2 jobs return their quantity record; estimators publish job.results.
+        self._last_job_result = job.run() if hessian is None else job.run(hessian=hessian)
+        self.mode_analysis = getattr(job, "mode_analysis", None)
+        return getattr(job, "results", None)
+
+
     def run(self) -> FrequencyQuantityResult | None:
         with timer("Frequency Calculation"):
-            from maple.function.calculator.route2 import (
-                is_pure_mace_polar_workflow_calculator,
-            )
-            from ..pure_nonmd_status import is_pure_torch_v4
-            from maple.function.route2_smd_profiles import (
-                normalize_frequency_method_request,
-            )
+            if not isinstance(self.atoms, (list, Molecules)):
+                self.results = self._run_single(self.atoms, self.output)
+                return self._last_job_result
+            from collections import OrderedDict
+            from pathlib import Path
+            from ..optimization.algorithm._common import member_outputs
+            from ..md.logger import _backup_file
 
-            pure_frozen_workflow = is_pure_mace_polar_workflow_calculator(self.atoms.calc)
-            pure_torch_v4 = is_pure_torch_v4(self.atoms)
-            frequency_request = normalize_frequency_method_request(
-                self.params.method, pure_torch_v4=pure_torch_v4
-            )
-            method = frequency_request.canonical_method
-            if pure_frozen_workflow:
-                if method != "mw" and not (
-                    pure_torch_v4 and method in {"cartesian-curvature", "both"}
-                ):
-                    raise ValueError(
-                        "pure frozen total-PES FREQ requires method='mw'."
-                    )
-                if bool(self.params.treat_imag_as_real):
-                    raise ValueError(
-                        "pure frozen total-PES FREQ forbids treat_imag_as_real; "
-                        "raw mode signs and uncertainty must be preserved."
-                    )
-
-            if pure_torch_v4 and method in {"cartesian-curvature", "both"}:
-                job = PureTorchV4FrequencyQuantities(
-                    method=method,
-                    deprecated_alias=frequency_request.deprecated_alias,
-                    output=self.output,
-                    atoms=self.atoms,
-                    temperature=self.params.temperature,
-                    pressure_kpa=self.params.pressure_kpa,
-                    ilowfreq=self.params.ilowfreq,
-                    device=self.params.device,
+            atoms_list = self.atoms.multiatoms if isinstance(self.atoms, Molecules) else self.atoms
+            from maple.function.calculator.route2 import is_pure_mace_polar_workflow_calculator
+            if any(is_pure_mace_polar_workflow_calculator(a.calc) for a in atoms_list):
+                raise NotImplementedError(
+                    "Route-2 pure total-PES FREQ evaluates one molecule per job."
                 )
-            elif pure_frozen_workflow:
-                job = PureFrozenMWFrequency(
-                    output=self.output, atoms=self.atoms,
-                    temperature=self.params.temperature,
-                    pressure_kpa=self.params.pressure_kpa,
-                    ilowfreq=self.params.ilowfreq, device=self.params.device,
-                )
-            elif method == "both":
-                job = BothFrequency(
-                    output=self.output, atoms=self.atoms,
-                    temperature=self.params.temperature,
-                    pressure_kpa=self.params.pressure_kpa,
-                    ilowfreq=self.params.ilowfreq, device=self.params.device,
-                )
-            elif method == "nonmw":
-                job = NonMWFrequency(
-                    output=self.output, atoms=self.atoms,
-                    temperature=self.params.temperature,
-                    pressure_kpa=self.params.pressure_kpa,
-                    ilowfreq=self.params.ilowfreq, device=self.params.device,
-                )
-            else:  # "mw"
-                job = MWFrequency(
-                    output=self.output, atoms=self.atoms,
-                    temperature=self.params.temperature,
-                    pressure_kpa=self.params.pressure_kpa,
-                    ilowfreq=self.params.ilowfreq, device=self.params.device,
-                )
-            job.verbosity = int(self.params.verbose)
-            job.treat_imag_as_real = bool(self.params.treat_imag_as_real)
-            # pass print-layer params if available
-            if hasattr(self, "print_params"):
-                job._print = self.print_params
-            result = job.run()
-            self.mode_analysis = getattr(job, "mode_analysis", None)
-            return result
+            outputs = member_outputs(self.output, atoms_list, ())
+            for output in outputs:
+                _backup_file(Path(os.path.splitext(output)[0] + '.sum'))
+            groups = OrderedDict()
+            for i, atoms in enumerate(atoms_list):
+                groups.setdefault(id(atoms.calc), []).append(i)
+            self.results = [None] * len(atoms_list)
+            with open(self.output, 'a') as file:
+                for indices in groups.values():
+                    members = [atoms_list[i] for i in indices]
+                    result = calculate_batch(members[0].calc, members, ['hessian'], self.params.batch_size)
+                    for i, hessian in zip(indices, result['hessian']):
+                        self.results[i] = self._run_single(atoms_list[i], outputs[i], hessian)
+                        file.write(f'Member {i + 1}: frequency analysis completed; output: {outputs[i]}\n')
+                        file.flush()
+                file.write(f'Frequency analysis completed for {len(atoms_list)} members.\n')
 
 # Public API
 __all__ = [

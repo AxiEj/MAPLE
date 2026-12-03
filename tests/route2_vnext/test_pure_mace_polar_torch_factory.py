@@ -8,6 +8,7 @@ import pytest
 from ase import Atoms
 from ase.constraints import FixAtoms
 
+from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.function.calculator.route2 import (
     PureMACEPolarTorchCalculator,
     is_pure_mace_polar_torch_calculator,
@@ -15,7 +16,6 @@ from maple.function.calculator.route2 import (
 )
 from maple.function.calculator.set_calculator import SetCalculator
 from maple.function.dispatcher.dispatcher import Dispatcher
-from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
 from maple.function.dispatcher.pure_nonmd_status import geometries_record
 from maple.function.read.command_control import CommandControl
 from maple.function.route2_smd_profiles import (
@@ -177,14 +177,11 @@ def _fake_v4_calculator() -> PureMACEPolarTorchCalculator:
     )
 
 
-def test_v4_prfo_requires_dispatcher_unit_boundary(tmp_path):
+def test_v4_prfo_constructs_on_the_hartree_calculator(tmp_path):
     from maple.function.dispatcher.ts.algorithm.PRFO import PRFO
 
     atoms = _water()
     atoms.calc = _fake_v4_calculator()
-    with pytest.raises(ValueError, match="must enter through Dispatcher"):
-        PRFO(str(tmp_path / "raw-v4.out"), atoms, {"max_iter": 1})
-    atoms.calc = LegacyHartreeJobView(atoms.calc)
     job = PRFO(str(tmp_path / "v4-candidate.out"), atoms, {"max_iter": 1})
     assert job.atoms is atoms
 
@@ -194,16 +191,13 @@ def test_v4_dimer_forces_analytic_hvp_even_if_user_requests_finite_difference(tm
 
     atoms = _water()
     atoms.calc = _fake_v4_calculator()
-    with pytest.raises(ValueError, match="must enter through Dispatcher"):
-        Dimer(str(tmp_path / "raw-dimer.out"), atoms, {"max_iter": 1})
-    atoms.calc = LegacyHartreeJobView(atoms.calc)
     job = Dimer(
         str(tmp_path / "v4-dimer.out"), atoms, {"use_hvp": False, "max_iter": 1}
     )
     assert job.params.use_hvp is True
     assert job.hvp_fn is None
     calls = {"hvp": 0}
-    raw = atoms.calc.raw_calculator
+    raw = atoms.calc
 
     def tuple_hvp(atoms, direction, *args, **kwargs):
         calls["hvp"] += 1
@@ -223,7 +217,7 @@ def test_v4_dimer_writes_candidate_not_saddle_claim(tmp_path):
     from maple.function.dispatcher.ts.algorithm.dimer import Dimer
 
     atoms = _water()
-    atoms.calc = LegacyHartreeJobView(_fake_v4_calculator())
+    atoms.calc = _fake_v4_calculator()
     atoms.f_max_th = atoms.f_rms_th = atoms.dp_max_th = atoms.dp_rms_th = 1e-8
     output = tmp_path / "dimer.out"
     job = Dimer(
@@ -503,16 +497,16 @@ def test_torch_calculator_has_analytic_only_hessian_and_exact_typeguard():
     assert calculator.SUPPORTED_HESSIAN_MODES == ("analytic",)
     assert is_pure_mace_polar_torch_calculator(calculator)
     assert is_pure_mace_polar_workflow_calculator(calculator)
-    assert atoms.get_potential_energy() == pytest.approx(-2.5)
-    np.testing.assert_allclose(atoms.get_forces(), 0.125)
+    assert atoms.get_potential_energy() == pytest.approx(-2.5 * EV2HARTREE)
+    np.testing.assert_allclose(atoms.get_forces(), 0.125 * EV2HARTREE)
     evaluation = calculator.get_hessian_evaluation(atoms)
     np.testing.assert_allclose(evaluation.hessian_eV_per_A2, np.eye(9))
     with pytest.raises(ValueError, match="does not accept a finite-difference step"):
         calculator.get_hessian(atoms, delta=0.004)
     hvp, forces, energy = calculator.get_hvp(atoms, np.ones((3, 3)))
-    np.testing.assert_allclose(np.asarray(hvp), 1.0)
-    np.testing.assert_allclose(np.asarray(forces), 0.125)
-    assert float(energy) == pytest.approx(-2.5)
+    np.testing.assert_allclose(np.asarray(hvp), EV2HARTREE)
+    np.testing.assert_allclose(np.asarray(forces), 0.125 * EV2HARTREE)
+    assert float(energy) == pytest.approx(-2.5 * EV2HARTREE)
     assert not is_pure_mace_polar_torch_calculator(
         SimpleNamespace(workflow_kind=calculator.workflow_kind)
     )

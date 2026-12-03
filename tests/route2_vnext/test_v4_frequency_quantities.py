@@ -15,7 +15,6 @@ from maple.function.dispatcher.frequency.quantities import (
     CartesianCurvatureResult,
     FrequencyQuantityResult,
 )
-from maple.function.dispatcher.legacy_units import LegacyHartreeJobView
 from maple.function.read.command_control import CommandControl
 from maple.function.route2_smd_profiles import (
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V3_PROFILE,
@@ -97,7 +96,7 @@ def _run(tmp_path: Path, method: str, *, deuterium: bool = False):
     hessian = np.diag(diagonal)
     hessian[0, 1] = 0.2
     calculator, pes = _calculator(atoms, hessian)
-    atoms.calc = LegacyHartreeJobView(calculator)
+    atoms.calc = calculator
     output = tmp_path / f"{method}.out"
     result = Frequency(
         output=str(output), atoms=atoms, paras={"freq": {"method": method}}
@@ -302,7 +301,7 @@ def test_non_v4_cartesian_curvature_rejects_before_hessian_evaluation(tmp_path):
 def test_deprecated_alias_marker_cannot_be_injected(tmp_path):
     atoms = _atoms()
     calculator, pes = _calculator(atoms, np.eye(9))
-    atoms.calc = LegacyHartreeJobView(calculator)
+    atoms.calc = calculator
     with pytest.raises(ValueError, match="deprecated_alias"):
         Frequency(
             output=str(tmp_path / "spoofed-alias.out"),
@@ -314,7 +313,6 @@ def test_deprecated_alias_marker_cannot_be_injected(tmp_path):
                 }
             },
         )
-    atoms.calc = calculator
     with pytest.raises(ValueError, match="deprecated_alias"):
         Dispatcher()(
             {
@@ -417,7 +415,7 @@ def test_both_physical_record_binds_masses_hessian_and_effective_knobs(tmp_path)
 def test_both_reuses_full_mw_lifecycle_with_one_hessian(tmp_path):
     atoms = _atoms()
     calculator, pes = _calculator(atoms, np.eye(9))
-    atoms.calc = LegacyHartreeJobView(calculator)
+    atoms.calc = calculator
     output = tmp_path / "both-verbose.out"
     result = Frequency(
         output=str(output),

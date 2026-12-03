@@ -11,6 +11,7 @@ from ase import Atoms
 
 torch = pytest.importorskip("torch")
 
+from maple.function.calculator.calculator_base import EV2HARTREE
 from maple.function.calculator.route2 import PureMACEPolarTorchCalculator
 from maple.function.route2_smd_profiles import route2_smd_profile_spec
 from maple.solvation.derivatives.analytic import AnalyticForceEvaluation
@@ -264,9 +265,9 @@ def test_ase_force_request_commits_energy_and_forces_from_one_structured_evaluat
     calculator, pes = _calculator(atoms)
     atoms.calc = calculator
 
-    np.testing.assert_allclose(atoms.get_forces(), 0.125)
+    np.testing.assert_allclose(atoms.get_forces(), 0.125 * EV2HARTREE)
 
-    assert atoms.get_potential_energy() == pytest.approx(-2.5)
+    assert atoms.get_potential_energy() == pytest.approx(-2.5 * EV2HARTREE)
     assert pes.evaluate_calls == 1
     assert pes.energy_calls == pes.force_calls == 0
 
@@ -289,7 +290,10 @@ def test_ase_energy_only_request_keeps_the_scalar_path():
 
     calculator.calculate(atoms, properties=["energy"])
 
-    assert calculator.results == {"energy": -2.5, "free_energy": -2.5}
+    assert calculator.results == {
+        "energy": -2.5 * EV2HARTREE,
+        "free_energy": -2.5 * EV2HARTREE,
+    }
     assert pes.energy_calls == 1
     assert pes.evaluate_calls == pes.force_calls == 0
 

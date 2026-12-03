@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from maple.function.calculator.calculator_base import EV2HARTREE
+
 from maple.function.calculator.extra_correction.implicit.route2_domain import (
     validate_route2_domain,
 )
@@ -103,12 +105,13 @@ def test_ase_results_cache_is_invalidated_by_charge_only_change():
         pes=pes,
         profile_spec=spec,
     )
-    assert atoms.get_potential_energy() == 1.0
-    assert atoms.get_potential_energy() == 1.0
+    # The eV-native PES value is published in Hartree.
+    assert atoms.get_potential_energy() == pytest.approx(1.0 * EV2HARTREE)
+    assert atoms.get_potential_energy() == pytest.approx(1.0 * EV2HARTREE)
     assert pes.calls == 1
     # The geometry is unchanged; both odd charges retain even electron parity.
     atoms.info["charge"] = -1
-    assert atoms.get_potential_energy() == -1.0
+    assert atoms.get_potential_energy() == pytest.approx(-1.0 * EV2HARTREE)
     assert pes.calls == 2
 
 

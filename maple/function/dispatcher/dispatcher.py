@@ -89,7 +89,6 @@ class Dispatcher():
             preflight_dispatch_request,
             resolve_dispatch_request,
         )
-        from .legacy_units import legacy_hartree_job_calculators
         from .pure_nonmd_status import (
             REQUIRED_STATUS_FIELDS, NonMDWorkflowFailure, WorkflowOutcome,
             calculator_provenance, make_status, write_status,
@@ -162,29 +161,28 @@ class Dispatcher():
                 for target in images:
                     setattr(target, "f_max_th", float(params["f_max_th"]))
                     setattr(target, "f_rms_th", float(params["f_rms_th"]))
-            with legacy_hartree_job_calculators(atoms):
-                result = self._dispatch_legacy(
-                    command, jobtype, atoms, output, extra
-                )
-                if request.sp_shape is SPShape.COLLECTION:
-                    from .sp.collection import SPCollectionOutcome
+            result = self._dispatch_legacy(
+                command, jobtype, atoms, output, extra
+            )
+            if request.sp_shape is SPShape.COLLECTION:
+                from .sp.collection import SPCollectionOutcome
 
-                    if not isinstance(result, SPCollectionOutcome):
-                        raise RuntimeError(
-                            "V4 SP collection returned an unexpected result shape."
-                        )
-                elif request.sp_shape is not SPShape.LEGACY:
-                    from .sp.result import SPBatchResult, SPFrameResult
-
-                    expected = (
-                        SPBatchResult
-                        if request.sp_shape is SPShape.BATCH else SPFrameResult
+                if not isinstance(result, SPCollectionOutcome):
+                    raise RuntimeError(
+                        "V4 SP collection returned an unexpected result shape."
                     )
-                    if not isinstance(result, expected):
-                        raise RuntimeError(
-                            "V4 SP returned an unexpected result shape; expected "
-                            f"{expected.__name__}."
-                        )
+            elif request.sp_shape is not SPShape.LEGACY:
+                from .sp.result import SPBatchResult, SPFrameResult
+
+                expected = (
+                    SPBatchResult
+                    if request.sp_shape is SPShape.BATCH else SPFrameResult
+                )
+                if not isinstance(result, expected):
+                    raise RuntimeError(
+                        "V4 SP returned an unexpected result shape; expected "
+                        f"{expected.__name__}."
+                    )
         except Exception as exc:
             if (
                 reporting is not ReportingMode.NONE
@@ -265,11 +263,16 @@ class Dispatcher():
                     elif reporting is not ReportingMode.WORKFLOW:
                         raw_results = getattr(raw_calc, "results", {}) or {}
                         if "energy" in raw_results:
-                            final_metrics["energy_eV"] = float(raw_results["energy"])
+                            # Calculator results are Hartree; this record is eV.
+                            from ..calculator.calculator_base import EV2HARTREE
+
+                            final_metrics["energy_eV"] = float(raw_results["energy"]) / EV2HARTREE
                         if "forces" in raw_results:
+                            from ..calculator.calculator_base import EV2HARTREE
+
                             forces = np.asarray(
                                 raw_results["forces"], dtype=np.float64
-                            )
+                            ) / EV2HARTREE
                             final_metrics["forces_eV_per_A"] = forces.tolist()
                             final_metrics["max_abs_force_eV_per_A"] = float(
                                 np.max(np.abs(forces))
@@ -351,8 +354,6 @@ class Dispatcher():
         if jobtype == 'opt':
             from .optimization import Optimization
 
-            if isinstance(atoms, (list, Molecules)):
-                raise NotImplementedError('For optimization job, only one Atoms object is allowed.')
             opt = Optimization(output=output, atoms=atoms, params=params)
             return opt.run()
             
@@ -416,39 +417,19 @@ class Dispatcher():
             
         elif jobtype == 'freq':
             from .frequency import Frequency
-            if isinstance(atoms, (list, Molecules)):
-                raise NotImplementedError('For frequency job, only one Atoms object is allowed.')
             freq = Frequency(output=output, atoms=atoms, paras=params)
             return freq.run()
             
         elif jobtype == 'ts':
             from .ts import TransitionState
             
-            # TS job allows Molecules object for methods like NEB, STRING
-            if isinstance(atoms, (list, Molecules)):
-                method = params.get('method')
-                if method in ['neb', 'string', 'autoneb']:
-                    # Convert Molecules to its internal list if needed
-                    atoms_input = atoms.multiatoms if isinstance(atoms, Molecules) else atoms
-                    ts = TransitionState(output=output, atoms=atoms_input, method=method, params=params)
-                    return ts.run()
-                elif method == 'prfo':
-                    raise NotImplementedError('For transition state search job with PRFO method, only one Atoms object is allowed.')
-                else:
-                    raise ValueError(f'Unknown TS method: {method}')
-
-            # Single Atoms object
-            method: Any = params.get("method")
-            ts = TransitionState(output=output, atoms=atoms, method=method, params=params)
+            ts = TransitionState(output=output, atoms=atoms, method=params.get('method'), params=params)
             return ts.run()
         
         elif jobtype == 'irc':
             from .irc import IRC
 
-            if isinstance(atoms, (list, Molecules)):
-                raise NotImplementedError('For IRC job, only one Atoms object is allowed.')
-            method: Any = params.get("method")
-            irc = IRC(output=output, atoms=atoms, method=method, params=params)
+            irc = IRC(output=output, atoms=atoms, method=params.get('method'), params=params)
             return irc.run()
 
         elif jobtype == 'md':
@@ -476,7 +457,17 @@ class Dispatcher():
                 raise ValueError(f"Unknown MD ensemble: '{ensemble}'")
             return md.run()
             
-            
+        elif jobtype == 'parmfit':
+            from .parmfit import Parmfit
+
+            if isinstance(atoms, (list, Molecules)):
+                raise NotImplementedError('For parmfit job, only one Atoms object is allowed.')
+
+            parmfit = Parmfit(
+                output=output, atoms=atoms, method=commandcontrol.params.get('method'),
+                params=commandcontrol.params, extra=extra.get('parmfit') if extra is not None else None,
+            )
+            parmfit.run()
         else:
             try:
                 raise NotImplementedError('Job type not implemented')

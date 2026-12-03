@@ -22,6 +22,7 @@ from maple.function.route2_smd_profiles import (
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_NONMD_CPU_V2_PROFILE,
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_NONMD_CUDA_V2_PROFILE,
     pure_macepolar_allows_charged,
+    route2_max_molecular_mass_da,
     route2_smd_profile_spec,
     route2_workflow_capability_for_params,
 )
@@ -346,7 +347,11 @@ class InputReader():
                             f"multiplicity; image {image_index + 1} differs."
                         )
                     if not self._collection_mode:
-                        validate_route2_domain(atoms, allow_charged=allow_charged)
+                        validate_route2_domain(
+                            atoms,
+                            allow_charged=allow_charged,
+                            max_molecular_mass_da=route2_max_molecular_mass_da(profile),
+                        )
             for atoms in targets:
                 atoms.info["_maple_charge_options"] = dict(
                     self.command_control.params.get("charge", {})

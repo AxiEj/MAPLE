@@ -28,8 +28,12 @@ identity (`...-torch-{cpu,cuda}-v5`), not a relabelled V4.
 
 Everything else is unchanged from V4: the official MACE-POLAR-1-M FP32 adapter
 and checkpoint, the zero-field frozen source, the ddPCM equations, dielectric,
-SMD Coulomb radii, `lmax=5`, Lebedev 194, `eta=0.1`, residual tolerances, the
-FP32 topology policy, and the FP32 workflow policy (same task matrix as V4).
+SMD Coulomb radii, `lmax=5`, Lebedev 194, `eta=0.1`, residual tolerances and
+the FP32 workflow policy (same task matrix as V4). Since 2026-12-02 V5 also
+differs from V4 in its resource and guard policies, not in its equations: no
+fixed dense-memory cap and no upper molecular-mass bound (see "Large
+molecules"), and two FP32 topology guards that record instead of reject (see
+"Topology guards").
 
 ### Choice of grid and width
 
@@ -62,6 +66,9 @@ These change cost, memory and float32 rounding, not equations or parameters.
 | Checkpointed pair chunks (recompute in the reverse pass) | `TorchDDPCM(memory_policy="recompute-pair-chunks")` | first-order memory 3.8x lower at 68 atoms |
 | Vectorized SMD tensions and smooth area | `TorchSmoothSMDCDS` | no Python topology walk, no host round trips |
 | Source-file digests cached per stat signature; distribution versions cached | `file_sha256_stat_cached`, all profiles | removes per-evaluation file I/O |
+| Hessian rows in batches (`is_grads_batched`), batch sized from free CUDA memory, halved on out-of-memory | `MACEPolarTorchPES._hessian_rows` (V5, CUDA) | Hessian 1.7-2.3x faster at 20-33 atoms; no gain from 49 atoms (batch 1) |
+| Device-bound dense limit instead of fixed caps | `_resource_preflight`, `_V5_MAX_DENSE_BYTES` | E+F of about 200 atoms on an 8 GB GPU |
+| FP32 f=1 branch ambiguity and MACE cutoff guard recorded, not rejected | `TorchDDPCM(topology_ambiguity="warn")`, `MACEPolarTorchGraphAdapter(cutoff_guard="warn")` | removes 1-26% random rejections per evaluation |
 
 The defaults of `TorchDDPCM` are the historical policies, so V4 and V3 execute
 exactly as before. Non-default policies enter the continuum numerical policy and
@@ -70,18 +77,28 @@ configuration hash, and only float32 accepts them.
 ### Stability estimate
 
 For the detached matrix `A`, 12 power iterations on `A^T A` give a lower bound of
-`sigma_max^2`. With one explicit inverse `B = A^-1`, 12 power iterations on
-`B B^T` give a lower bound of `sigma_min^-2`. The estimated reciprocal condition
-can therefore only be optimistic. It is accepted only if it clears both
-unchanged thresholds (`rcond > sqrt(eps)`, `sigma_min > n eps sigma_max`) by a
-factor of 10. A singular inverse, a non-finite estimate, or anything inside the
-guard band is decided by the exact `svdvals` path. The direct solves and their
+`sigma_max^2`. With one LU factorization of `A` and `B = A^-1`, 12 power
+iterations on `B B^T` (two triangular-solve pairs each) give a lower bound of
+`sigma_min^-2`. The estimated reciprocal condition can therefore only be
+optimistic. It is accepted only if it clears both unchanged thresholds
+(`rcond > sqrt(eps)`, `sigma_min > n eps sigma_max`) by a factor of 2. A
+singular factorization, a non-finite estimate, or anything inside the guard
+band is decided by the exact `svdvals` path. The direct solves and their
 residual checks are unchanged. The diagnostics report which method decided each
 matrix (`assessment`).
 
 On real molecules the matrices are far from the thresholds: `rcond(L)` is
 0.021-0.032 and `rcond(R_epsilon)` 0.094-0.240 against the 3.45e-4 threshold.
 The estimate is 1-4% optimistic there.
+
+Revision v2 (2026-12-02). The first version used an explicit inverse and a guard
+factor of 10. The rank threshold `n eps` grows with the dimension `n = 36 N`,
+so with factor 10 `R_epsilon` (condition number about 110) entered the guard
+band from about 230 atoms on, and every evaluation then ran the exact SVD
+(about 60 s). Against FP64 SVD of the same V5 matrices ((Ala)n peptides, 83-203
+atoms, `n` = 2988-7308) the estimates were within 3.2% for `sigma_max` and 0.4%
+for `sigma_min`, so V5 now uses factor 2. LU solves replace the inverse: the
+estimate is 2.0-2.2x faster and uses 3x less transient memory at `n` = 5868-7308.
 
 ### Memory envelope
 
@@ -96,16 +113,89 @@ Measured CUDA-FP32 peaks of the ddPCM alone (lmax 5, Lebedev 194):
 | 68 | 1323 | 346 | 2881 | 2759 |
 
 The recompute envelope is 2.1-2.2x above the measured first-order peak and
-1.23-1.35x above the measured second-order peak. With the unchanged 1 GB
-first-order and 4 GB second-order limits:
+1.23-1.35x above the measured second-order peak.
 
-| Limit | V4 | V5 |
+### Large molecules
+
+V4 keeps the fixed 1 GB first-order and 4 GB second-order caps (48 atoms) and
+the 500 Da upper mass bound. V5 has neither (2026-12-02):
+
+- No upper molecular-mass bound. The 16 Da lower bound, the element, charge and
+  connectivity checks are unchanged.
+- No fixed dense cap. Before each evaluation V5 compares the continuum envelope
+  of the derivative order, plus a reserve, with the memory available at that
+  moment (free CUDA memory plus PyTorch's reusable cache, or host
+  `MemAvailable`). The reserve is 512 MiB (CUDA) or 2 GiB (CPU) plus 4 MiB per
+  atom for energy/forces or 20 MiB per atom for HVP/Hessian. The per-atom term
+  covers MACE-POLAR, which the continuum envelope does not model.
+- A molecule that does not fit raises `MemoryError` before any graph is built
+  (403 atoms on the 8 GB GPU: 15.9 GB required, 6.8 GB available, 13 ms).
+
+Measured whole-PES peaks, RTX 4060 Laptop (8 GB, shared), CUDA FP32, water,
+(Ala)n peptides; the continuum cap and the two topology guards were lifted in
+the probe process only:
+
+| Atoms | E+F time | E+F peak, whole PES | ddPCM alone | ddPCM envelope |
+| ---: | ---: | ---: | ---: | ---: |
+| 83 | 0.8 s | 1.29 GiB | 0.45 GiB | 0.95 GiB |
+| 123 | 1.5 s | 2.30 GiB | 0.98 GiB | 1.65 GiB |
+| 163 | 3.1 s | 2.78 GiB | 1.71 GiB | 2.64 GiB |
+| 203 | 5.4 s | 4.55 GiB | 2.66 GiB | 3.89 GiB |
+| 243 | 63 s | 6.05 GiB | 4.10 GiB | 5.43 GiB |
+
+At 203 atoms the E+F time splits into MACE-POLAR 0.8 s, ddPCM assembly 1.7 s,
+stability estimate 1.4 s (before the v2 estimate) and solves plus reverse pass
+about 1.5 s. The 243-atom time includes the former exact-SVD fallback and
+Windows/WSL spilling past the free GPU memory; the current preflight rejects
+that case on this GPU. An HVP peaks at 4.35 GiB for 63 atoms and 6.70 GiB for
+83 atoms (whole PES).
+
+| Largest molecule on this 8 GB GPU (6.4-7.1 GB free) | V4 | V5 |
 | --- | ---: | ---: |
-| Largest molecule accepted by the continuum constructor | 48 atoms | 81 atoms |
-| Largest molecule with HVP/Hessian (4 GB envelope) | 48 atoms | 68 atoms |
+| Energy and forces (SP, OPT, MD) | 48 atoms | about 200-230 atoms |
+| HVP and Hessian (FREQ, TS) | 48 atoms | about 70 atoms |
 
-The Route-2 domain allows up to 500 Da, which is about 70 atoms for drug-like
-molecules.
+The second-order limit comes from the dense formulation: the retained pair
+harmonic intermediates grow as `N^2 * 194 * 36`, about 33 GB for 200 atoms.
+Hessians of molecules that large need a matrix-free (iterative, adjoint)
+ddPCM, which is not implemented.
+
+## Topology guards
+
+Two FP32 guards rejected an evaluation at random, more often for larger
+molecules (0.02 A random displacements of RDKit/MMFF conformers):
+
+| Molecule | Atoms | ddPCM f=1 ambiguity | MACE cutoff guard |
+| --- | ---: | ---: | ---: |
+| ethanol | 9 | 1.0% | 0% |
+| paracetamol | 20 | 2.0% | 0.2% |
+| ibuprofen | 33 | 5.5% | 0.1% |
+| imatinib | 68 | 11% | 1.7% |
+| (Ala)8 | 83 | 8% | 6.7% |
+| (Ala)16 | 163 | 20% | 7.5% |
+
+A multi-step OPT, MD or TS run therefore almost always stopped. Three of four
+(Ala)16 conformers were rejected at their starting geometry.
+
+- ddPCM f=1 branch ambiguity (`topology_branch_margin`): a node with several
+  interior switch contributions and `|f-1| <= 100 eps`. FP64 replays of 16 such
+  nodes (paracetamol, ibuprofen, (Ala)8), moved to `f = 1 -/+ 1e-7`, found
+  only near-plateau tails (one chi within 1e-3 of 1, the other at most 1e-3).
+  The ddPCM force jump across `f = 1` was 4e-6 eV/A (median), 1.5e-4 eV/A
+  (max). The HVP jump along a random unit direction was 5e-6 to 6e-4 eV/A^2.
+  Both maxima include the smooth change across the bracketing step (up to
+  1e-3 A). FP32 noise of this model is about 1e-3 eV/A and 2e-3 eV/A^2.
+- MACE neighbour cutoff (`|r_ij - 6 A| <= 7.2e-5 A`): MACE-POLAR-1-M uses
+  `PolynomialCutoff(p=5, r_max=6 A)`; its envelope and first two derivatives
+  vanish at `r_max`, so a pair inside the band contributes about 6e-14 of its
+  envelope on either side of the mask.
+
+User decision of 2026-12-02: V5 records both cases instead of rejecting them.
+The ddPCM code stays in `fp32_partition.hard_failures`, the execution receipt
+reports `topology_ambiguity = warn`, and the MACE diagnostics report
+`cutoff_guard_pair_count` and `locally_fixed_neighbor_mask = false`. Both emit a
+`RuntimeWarning`. V4 and V3 still reject. Coincident centres, rank,
+conditioning and residual checks are unchanged.
 
 ## Hessian precision gate
 
@@ -188,6 +278,14 @@ plus analysis, model loading included) took 20-26 s wall time.
 Remaining cost is dominated by MACE-POLAR (about 70 ms forward at these sizes,
 kernel-launch bound) and the Python/autograd overhead of the reverse pass.
 
+cuEquivariance 0.14 (NVIDIA kernels, converted with MACE's own
+`convert_e3nn_cueq`) was evaluated and not adopted. On this GPU it matched e3nn
+within FP32 rounding (max |dF| 1.8e-3 eV/A, frequencies within 0.04 cm^-1),
+but E+F and HVP were 0.91-1.10x the e3nn time (with or without convolution
+fusion), for 9-68 atoms. Its kernels have no `vmap` batching rule, so the
+batched Hessian rows fail; sequential rows were 1.1-3.2x slower than batched
+e3nn rows at 9-33 atoms. It saved 21-48% of the MACE memory.
+
 ## Use
 
 V5 is the default for `provider=torch` when `profile` is omitted:
@@ -216,8 +314,11 @@ worktree. Run this branch with `PYTHONPATH=<this worktree>` and check
   accuracy against experiment; it makes the same model faster and more robust.
 - FP32 Hessians carry about 1e-3 eV/A^2 of rounding error (see the audit); this
   is accepted by the V5 gate, not removed.
-- MACE-POLAR's own neighbour-cutoff guard can still reject a geometry (observed
-  for one RDKit conformer of lidocaine in both V4 and V5).
+- V5 evaluates geometries inside the two FP32 topology bands instead of
+  rejecting them (see "Topology guards"). Its forces and Hessians there carry
+  the measured branch jumps, which are below the FP32 noise; V4 still rejects.
+- HVP and Hessian stay limited to about 70 atoms on an 8 GB GPU (dense
+  second-order formulation).
 - Source-file tamper detection now relies on the file stat signature
   (`st_dev, st_ino, st_size, st_mtime_ns`). A rewrite that preserves all four
   is not detected. Already-imported code never changes when a file changes.

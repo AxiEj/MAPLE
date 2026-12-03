@@ -117,7 +117,10 @@ def test_factory_normalizes_cuda_and_is_only_production_path(monkeypatch):
             ("prepare", "cuda:0"),
             ("runtime",),
             ("checkpoint", None),
-            ("build", {"device": "cuda:0", "checkpoint": "checkpoint"}),
+            (
+                "build",
+                {"device": "cuda:0", "checkpoint": "checkpoint", "cutoff_guard": "reject"},
+            ),
         ]
         assert adapter.configuration_sha256() == adapter.configuration_sha256()
     finally:

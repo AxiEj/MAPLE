@@ -127,6 +127,14 @@ _PURE_MACEPOLAR_EXPECTED_DEVICE = {
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE: "cuda",
 }
 _PURE_MACEPOLAR_CHARGED_PROFILES = _PURE_TORCH_FP32_WORKFLOW_PROFILES
+# Profiles without the historical 500 Da molecular-mass bound (user decision
+# 2026-12-02: the bound was over-defensive for the V5 execution profile).
+_UNBOUNDED_MASS_PROFILES = frozenset(
+    {
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CPU_V5_PROFILE,
+        PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
+    }
+)
 DDCOSMO_MULTISOLVENT_SMD_PROFILE = (
     "smd-ddcosmo-l15-n1202-multisolv-v1"
 )
@@ -1251,6 +1259,23 @@ def pure_macepolar_allows_charged(
     return name.strip().lower() in _PURE_MACEPOLAR_CHARGED_PROFILES
 
 
+def route2_max_molecular_mass_da(
+    profile: str | Route2SMDProfileSpec,
+) -> float | None:
+    """Return the profile's molecular-mass upper bound (None: unbounded)."""
+
+    from maple.function.calculator.extra_correction.implicit.route2_domain import (
+        MAX_MOLECULAR_MASS_DA,
+    )
+
+    name = profile.name if isinstance(profile, Route2SMDProfileSpec) else str(profile)
+    return (
+        None
+        if name.strip().lower() in _UNBOUNDED_MASS_PROFILES
+        else MAX_MOLECULAR_MASS_DA
+    )
+
+
 def validate_route2_smd_profile(
     provider: str,
     profile: str,
@@ -1373,6 +1398,7 @@ __all__ = [
     "route2_smd_profile_spec",
     "resolve_route2_smd_profile",
     "pure_macepolar_allows_charged",
+    "route2_max_molecular_mass_da",
     "pure_macepolar_expected_device",
     "route2_smd_profiles_for_provider",
     "validate_route2_smd_profile",

@@ -24,6 +24,7 @@ from maple.function.route2_smd_profiles import (
     Route2SMDProfileSpec,
     pure_macepolar_allows_charged,
     pure_macepolar_expected_device,
+    route2_max_molecular_mass_da,
     route2_smd_profile_spec,
 )
 from maple.function.route2_solvents import normalize_route2_solvent_name
@@ -201,7 +202,9 @@ class PureMACEPolarTorchCalculator(CalcABC):
                 f"Route 2 profile={profile_spec.name} does not support solvent={solvent}."
             )
         validate_route2_domain(
-            atoms, allow_charged=pure_macepolar_allows_charged(profile_spec)
+            atoms,
+            allow_charged=pure_macepolar_allows_charged(profile_spec),
+            max_molecular_mass_da=route2_max_molecular_mass_da(profile_spec),
         )
         if _testing_pes is not None and _testing_token is not _TEST_PES_FACTORY_TOKEN:
             raise ValueError("test PES injection is not a public construction path.")
@@ -342,7 +345,9 @@ class PureMACEPolarTorchCalculator(CalcABC):
         ):
             raise RuntimeError("pure Torch PES device drifted.")
         validate_route2_domain(
-            atoms, allow_charged=pure_macepolar_allows_charged(self._profile_spec)
+            atoms,
+            allow_charged=pure_macepolar_allows_charged(self._profile_spec),
+            max_molecular_mass_da=route2_max_molecular_mass_da(self._profile_spec),
         )
         if tuple(atoms.get_chemical_symbols()) != self._configured_symbols:
             raise ValueError("atoms differ from the calculator's configured symbols.")
@@ -751,11 +756,14 @@ class RegisteredSPCollectionCalculatorFactory:
         from maple.solvation.experimental.mace_polar_torch import MACEPolarTorchPES
         from maple.solvation.continuum.torch_ddpcm import TorchDDPCM
         from maple.solvation.nonpolar.legacy_smd_cds import TorchLegacySMDCDS
+        from maple.solvation.nonpolar.smooth_smd_cds import TorchSmoothSMDCDS
 
         if not isinstance(pes, MACEPolarTorchPES):
             raise RuntimeError("SP collection child has an invalid PES type.")
+        # The registered PES already binds V4 to the legacy and V5 to the
+        # smooth CDS component; this check only rejects foreign types.
         if not isinstance(pes.continuum, TorchDDPCM) or not isinstance(
-            pes.solvent_term, TorchLegacySMDCDS
+            pes.solvent_term, (TorchLegacySMDCDS, TorchSmoothSMDCDS)
         ):
             raise RuntimeError("SP collection child components have invalid types.")
         return ExpectedChildIdentity(
@@ -781,11 +789,11 @@ class RegisteredSPCollectionCalculatorFactory:
         )
 
     def preflight(self, atoms) -> ExpectedChildIdentity:
+        profile = route2_smd_profile_spec(self.record.profile)
         validate_route2_domain(
             atoms,
-            allow_charged=pure_macepolar_allows_charged(
-                route2_smd_profile_spec(self.record.profile)
-            ),
+            allow_charged=pure_macepolar_allows_charged(profile),
+            max_molecular_mass_da=route2_max_molecular_mass_da(profile),
         )
         charge, multiplicity = model_charge_and_multiplicity(atoms)
         try:

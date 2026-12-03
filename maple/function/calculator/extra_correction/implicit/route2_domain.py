@@ -13,45 +13,56 @@ CONNECTEDNESS_BOND_SCALE = 1.25
 
 
 def _covalent_component_count(atoms) -> int:
+    """Count components of the 1.25x covalent-radius bond graph.
+
+    A k-d tree proposes the candidate pairs within the largest possible bond
+    length (slightly widened); the unchanged criterion
+    ``|r_i - r_j| <= 1.25 (R_i + R_j)`` then selects the bonds.  Memory grows
+    with the number of near pairs, not with N^2.
+    """
+
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
     positions = np.asarray(atoms.get_positions(), dtype=float)
-    atom_count = len(atoms)
-    neighbours: list[list[int]] = [[] for _ in range(atom_count)]
-    for first in range(atom_count):
-        first_radius = float(covalent_radii[int(atoms.numbers[first])])
-        for second in range(first + 1, atom_count):
-            second_radius = float(covalent_radii[int(atoms.numbers[second])])
-            threshold = CONNECTEDNESS_BOND_SCALE * (first_radius + second_radius)
-            distance = float(np.linalg.norm(positions[first] - positions[second]))
-            if distance <= threshold:
-                neighbours[first].append(second)
-                neighbours[second].append(first)
-
-    visited: set[int] = set()
-    component_count = 0
-    for start in range(atom_count):
-        if start in visited:
-            continue
-        component_count += 1
-        visited.add(start)
-        pending = [start]
-        while pending:
-            atom = pending.pop()
-            for neighbour in neighbours[atom]:
-                if neighbour not in visited:
-                    visited.add(neighbour)
-                    pending.append(neighbour)
-    return component_count
+    radii = np.asarray(covalent_radii[np.asarray(atoms.numbers, dtype=int)], dtype=float)
+    reach = CONNECTEDNESS_BOND_SCALE * 2.0 * float(radii.max())
+    pairs = cKDTree(positions).query_pairs(
+        reach * (1.0 + 1.0e-9) + 1.0e-12, output_type="ndarray"
+    )
+    first, second = pairs[:, 0], pairs[:, 1]
+    distance = np.linalg.norm(positions[first] - positions[second], axis=-1)
+    bonded = distance <= CONNECTEDNESS_BOND_SCALE * (radii[first] + radii[second])
+    graph = csr_matrix(
+        (np.ones(int(bonded.sum())), (first[bonded], second[bonded])),
+        shape=(len(positions), len(positions)),
+    )
+    component_count, _ = connected_components(graph, directed=False)
+    return int(component_count)
 
 
-def validate_route2_domain(atoms, *, allow_charged: bool = False) -> None:
+def validate_route2_domain(
+    atoms,
+    *,
+    allow_charged: bool = False,
+    max_molecular_mass_da: float | None = MAX_MOLECULAR_MASS_DA,
+) -> None:
     """Validate one molecule; charged admission is explicit and profile-owned.
 
     Historical providers remain neutral-only. Torch V4 may admit integer
     molecular charges without weakening spin, geometry or numerical checks.
+    ``max_molecular_mass_da`` is profile-owned as well: historical profiles keep
+    the 500 Da bound; ``None`` (pure-Torch V5) removes the upper bound.
     """
 
     if type(allow_charged) is not bool:
         raise TypeError("allow_charged must be bool.")
+    if max_molecular_mass_da is not None and not (
+        np.isfinite(max_molecular_mass_da)
+        and max_molecular_mass_da > MIN_MOLECULAR_MASS_DA
+    ):
+        raise ValueError("max_molecular_mass_da must be None or a finite bound.")
 
     if atoms is None or len(atoms) == 0:
         raise ValueError("Route 2 requires one non-empty molecule.")
@@ -67,10 +78,20 @@ def validate_route2_domain(atoms, *, allow_charged: bool = False) -> None:
             + "."
         )
     molecular_mass = float(np.sum(atoms.get_masses()))
-    if not MIN_MOLECULAR_MASS_DA <= molecular_mass <= MAX_MOLECULAR_MASS_DA:
+    # Written so that a NaN or infinite mass is rejected, as before.
+    within_bounds = (
+        np.isfinite(molecular_mass)
+        and molecular_mass >= MIN_MOLECULAR_MASS_DA
+        and (max_molecular_mass_da is None or molecular_mass <= max_molecular_mass_da)
+    )
+    if not within_bounds:
+        bound = (
+            f"from 16 to {max_molecular_mass_da:g} Da"
+            if max_molecular_mass_da is not None
+            else "of at least 16 Da"
+        )
         raise ValueError(
-            "Route 2 requires molecules from 16 to 500 Da; "
-            f"received {molecular_mass:.6f} Da."
+            f"Route 2 requires molecules {bound}; received {molecular_mass:.6f} Da."
         )
     if "charge" not in atoms.info or "mult" not in atoms.info:
         raise ValueError(

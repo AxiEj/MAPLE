@@ -18,6 +18,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from maple.function.calculator.extra_correction.implicit.route2_domain import (
+    MAX_MOLECULAR_MASS_DA,
     validate_route2_domain,
 )
 from maple.solvation.coupling.exact_gto import (
@@ -65,15 +66,39 @@ _VERIFICATION_EVIDENCE_IDS = {
 # antisymmetry (0.65-2.5e-3); harmonic frequencies within 0.039 cm^-1; FP64
 # 5-72x slower.  v3/v4 keep the historical 100 (v3 is FP64: fixed 1e-4).
 _HESSIAN_SAFETY_FACTORS = {"v3": 100.0, "v4": 100.0, "v5": 1000.0}
+# V5 CUDA Hessian rows are evaluated in batches sized from free device memory.
+_HESSIAN_MAX_ROW_BATCH = 32
+_HESSIAN_MEMORY_FRACTION = 0.5
+# V5 has no fixed dense-memory cap.  Every evaluation compares the continuum
+# envelope plus the runtime reserve with the memory available now (free CUDA
+# memory plus reusable cache, or host MemAvailable on CPU).  This nominal
+# ceiling only keeps TorchDDPCM's positive-integer limit defined.  v3/v4 keep
+# the historical 1 GB first-order and 4 GB second-order caps.
+_V5_MAX_DENSE_BYTES = 1 << 40
+_SECOND_ORDER_LIMIT_BYTES = {
+    "v3": _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
+    "v4": _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
+    "v5": _V5_MAX_DENSE_BYTES,
+}
+# The continuum envelope does not model MACE-POLAR.  Measured whole-PES CUDA
+# peaks exceeded it by up to 0.66 GiB for E+F (73-243 atoms) and 1.3 GiB for
+# HVP (63-83 atoms) on (Ala)n peptides (RTX 4060, 2026-12-02), so the V5
+# device-bound check adds this per-atom model reserve to the fixed reserve.
+_V5_MODEL_RESERVE_BYTES_PER_ATOM = (4 * 1024**2, 4 * 1024**2, 20 * 1024**2)
 _HISTORICAL_DDPCM_POLICIES = {
     "operator_assembly": "device-default",
     "stability_check": "full-spectrum-svd",
     "memory_policy": "retain",
+    "topology_ambiguity": "reject",
 }
+# V5 records (does not reject) the FP32 ddPCM f=1 branch ambiguity and the
+# MACE-POLAR neighbour-cutoff guard; user decision of 2026-12-02 (evidence in
+# torch_ddpcm.py and models/mace_polar_torch.py).
 _V5_DDPCM_POLICIES = {
     "operator_assembly": "batched-fp32",
     "stability_check": "guarded-lu-power-estimate",
     "memory_policy": "recompute-pair-chunks",
+    "topology_ambiguity": "warn",
 }
 
 
@@ -153,22 +178,36 @@ def _available_host_memory_bytes() -> int:
     raise RuntimeError("Torch v3 memory preflight requires Linux MemAvailable.")
 
 
-def _second_order_resource_preflight(continuum, device: str) -> dict[str, object]:
-    """Separate second-backward budget from the unchanged 1 GB forward cap.
+def _resource_preflight(
+    continuum,
+    device: str,
+    limit_bytes: int = _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
+    *,
+    derivative_order: int = 2,
+) -> dict[str, object]:
+    """Check one derivative order's continuum envelope against free memory.
 
+    v3/v4 use it for the second backward only (4 GB cap; the first order keeps
+    the unchanged 1 GB TorchDDPCM cap).  v5 uses it for every order with the
+    nominal ceiling, so the device memory available now is the binding limit.
     The continuum estimate is an engineering envelope, not a formal allocator
     upper bound. The reserve covers the model, Python/autograd and runtime;
     an allocation failure still propagates and never triggers another backend.
     """
     estimate = continuum.preflight_resources(
-        derivative_order=2, limit_bytes=_SECOND_ORDER_CONTINUUM_LIMIT_BYTES
+        derivative_order=derivative_order, limit_bytes=limit_bytes
     )
+    order = ("energy", "first-order", "second-order")[derivative_order]
     host_available = _available_host_memory_bytes()
     reserve = (
         _MODEL_RUNTIME_RESERVE_BYTES
         if device == "cpu"
         else _CUDA_MODEL_RUNTIME_RESERVE_BYTES
     )
+    if limit_bytes == _V5_MAX_DENSE_BYTES:
+        reserve += (
+            _V5_MODEL_RESERVE_BYTES_PER_ATOM[derivative_order] * estimate.atom_count
+        )
     required = estimate.conservative_peak_bytes + reserve
     if device == "cpu":
         available = host_available
@@ -182,15 +221,19 @@ def _second_order_resource_preflight(continuum, device: str) -> dict[str, object
         available = int(free + reusable)
         if host_available < _MODEL_RUNTIME_RESERVE_BYTES:
             raise MemoryError(
-                "Insufficient host memory for the Torch second-order runtime."
+                f"Insufficient host memory for the Torch {order} runtime."
             )
     if required > available:
         raise MemoryError(
-            f"Torch second-order preflight requires an estimated {required} bytes "
+            f"Torch {order} preflight requires an estimated {required} bytes "
             f"including runtime reserve, but {device} has {available} bytes available."
         )
     return {
-        "policy": "torch-v3-second-order-memory-envelope-v1",
+        "policy": (
+            "torch-v3-second-order-memory-envelope-v1"
+            if limit_bytes == _SECOND_ORDER_CONTINUUM_LIMIT_BYTES
+            else "torch-v5-device-memory-envelope-v1"
+        ),
         "continuum": asdict(estimate),
         "model_runtime_reserve_bytes": reserve,
         "host_runtime_reserve_bytes": _MODEL_RUNTIME_RESERVE_BYTES,
@@ -199,6 +242,10 @@ def _second_order_resource_preflight(continuum, device: str) -> dict[str, object
         "host_available_bytes": host_available,
         "claim_boundary": "engineering estimate, not a guaranteed allocator upper bound",
     }
+
+
+# Historical name: v3/v4/v5 second-order call sites (and tests) patch this one.
+_second_order_resource_preflight = _resource_preflight
 
 
 def _sha(value: object) -> str:
@@ -225,6 +272,7 @@ def mace_polar_torch_configuration_fingerprint(
     symbols: tuple[str, ...], solvent: str, device: str, fp32: bool,
     component_hashes: tuple[str, str, str], testing: bool,
     hessian_safety_factor: float = 100.0,
+    second_order_limit_bytes: int = _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
 ) -> str:
     """Return the sole canonical Torch PES configuration fingerprint."""
     root = Path(__file__).resolve().parents[1]
@@ -246,7 +294,7 @@ def mace_polar_torch_configuration_fingerprint(
             if fp32
             else "fixed-1e-4"
         ),
-        "second_order_continuum_limit_bytes": _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
+        "second_order_continuum_limit_bytes": second_order_limit_bytes,
         "model_runtime_reserve_bytes": _MODEL_RUNTIME_RESERVE_BYTES,
         "cuda_model_runtime_reserve_bytes": _CUDA_MODEL_RUNTIME_RESERVE_BYTES,
         "source_files_sha256": source_files_sha256({
@@ -419,6 +467,7 @@ class MACEPolarTorchPES:
             component_hashes=self._current_component_hashes(),
             testing=self._testing,
             hessian_safety_factor=_HESSIAN_SAFETY_FACTORS[self._version],
+            second_order_limit_bytes=_SECOND_ORDER_LIMIT_BYTES[self._version],
         )
 
     def configuration_sha256(self) -> str:
@@ -442,7 +491,20 @@ class MACEPolarTorchPES:
         self.configuration_sha256()
         if tuple(atoms.get_chemical_symbols()) != self.symbols:
             raise ValueError("Torch PES ordered symbols changed.")
-        validate_route2_domain(atoms, allow_charged=self._fp32)
+        validate_route2_domain(
+            atoms,
+            allow_charged=self._fp32,
+            max_molecular_mass_da=(
+                None if self._version == "v5" else MAX_MOLECULAR_MASS_DA
+            ),
+        )
+        if self._version == "v5" and not self._testing:
+            _resource_preflight(
+                self.continuum,
+                self.device,
+                derivative_order=1,
+                limit_bytes=_V5_MAX_DENSE_BYTES,
+            )
         return torch.tensor(
             atoms.get_positions(),
             dtype=torch.float32 if self._fp32 else torch.float64,
@@ -596,6 +658,78 @@ class MACEPolarTorchPES:
         )[0]
         return torch.zeros_like(positions) if derivative is None else derivative
 
+    def _hessian_rows(self, entries, positions) -> tuple[Any, int]:
+        """Return all Hessian rows ``d(dE/dx_i)/dx`` and the largest row batch.
+
+        Every row is the exact reverse-mode derivative of one gradient entry.
+        V5 on CUDA evaluates rows in batches (``is_grads_batched``): the first
+        row measures the transient memory of one row, and the batch is the
+        number of rows that fit in half of the currently free device memory
+        (at most 32).  An out-of-memory batch is halved and retried; nothing
+        else changes.  Batched kernels round differently from single rows, so
+        rows agree with the sequential loop to float32 rounding, not bitwise.
+        V3/V4 and CPU keep the historical sequential loop.  The measurement
+        resets the device's peak-memory counter (``reset_peak_memory_stats``),
+        so a caller's peak reading spanning a V5 CUDA Hessian starts there.
+        """
+        import torch
+
+        count = entries.numel()
+        if self._version != "v5" or positions.device.type != "cuda" or count < 2:
+            rows = [
+                self._gradient_derivative(
+                    value, positions, retain_graph=index + 1 < count
+                ).reshape(-1)
+                for index, value in enumerate(entries)
+            ]
+            return torch.stack(rows), 1
+        device = positions.device
+        torch.cuda.synchronize(device)
+        baseline = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        rows = [
+            self._gradient_derivative(entries[0], positions, retain_graph=True).reshape(
+                1, -1
+            )
+        ]
+        per_row = max(1, torch.cuda.max_memory_allocated(device) - baseline)
+        free, _ = torch.cuda.mem_get_info(device)
+        reusable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+        batch = int(
+            max(
+                1,
+                min(
+                    _HESSIAN_MAX_ROW_BATCH,
+                    _HESSIAN_MEMORY_FRACTION * (free + reusable) // per_row,
+                ),
+            )
+        )
+        largest = 1
+        identity = torch.eye(count, dtype=positions.dtype, device=device)
+        start = 1
+        while start < count:
+            size = min(batch, count - start)
+            try:
+                block = torch.autograd.grad(
+                    entries,
+                    positions,
+                    grad_outputs=identity[start : start + size],
+                    retain_graph=True,
+                    is_grads_batched=True,
+                )[0]
+            except torch.OutOfMemoryError:
+                if size == 1:
+                    raise
+                torch.cuda.empty_cache()
+                batch = max(1, size // 2)
+                continue
+            rows.append(block.reshape(size, -1))
+            largest = max(largest, size)
+            start += size
+        return torch.cat(rows), largest
+
     def evaluate_hvp(self, atoms, direction) -> AnalyticHVPEvaluation:
         """Evaluate HVP and its central energy/forces from one transient graph."""
         tensors = self._evaluate_hvp_tensors(
@@ -631,7 +765,9 @@ class MACEPolarTorchPES:
             raise ValueError("HVP direction must be finite with shape (N,3).")
         with self._execution_context():
             if not self._testing:
-                _second_order_resource_preflight(self.continuum, self.device)
+                _second_order_resource_preflight(
+                    self.continuum, self.device, _SECOND_ORDER_LIMIT_BYTES[self._version]
+                )
             input_sha256 = model_input_sha256(atoms)
             positions = self._positions(atoms, requires_grad=True)
             total, terms, _ = self._energy_components(atoms, positions)
@@ -684,19 +820,21 @@ class MACEPolarTorchPES:
             resources = (
                 {"engineering_test_injection": True}
                 if self._testing
-                else _second_order_resource_preflight(self.continuum, self.device)
+                else _second_order_resource_preflight(
+                    self.continuum, self.device, _SECOND_ORDER_LIMIT_BYTES[self._version]
+                )
             )
             positions = self._positions(atoms, requires_grad=True)
             total, terms, source = self._energy_components(atoms, positions)
             gradient = torch.autograd.grad(total, positions, create_graph=True)[0]
             entries = gradient.reshape(-1)
-            rows = [
-                self._gradient_derivative(
-                    value, positions, retain_graph=index + 1 < len(entries)
-                ).reshape(-1)
-                for index, value in enumerate(entries)
-            ]
-            hessian = torch.stack(rows)
+            hessian, row_batch = self._hessian_rows(entries, positions)
+            # Batched rows retain the graph through the last batch (an
+            # out-of-memory retry needs it).  Drop it before the detached
+            # diagnostics; values are unchanged.
+            del entries
+            total, source, gradient = total.detach(), source.detach(), gradient.detach()
+            terms = {name: value.detach() for name, value in terms.items()}
             if not bool(torch.isfinite(hessian).all()):
                 raise RuntimeError("Torch total-PES Hessian is not finite.")
             raw_asymmetry = float((hessian - hessian.T).abs().max().detach())
@@ -731,6 +869,9 @@ class MACEPolarTorchPES:
                 "scientific_release_admitted": False,
                 "second_order_resources": resources,
             }
+            if self._version == "v5":
+                # V3/V4 diagnostics keep their historical key set.
+                diagnostics["hessian_row_batch"] = row_batch
             if not self._testing:
                 # A detached *second* observation does not supply any derivative.
                 # It avoids retaining graphs/mutable caches inside scalar providers.
@@ -965,7 +1106,7 @@ class RegisteredMACEPolarTorchPESFactory:
             "n_lebedev": 194,
             "dielectric": specification.descriptors.dielectric,
             "eta": 0.1,
-            "max_dense_bytes": 1_000_000_000,
+            "max_dense_bytes": _V5_MAX_DENSE_BYTES if v5 else 1_000_000_000,
             "solve_residual_tolerance": default_solve_residual_tolerance(
                 torch.float32
             ),
@@ -1078,6 +1219,9 @@ class RegisteredMACEPolarTorchPESFactory:
             raise TypeError("Registered collection components have invalid types.")
         ddpcm_hash = continuum.configuration_sha256()
         cds_hash = cds.configuration_sha256()
+        version = _torch_profile_version(
+            self.record.profile_id, "cpu" if self.record.device == "cpu" else "cuda"
+        )
         pes_hash = mace_polar_torch_configuration_fingerprint(
             provider_id=self.record.provider_id,
             scalar_contract_id=self.record.scalar_contract_id,
@@ -1092,12 +1236,8 @@ class RegisteredMACEPolarTorchPESFactory:
                 cds_hash,
             ),
             testing=False,
-            hessian_safety_factor=_HESSIAN_SAFETY_FACTORS[
-                _torch_profile_version(
-                    self.record.profile_id,
-                    "cpu" if self.record.device == "cpu" else "cuda",
-                )
-            ],
+            hessian_safety_factor=_HESSIAN_SAFETY_FACTORS[version],
+            second_order_limit_bytes=_SECOND_ORDER_LIMIT_BYTES[version],
         )
         return ExpectedPESConfiguration(ddpcm_hash, cds_hash, pes_hash)
 
@@ -1139,6 +1279,7 @@ def build_registered_torch_components(
         dtype=dtype,
         device=device,
         **policies,
+        **({"max_dense_bytes": _V5_MAX_DENSE_BYTES} if version == "v5" else {}),
     )
     cds_type = TorchSmoothSMDCDS if version == "v5" else TorchLegacySMDCDS
     cds = cds_type(symbols, specification.name, device=device, dtype=dtype)
@@ -1180,7 +1321,9 @@ def build_smd_mace_polar_torch_pes(
         )
 
         model = build_official_mace_polar_fp32_adapter(
-            device=normalized_device, checkpoint_path=checkpoint_path
+            device=normalized_device,
+            checkpoint_path=checkpoint_path,
+            cutoff_guard="warn" if version == "v5" else "reject",
         )
     else:
         base = build_official_mace_polar_1_m_adapter(

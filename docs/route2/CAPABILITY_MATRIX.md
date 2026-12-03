@@ -7,7 +7,8 @@ Experimental task availability for the pure-Torch FP32 V4 profile is
 reported separately in [FP32 workflow execution status](FP32_WORKFLOW_STATUS_20261106.md).
 Opening those task paths does not change the scientific/release tiers below.
 The default pure-Torch profile is now V5 (same FP32 workflow policy, smooth
-SMD-CDS surface, fast continuum execution); see
+SMD-CDS surface, fast continuum execution, device-bound memory limit, no upper
+mass bound, FP32 topology guards recorded instead of rejected); see
 [Pure MACE-POLAR Torch v5](PURE_MACE_POLAR_TORCH_V5.md). V5 has no E/F/H/V/M
 admission either.
 

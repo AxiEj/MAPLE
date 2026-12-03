@@ -889,6 +889,7 @@ def preflight_sp_collection_frames_before_seed(
     )
     from maple.function.route2_smd_profiles import (
         pure_macepolar_allows_charged,
+        route2_max_molecular_mass_da,
         route2_smd_profile_spec,
     )
 
@@ -906,6 +907,7 @@ def preflight_sp_collection_frames_before_seed(
             validate_route2_domain(
                 atoms,
                 allow_charged=pure_macepolar_allows_charged(profile),
+                max_molecular_mass_da=route2_max_molecular_mass_da(profile),
             )
             errors.append(None)
         except Exception as error:

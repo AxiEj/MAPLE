@@ -13,6 +13,7 @@ from ase import Atoms
 
 from ..route2_smd_profiles import (
     pure_macepolar_allows_charged,
+    route2_max_molecular_mass_da,
     resolve_route2_smd_profile,
     route2_smd_profile_spec,
     route2_smd_profiles_for_provider,
@@ -282,6 +283,7 @@ class SetCalculator:
             validate_route2_domain(
                 self.atoms,
                 allow_charged=pure_macepolar_allows_charged(profile_spec),
+                max_molecular_mass_da=route2_max_molecular_mass_da(profile_spec),
             )
             validate_route2_input_model_family(
                 self.model,

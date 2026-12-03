@@ -212,7 +212,7 @@ class _FP32GraphBase:
         return current
 
 
-def _build_graph(*, device: str, checkpoint: Path):
+def _build_graph(*, device: str, checkpoint: Path, cutoff_guard: str = "reject"):
     from maple.solvation.models.mace_polar_torch import (
         MACEPolarTorchGraphAdapter,
         _TorchModelOnlyMACEPolCalculator,
@@ -225,7 +225,9 @@ def _build_graph(*, device: str, checkpoint: Path):
         implicit="none",
         solvent="none",
     )
-    return MACEPolarTorchGraphAdapter(_FP32GraphBase(calculator, checkpoint))
+    return MACEPolarTorchGraphAdapter(
+        _FP32GraphBase(calculator, checkpoint), cutoff_guard=cutoff_guard
+    )
 
 
 class MACEPolarFP32Adapter:
@@ -392,7 +394,10 @@ class MACEPolarFP32Adapter:
 
 
 def build_official_mace_polar_fp32_adapter(
-    device: str = "cpu", checkpoint_path: str | Path | None = None
+    device: str = "cpu",
+    checkpoint_path: str | Path | None = None,
+    *,
+    cutoff_guard: str = "reject",
 ) -> MACEPolarFP32Adapter:
     """Build the official gas-only FP32 graph from explicit checkpoint bytes."""
 
@@ -406,7 +411,9 @@ def build_official_mace_polar_fp32_adapter(
     runtime = _verify_runtime()
     checkpoint = _resolve_checkpoint(checkpoint_path)
     try:
-        graph = _build_graph(device=normalized_device, checkpoint=checkpoint)
+        graph = _build_graph(
+            device=normalized_device, checkpoint=checkpoint, cutoff_guard=cutoff_guard
+        )
     finally:
         _require_process_float32("after official construction")
     return MACEPolarFP32Adapter(graph, runtime=runtime, _factory_token=_FACTORY_TOKEN)

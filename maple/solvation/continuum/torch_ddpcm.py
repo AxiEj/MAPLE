@@ -73,7 +73,12 @@ _STABILITY_CHECK_POLICIES = frozenset(
 _STABILITY_ESTIMATE_ITERATIONS = 12
 # Elements per (pairs x Lebedev x basis) intermediate in one recomputed chunk.
 _RECOMPUTE_PAIR_CHUNK_ELEMENTS = 4_194_304
-_STABILITY_ESTIMATE_GUARD = 10.0
+# Guard factor between the estimate and the unchanged thresholds.  2 (was 10
+# until 2026-12-02): on V5 L and R_epsilon of (Ala)n peptides, 83-203 atoms
+# (dimension 2988-7308), the 12-iteration estimates matched FP64 SVD to within
+# 3.2% (sigma_max) and 0.4% (sigma_min).  The factor 10 sent R_epsilon
+# (cond ~110) to the exact SVD from about 230 atoms on, which took ~60 s.
+_STABILITY_ESTIMATE_GUARD = 2.0
 _STABILITY_ESTIMATE_SEED = 20261126
 
 # Reverse-mode memory policies.  ``retain`` keeps every assembly intermediate
@@ -82,6 +87,20 @@ _STABILITY_ESTIMATE_SEED = 20261126
 # during the reverse pass instead of being stored.  Values and derivatives are
 # the same computation; only the retained-graph memory changes.
 _MEMORY_POLICIES = frozenset({"retain", "recompute-pair-chunks"})
+
+# FP32 multi-interior f=1 branch ambiguity (``topology_branch_margin``: a node
+# with several interior switch contributions, none on the one-plateau, and
+# |f-1| <= topology_margin).  ``reject`` (historical) fails the evaluation.
+# ``warn`` evaluates the branch that the FP32 sum selects, keeps the code in
+# ``fp32_partition.hard_failures`` and emits a RuntimeWarning.  Evidence for
+# ``warn`` (2026-12-02): the gate rejected 1-20% of evaluations of 9-163 atom
+# molecules (0.02 A random displacements), so multi-step tasks rarely finished.
+# FP64 replays of 16 gated nodes (paracetamol, ibuprofen, (Ala)8) bracketing f=1
+# found only near-plateau tails (one chi within 1e-3 of 1, the other <= 1e-3):
+# force jump median 4e-6, max 1.5e-4 eV/A and HVP jump 5e-6 to 6e-4 eV/A^2,
+# the maxima including the smooth change across the 1e-3 A bracket.  Both are
+# below the FP32 noise of this model (about 1e-3 eV/A and 2e-3 eV/A^2).
+_TOPOLOGY_AMBIGUITY_POLICIES = frozenset({"reject", "warn"})
 
 
 def _sha(payload: object) -> str:
@@ -236,7 +255,7 @@ class MatrixStabilityDiagnostics:
     maximum_singular_value: float
     minimum_singular_value: float
     # ``full-spectrum-svd``: exact singular values.  ``guarded-lu-power-
-    # estimate-v1``: power/inverse-iteration estimates that cleared both
+    # estimate-v2``: power/inverse-iteration (LU-solve) estimates that cleared both
     # thresholds by the guard factor; the extreme singular values reported are
     # then estimates, and ``numerical_rank`` is the guarded full-rank decision.
     assessment: str = "full-spectrum-svd"
@@ -290,6 +309,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         "_solve_residual_tolerance",
         "_stability_check",
         "_symbols",
+        "_topology_ambiguity",
         "_topology_margin",
     )
 
@@ -313,6 +333,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         operator_assembly: str = "device-default",
         stability_check: str = "full-spectrum-svd",
         memory_policy: str = "retain",
+        topology_ambiguity: str = "reject",
     ) -> None:
         torch = __import__("torch")
         dtype = torch.float32 if dtype is None else dtype
@@ -331,10 +352,16 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             raise ValueError(
                 f"memory_policy must be one of {sorted(_MEMORY_POLICIES)}."
             )
+        if topology_ambiguity not in _TOPOLOGY_AMBIGUITY_POLICIES:
+            raise ValueError(
+                "topology_ambiguity must be one of "
+                f"{sorted(_TOPOLOGY_AMBIGUITY_POLICIES)}."
+            )
         if dtype is not torch.float32 and (
             operator_assembly != "device-default"
             or stability_check != "full-spectrum-svd"
             or memory_policy != "retain"
+            or topology_ambiguity != "reject"
         ):
             # The batched kernel carries the float32 partition normalizer, and
             # the historical float64 paths keep their exact reference contract.
@@ -461,7 +488,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             policy["operator_assembly"] = operator_assembly
         if stability_check != "full-spectrum-svd":
             policy["condition_estimator"] = (
-                "guarded-lu-power-estimate-v1:detached-inverse+"
+                "guarded-lu-power-estimate-v2:detached-lu-solves+"
                 f"{_STABILITY_ESTIMATE_ITERATIONS}-power-iterations-on-ATA-and-BBT;"
                 "exact-svdvals-decides-inside-guard"
             )
@@ -469,6 +496,10 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             policy["condition_estimate_iterations"] = _STABILITY_ESTIMATE_ITERATIONS
         if memory_policy != "retain":
             policy["reverse_memory_policy"] = memory_policy
+        if topology_ambiguity != "reject":
+            policy["fp32_branch_ambiguity"] = (
+                "warn-v1:multi-interior-near-f1-evaluated-on-fp32-branch-and-recorded"
+            )
         object.__setattr__(self, "_symbols", symbol_tuple)
         object.__setattr__(self, "_radii_angstrom", radii)
         object.__setattr__(self, "_dielectric", dielectric_value)
@@ -481,6 +512,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         object.__setattr__(self, "_operator_assembly", operator_assembly)
         object.__setattr__(self, "_stability_check", stability_check)
         object.__setattr__(self, "_memory_policy", memory_policy)
+        object.__setattr__(self, "_topology_ambiguity", topology_ambiguity)
         object.__setattr__(self, "_grid_directions", directions)
         object.__setattr__(self, "_grid_weights", weights)
         object.__setattr__(self, "_grid_sha256", grid.sha256)
@@ -619,12 +651,13 @@ class TorchDDPCM(ContinuumEnergyFunctional):
 
     @property
     def execution_policies(self) -> dict[str, str]:
-        """Return the operator-assembly, stability and reverse-memory policies."""
+        """Return the assembly, stability, reverse-memory and topology policies."""
 
         return {
             "operator_assembly": self._operator_assembly,
             "stability_check": self._stability_check,
             "memory_policy": self._memory_policy,
+            "topology_ambiguity": self._topology_ambiguity,
         }
 
     def preflight_resources(
@@ -1152,9 +1185,10 @@ class TorchDDPCM(ContinuumEnergyFunctional):
 
         For the detached matrix ``A`` (dimension ``n``), ``k`` power iterations
         on ``A^T A`` give ``s2 = ||A^T A x||`` with unit ``x``, a lower bound of
-        ``sigma_max**2``.  With one explicit inverse ``B = A^-1``, ``k`` power
-        iterations on ``B B^T`` give ``r2 = ||B B^T z||`` with unit ``z``, a
-        lower bound of ``||B||_2**2 = sigma_min**-2``.  (A computed inverse is
+        ``sigma_max**2``.  With one LU factorization of ``A`` and ``B = A^-1``,
+        ``k`` power iterations on ``B B^T`` (two triangular-solve pairs each,
+        ``A^T y = z`` then ``A w = y``) give ``r2 = ||B B^T z||`` with unit
+        ``z``, a lower bound of ``||B||_2**2 = sigma_min**-2``.  (The solves are
         accurate to about ``cond(A) eps``; matrices near the threshold are
         decided by the exact path below.)  Hence ``sigma_max_est <= sigma_max`` and
         ``sigma_min_est >= sigma_min``: the estimated reciprocal condition can
@@ -1178,7 +1212,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         with torch.no_grad():
             A = matrix.detach()
             dimension = int(A.shape[0])
-            inverse, info = torch.linalg.inv_ex(A)
+            factors, pivots, info = torch.linalg.lu_factor_ex(A)
             generator = torch.Generator(device=A.device)
             generator.manual_seed(_STABILITY_ESTIMATE_SEED)
             start = torch.randn(
@@ -1191,7 +1225,11 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                 y = A.mT @ (A @ x)
                 s2 = torch.linalg.vector_norm(y)
                 x = y / s2
-                w = inverse @ (inverse.mT @ z)
+                w = torch.linalg.lu_solve(
+                    factors,
+                    pivots,
+                    torch.linalg.lu_solve(factors, pivots, z, adjoint=True),
+                )
                 r2 = torch.linalg.vector_norm(w)
                 z = w / r2
             # One host transfer for the decision metadata.
@@ -1228,7 +1266,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             rank_tolerance=rank_tolerance,
             maximum_singular_value=maximum,
             minimum_singular_value=minimum,
-            assessment="guarded-lu-power-estimate-v1",
+            assessment="guarded-lu-power-estimate-v2",
         )
         return diagnostics, ()
 
@@ -1342,6 +1380,16 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                     RuntimeWarning,
                     stacklevel=3,
                 )
+            if self._topology_ambiguity == "warn" and topology_failures:
+                # Recorded in fp32_partition.hard_failures; see the policy note.
+                warnings.warn(
+                    "ddPCM FP32 multi-interior f=1 branch ambiguity was evaluated "
+                    "on the FP32 branch and recorded, not rejected: "
+                    + ", ".join(topology_failures),
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                topology_failures = ()
         else:
             topology, topology_failures = self._assess_topology(ratios, chi, fi, ui)
         if enforce_checks and topology_failures:
@@ -1540,6 +1588,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             self._operator_assembly != "device-default"
             or self._stability_check != "full-spectrum-svd"
             or self._memory_policy != "retain"
+            or self._topology_ambiguity != "reject"
         ):
             # Historical receipts keep their exact key set; non-default
             # execution policies report what actually decided each gate.
@@ -1552,6 +1601,7 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                         "R_epsilon": state.reps_stability.assessment,
                     },
                     "reverse_memory_policy": self._memory_policy,
+                    "topology_ambiguity": self._topology_ambiguity,
                 }
             )
         result = {

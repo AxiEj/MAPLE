@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -21,6 +22,14 @@ from maple.function.calculator.mace._macepol_calculator import MACEPolCalculator
 
 _NEIGHBOR_CUTOFF_GUARD_ANGSTROM = 1.0e-8
 _FP32_NEIGHBOR_CUTOFF_EPSILON_FACTOR = 100.0
+# Pairs inside the neighbour-cutoff guard band.  ``reject`` (historical) fails
+# the evaluation.  ``warn`` (pure-Torch V5) evaluates the FP32 mask, counts the
+# pairs and emits a RuntimeWarning.  MACE-POLAR-1-M uses PolynomialCutoff p=5
+# at r_max=6 A: the envelope u(d)=1-21d^5+35d^6-15d^7 has u=u'=u''=0 at d=1,
+# so a pair within the 7.2e-5 A FP32 band adds about 35(7.2e-5/6)^3 = 6e-14 of
+# its envelope and a negligible gradient/Hessian on either side of the mask.
+# The guard rejected 0.1-7.5% of evaluations of 33-163 atom molecules.
+_CUTOFF_GUARD_POLICIES = frozenset({"reject", "warn"})
 
 
 def _neighbor_cutoff_policy(dtype: Any, cutoff_angstrom: float) -> dict[str, object]:
@@ -177,6 +186,7 @@ class MACEPolarTorchGraphAdapter:
         "_base",
         "_calculator",
         "_configuration_sha256",
+        "_cutoff_guard",
         "_model_metadata",
         "_sealed",
         "device",
@@ -189,7 +199,7 @@ class MACEPolarTorchGraphAdapter:
         "release_contract",
     )
 
-    def __init__(self, base: object) -> None:
+    def __init__(self, base: object, *, cutoff_guard: str = "reject") -> None:
         configuration = getattr(base, "configuration_sha256", None)
         calculator = getattr(base, "_calculator", None)
         if not callable(configuration):
@@ -251,6 +261,15 @@ class MACEPolarTorchGraphAdapter:
             "neighbor_cutoff_guard_angstrom": cutoff_policy["guard_angstrom"],
             "neighbor_cutoff_guard_rule": cutoff_policy["guard_rule"],
         }
+        if cutoff_guard not in _CUTOFF_GUARD_POLICIES:
+            raise ValueError(
+                f"cutoff_guard must be one of {sorted(_CUTOFF_GUARD_POLICIES)}."
+            )
+        if cutoff_guard != "reject":
+            # Historical metadata keeps its exact key set.
+            metadata["neighbor_cutoff_guard_action"] = (
+                "warn-v1:evaluate-fp32-mask-c2-polynomial-envelope"
+            )
         graph_configuration = _hash(
             {
                 **metadata,
@@ -259,6 +278,7 @@ class MACEPolarTorchGraphAdapter:
         )
         object.__setattr__(self, "_base", base)
         object.__setattr__(self, "_calculator", calculator)
+        object.__setattr__(self, "_cutoff_guard", cutoff_guard)
         object.__setattr__(self, "_configuration_sha256", graph_configuration)
         object.__setattr__(self, "_model_metadata", MappingProxyType(metadata))
         for name in required_attributes:
@@ -321,6 +341,7 @@ class MACEPolarTorchGraphAdapter:
         pairs: list[list[object]] = []
         distances: list[float] = []
         cutoff_distances: list[float] = []
+        guarded_pairs = 0
         for first in range(len(atoms)):
             for second in range(first + 1, len(atoms)):
                 distance = float(np.linalg.norm(positions[second] - positions[first]))
@@ -332,10 +353,12 @@ class MACEPolarTorchGraphAdapter:
                     )
                 cutoff_distance = abs(distance - cutoff)
                 if cutoff_distance <= cutoff_guard:
-                    raise ValueError(
-                        "MACE-POLAR analytic topology is within the conservative "
-                        "neighbor-cutoff guard."
-                    )
+                    if self._cutoff_guard == "reject":
+                        raise ValueError(
+                            "MACE-POLAR analytic topology is within the conservative "
+                            "neighbor-cutoff guard."
+                        )
+                    guarded_pairs += 1
                 inside = distance < cutoff
                 pairs.append([first, second, inside])
                 distances.append(distance)
@@ -348,7 +371,7 @@ class MACEPolarTorchGraphAdapter:
                 "ordered_pairs": pairs,
             }
         )
-        return {
+        result = {
             "schema": "route2-mace-polar-neighbor-topology-diagnostics-v1",
             "policy": self._model_metadata["neighbor_topology_policy"],
             "atom_count": len(atoms),
@@ -365,9 +388,20 @@ class MACEPolarTorchGraphAdapter:
                 min(cutoff_distances) if cutoff_distances else None
             ),
             "pair_mask_order_sha256": pair_mask_order_sha256,
-            "locally_fixed_neighbor_mask": True,
+            "locally_fixed_neighbor_mask": guarded_pairs == 0,
             "global_regularity_proved": False,
         }
+        if self._cutoff_guard != "reject":
+            result["cutoff_guard_pair_count"] = guarded_pairs
+            if guarded_pairs:
+                warnings.warn(
+                    f"{guarded_pairs} MACE-POLAR pair(s) lie within the "
+                    "neighbor-cutoff guard band; the FP32 mask was evaluated and "
+                    "recorded, not rejected (C2 polynomial envelope).",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+        return result
 
     def energy_source_torch(self, atoms: object, positions_angstrom):
         """Return scalar vacuum energy (eV) and raw ``(N,4)`` source tensor."""

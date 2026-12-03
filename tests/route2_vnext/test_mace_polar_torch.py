@@ -311,3 +311,33 @@ def test_real_checkpoint_zero_field_parity_and_second_derivative_canary():
     hvp = torch.autograd.grad(torch.sum(gradient * direction), positions)[0]
     assert bool(torch.isfinite(gradient).all())
     assert bool(torch.isfinite(hvp).all())
+
+
+def test_warn_cutoff_guard_records_pairs_and_keeps_the_historical_metadata():
+    calculator = _calculator()
+    calculator.dtype = torch.float32
+    base = _BaseAdapter(calculator)
+    base.dtype = torch.float32
+    strict = MACEPolarTorchGraphAdapter(base)
+    warn = MACEPolarTorchGraphAdapter(base, cutoff_guard="warn")
+    assert "neighbor_cutoff_guard_action" not in strict.model_metadata
+    assert warn.model_metadata["neighbor_cutoff_guard_action"].startswith("warn-v1")
+    assert warn.configuration_sha256() != strict.configuration_sha256()
+    with pytest.raises(ValueError, match="cutoff_guard"):
+        MACEPolarTorchGraphAdapter(base, cutoff_guard="ignore")
+    guard = strict.model_metadata["neighbor_cutoff_guard_angstrom"]
+    near = Atoms(
+        "H2",
+        positions=np.asarray([[0.0, 0.0, 0.0], [calculator.r_max - guard / 2.0, 0.0, 0.0]]),
+        info={"charge": 0, "mult": 1},
+    )
+    with pytest.raises(ValueError, match="neighbor-cutoff guard"):
+        strict.topology_diagnostics(near)
+    with pytest.warns(RuntimeWarning, match="neighbor-cutoff guard band"):
+        diagnostics = warn.topology_diagnostics(near)
+    assert diagnostics["cutoff_guard_pair_count"] == 1
+    assert diagnostics["locally_fixed_neighbor_mask"] is False
+    away = near.copy()
+    away.positions[1, 0] = calculator.r_max - 2.0 * guard
+    assert warn.topology_diagnostics(away)["cutoff_guard_pair_count"] == 0
+    assert "cutoff_guard_pair_count" not in strict.topology_diagnostics(away)

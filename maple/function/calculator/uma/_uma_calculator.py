@@ -945,4 +945,10 @@ class UMACalculator(FAIRChemCalculator):
             if "free_energy" in self.results:
                 self.results["free_energy"] += solvent_energy.item()
 
+        # FAIR-Chem's check_state treats any atoms.info difference as a change.
+        # The copy stored by super().calculate carries the added "spin"/"charge"
+        # keys, so every later get_* call reran the model (E then F = two full
+        # evaluations per optimizer step). Store the caller's state instead; a
+        # real change of the caller's charge/mult info still recalculates.
+        self.atoms = atoms.copy()
         return self.results

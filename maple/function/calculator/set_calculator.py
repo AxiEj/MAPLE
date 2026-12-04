@@ -258,6 +258,8 @@ class SetCalculator:
                 source_root=self.solvation_options['source_root'],
                 model_path=self.solvation_options.get('model_path'),
                 device=str(getattr(calculator, 'device', self.device)),
+                hessian_chunk=self.solvation_options.get('hessian_chunk'),
+                tf32=self.solvation_options.get('tf32', False),
             )
         except Exception as exc:
             raise RuntimeError(
@@ -282,6 +284,7 @@ class SetCalculator:
             f'(revision {info["anysolv_source_revision"]}, '
             f'{len(ANYSOLV_SOURCE_SHA256)} files SHA256-checked)\n',
             f'   AnySolv device     : {info["device"]}, {info["model_dtype"]}\n',
+            f'   AnySolv Hessian    : {info["hessian_rows"]} (analytic Hessian mode only)\n',
             '   Status             : not validated by MAPLE for this gas model; '
             'energies are on the gas + AnySolv surface\n',
         ])

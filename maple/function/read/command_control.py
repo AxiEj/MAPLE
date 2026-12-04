@@ -206,9 +206,12 @@ class CommandControl:
         "write_shell",
         "shell_cutoff",
         "solvent_pdb",
-        # method=anysolv only: pinned AnySolv source checkout and MoE checkpoint.
+        # method=anysolv only: pinned AnySolv source checkout and MoE checkpoint,
+        # plus opt-in GPU speed knobs (Hessian rows per vmapped pass, TF32 matmuls).
         "source_root",
         "model_path",
+        "hessian_chunk",
+        "tf32",
         # Compatibility aliases / explicit rejections.
         "clash_cutoff",
         "write_cell",
@@ -580,7 +583,8 @@ class CommandControl:
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
 
-        anysolv_keys = sorted(key for key in ("source_root", "model_path") if key in solv_params)
+        anysolv_keys = sorted(key for key in ("source_root", "model_path", "hessian_chunk", "tf32")
+                              if key in solv_params)
         if anysolv_keys and method != "anysolv":
             msg = f"{', '.join(anysolv_keys)} is only valid with method=anysolv."
             cls._log_error(output_path, msg)
@@ -637,6 +641,16 @@ class CommandControl:
                         "method=anysolv requires source_root=<path to the pinned "
                         "AnySolv source checkout>."
                     )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                chunk = solv_params.get("hessian_chunk")
+                if chunk is not None and (isinstance(chunk, bool) or not isinstance(chunk, int)
+                                          or chunk < 1):
+                    msg = "hessian_chunk must be a positive integer (Hessian rows per pass)."
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if "tf32" in solv_params and not isinstance(solv_params["tf32"], bool):
+                    msg = "Solvation tf32 must be 'true' or 'false'."
                     cls._log_error(output_path, msg)
                     raise ValueError(msg)
                 if "pbc" in params:

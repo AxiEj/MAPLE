@@ -6,7 +6,8 @@ dE_AnySolv is AnySolv's geometry-level correction (E_solv - E_gas of its own
 model), not an absolute solvation free energy. The correction uses the pinned
 AnySolv quaternion FP32 source (revision ANYSOLV_SOURCE_REVISION; every file is
 checked against ANYSOLV_SOURCE_SHA256) and the MoE checkpoint model_moe.pt
-(ANYSOLV_CHECKPOINT_SHA256). The model runs in FP32 with TF32 disabled.
+(ANYSOLV_CHECKPOINT_SHA256). The model runs in FP32 with TF32 disabled
+unless tf32=true is requested (opt-in, see _matmul_precision).
 Energies, forces and Hessians are widened to float64 before the eV -> Hartree
 conversion so that the gas + correction sum keeps the gas energy's precision
 (FP32 storage of a total between 2048 and 4096 Ha, e.g. 2177 Ha for a 74-atom
@@ -18,7 +19,7 @@ has been chemically validated by MAPLE. Non-periodic systems only.
 Process-level side effects: the pinned tree is imported as the top-level
 package ``anysolv`` (a different ``anysolv`` already imported is refused), the
 loaded model is cached per (source, checkpoint, device), and each evaluation
-switches the global TF32 flags off and restores them. Not thread-safe; MAPLE
+sets the global TF32 flags (off by default) and restores them. Not thread-safe; MAPLE
 evaluates one structure at a time.
 """
 
@@ -140,16 +141,22 @@ def _import_source(root: Path):
 
 
 @contextmanager
-def _fp32_reference():
-    """FP32 without TF32 for the duration of one evaluation; caller state restored."""
+def _matmul_precision(tf32: bool = False):
+    """FP32 matmuls with TF32 off (reference) or on, for one evaluation; caller state restored.
+
+    TF32 rounds matmul inputs to a 10-bit mantissa on Ampere and newer GPUs and
+    has no effect on CPU. Measured on (2R)-eriocitrin conformer 12 (RTX 4060):
+    dE +0.0011 kcal/mol, max|dF| 1.1e-5 Ha/A, Gcorr +0.001 kcal/mol, GPU kernel
+    time -5 %.
+    """
     saved = (
         torch.backends.cuda.matmul.allow_tf32,
         torch.backends.cudnn.allow_tf32,
         torch.get_float32_matmul_precision(),
     )
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.set_float32_matmul_precision("highest")
+    torch.backends.cuda.matmul.allow_tf32 = bool(tf32)
+    torch.backends.cudnn.allow_tf32 = bool(tf32)
+    torch.set_float32_matmul_precision("high" if tf32 else "highest")
     try:
         yield
     finally:
@@ -158,12 +165,84 @@ def _fp32_reference():
         torch.set_float32_matmul_precision(saved[2])
 
 
+def _rows_loop(gradient, positions, index):
+    return [torch.autograd.grad(gradient[i], positions, retain_graph=True)[0].reshape(-1)
+            for i in index]
+
+
+def _rows_vmapped(gradient, positions, index):
+    """Rows `index` of d(gradient)/d(positions) in one vmapped reverse pass."""
+    size = len(index)
+    basis = torch.zeros((size, gradient.numel()), dtype=gradient.dtype, device=gradient.device)
+    basis[torch.arange(size, device=gradient.device),
+          torch.as_tensor(index, device=gradient.device)] = 1.0
+    (values,) = torch.autograd.grad(gradient, positions, grad_outputs=basis,
+                                    retain_graph=True, is_grads_batched=True)
+    return list(values.reshape(size, -1))
+
+
+def hessian_rows(gradient, positions, chunk=None):
+    """Jacobian of `gradient` (built with create_graph=True) w.r.t. `positions`, row by row.
+
+    chunk None or 1: one reverse pass per row. chunk > 1: `chunk` rows per
+    vmapped reverse pass; the block halves on out-of-memory and the remaining
+    rows use the row loop if an operator has no vmap rule. Both give the same
+    rows up to FP32 summation order. vmap pays off only when the per-row pass
+    is dominated by launch overhead (fast GPUs); on an RTX 4060 with 74 atoms
+    it was 0.84x and used 2.7x the memory. On Windows/WSL an oversized block
+    can spill to shared system memory instead of raising out-of-memory.
+    """
+    import warnings
+
+    from .._batch import _oom
+
+    count = gradient.numel()
+    if chunk is None or int(chunk) <= 1:
+        return torch.stack(_rows_loop(gradient, positions, range(count)))
+    rows, done, block, vmapped = [], 0, int(chunk), True
+    while done < count:
+        index = list(range(done, min(count, done + block)))
+        failure = None
+        try:
+            values = (_rows_vmapped if vmapped else _rows_loop)(gradient, positions, index)
+        except Exception as error:
+            if _oom(error) and len(index) > 1:
+                failure = "out of memory"
+            elif vmapped and isinstance(error, RuntimeError) and not _oom(error):
+                failure = f"{type(error).__name__}: {error}"
+            else:
+                raise
+        if failure == "out of memory":
+            # After the handler, so the failed block's buffers are no longer pinned.
+            if positions.is_cuda:
+                torch.cuda.empty_cache()
+            block = max(1, len(index) // 2)
+            warnings.warn(f"AnySolv hessian_chunk does not fit in memory; using {block} rows.",
+                          RuntimeWarning, stacklevel=2)
+            continue
+        if failure is not None:
+            warnings.warn(f"AnySolv Hessian rows cannot be vmapped ({failure[:200]}); "
+                          "using one reverse pass per row.", RuntimeWarning, stacklevel=2)
+            vmapped = False
+            continue
+        rows.extend(values)
+        done += len(index)
+    return torch.stack(rows)
+
+
 class AnySolvCorrection:
     """Additive AnySolv correction in Hartree units (float64 outputs)."""
 
     supports_pbc = False
 
-    def __init__(self, solvent: str, source_root, model_path=None, device="cpu"):
+    def __init__(self, solvent: str, source_root, model_path=None, device="cpu",
+                 hessian_chunk=None, tf32: bool = False):
+        if hessian_chunk is not None and (
+                isinstance(hessian_chunk, bool) or not isinstance(hessian_chunk, int)
+                or hessian_chunk < 1):
+            raise ValueError("AnySolv hessian_chunk must be a positive integer (rows per pass).")
+        if not isinstance(tf32, bool):
+            raise ValueError("AnySolv tf32 must be true or false.")
         root = Path(source_root).expanduser().resolve()
         default = Path(__file__).resolve().parents[1] / "model" / "anysolv" / "model_moe.pt"
         checkpoint = Path(model_path).expanduser().resolve() if model_path else default
@@ -201,6 +280,8 @@ class AnySolvCorrection:
         self.device = device
         self.source_root = root
         self.checkpoint = checkpoint
+        self.hessian_chunk = hessian_chunk
+        self.tf32 = tf32
         self._rmsd = self._model.norm["energy"]["rmsd"]
         self._mean = self._model.norm["energy"]["mean"]
 
@@ -214,7 +295,11 @@ class AnySolvCorrection:
             "anysolv_source_root": str(self.source_root),
             "anysolv_source_revision": ANYSOLV_SOURCE_REVISION,
             "device": self.device,
-            "model_dtype": "float32 (TF32 off)",
+            "model_dtype": ("float32, TF32 matmuls (tf32=true, opt-in)" if self.tf32
+                            else "float32 (TF32 off)"),
+            "hessian_rows": (f"vmapped blocks of {self.hessian_chunk} rows"
+                             if self.hessian_chunk and self.hessian_chunk > 1
+                             else "one reverse pass per row"),
             "composition_dtype": "float64",
         }
 
@@ -258,7 +343,7 @@ class AnySolvCorrection:
         Batching several molecules per pass gave at most 1.2x on an 8 GB GPU for
         74 atoms and spilled VRAM from 8 members on, so molecules go one by one.
         """
-        with _fp32_reference():
+        with _matmul_precision(self.tf32):
             out = self._model(self._data(atoms))
         raw_e = self._unwrap(out["energy"], "energy").reshape(-1)[0]
         energy_ev = float((raw_e * self._rmsd + self._mean).detach().cpu().double())
@@ -279,19 +364,15 @@ class AnySolvCorrection:
         for head in heads:
             head.regress_config = no_forces
         try:
-            with _fp32_reference(), torch.enable_grad():
+            with _matmul_precision(self.tf32), torch.enable_grad():
                 # Graph built under the same precision settings as evaluate().
                 data = self._data(atoms)
                 data["pos"].requires_grad_(True)
                 out = model(data)
                 energy = self._unwrap(out["energy"], "energy").reshape(-1)[0] * self._rmsd + self._mean
                 (gradient,) = torch.autograd.grad(energy, data["pos"], create_graph=True)
-                gradient = gradient.reshape(-1)
-                rows = [
-                    torch.autograd.grad(gradient[i], data["pos"], retain_graph=True)[0].reshape(-1)
-                    for i in range(gradient.numel())
-                ]
-                hessian_ev = torch.stack(rows).detach().cpu().numpy().astype(np.float64)
+                rows = hessian_rows(gradient.reshape(-1), data["pos"], self.hessian_chunk)
+                hessian_ev = rows.detach().cpu().numpy().astype(np.float64)
         finally:
             for head, config in zip(heads, saved):
                 head.regress_config = config

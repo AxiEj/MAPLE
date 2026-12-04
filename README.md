@@ -219,6 +219,22 @@ ideal-gas translation and rotation; no 1 atm → 1 M standard-state correction i
 added. `#freq(fd_step=<Å>)` sets the central-difference step of numerical
 Hessians (requires `hessian=numerical` in `#model=...(...)`).
 
+Two opt-in AnySolv speed options for large GPUs; both are off by default:
+
+- `hessian_chunk=<rows>` computes that many analytic Hessian rows per vmapped
+  reverse pass (the block halves on out-of-memory; operators without a vmap
+  rule use one pass per row). Results equal the row loop up to FP32 summation
+  order (~3e-7). It helps only when a row pass is dominated by launch overhead:
+  on an 8 GB RTX 4060 with 74 atoms, 4 rows per pass ran at 0.84x and used more
+  memory. A model from that profile predicts about 1.5x on the AnySolv part for a
+  GPU 4x faster in kernel time (untested). On Windows/WSL an oversized block can
+  spill to shared memory instead of raising out-of-memory, so start small.
+- `tf32=true` runs AnySolv matrix multiplications in TF32 (Ampere and newer
+  GPUs; no effect on CPU). On (2R)-eriocitrin with an RTX 4060 it changed ΔE
+  by 0.001 kcal/mol and Gcorr by 0.001 kcal/mol, and saved 5 % kernel time.
+
+The output header records both settings.
+
 ## Documentation
 
 - Website: https://www.maplechem.org/

@@ -76,19 +76,29 @@ class _TorchModelOnlyMACEPolCalculator(MACEPolCalculator):
             return super()._batch_dict(atoms)
         torch = __import__("torch")
         batch = self._mace._atoms_to_batch(self._atoms_for_mace(atoms))
-        model_parameter = next(self.model.parameters())
-        model_dtype = model_parameter.dtype
-        model_device = model_parameter.device
+        model_dtype = next(self.model.parameters()).dtype
         result = batch.to_dict()
         for key, value in tuple(result.items()):
             if torch.is_tensor(value) and torch.is_floating_point(value):
                 result[key] = value.to(dtype=model_dtype)
+        self._check_live_positions(
+            positions_tensor, np.asarray(atoms.get_positions())
+        )
+        result["positions"] = positions_tensor
+        return self._long_range_evaluator.prepare_batch(result, r_max=self.r_max)
+
+    def _check_live_positions(self, positions_tensor: Any, reference: Any) -> None:
+        """Require live coordinates that exactly equal the central geometry."""
+        torch = __import__("torch")
+        model_parameter = next(self.model.parameters())
+        model_dtype = model_parameter.dtype
+        model_device = model_parameter.device
         if not torch.is_tensor(positions_tensor):
             raise TypeError("positions_tensor must be a torch tensor.")
-        if positions_tensor.shape != (len(atoms), 3):
+        if positions_tensor.shape != reference.shape:
             raise ValueError(
                 "positions_tensor must have shape "
-                f"({len(atoms)}, 3); received {tuple(positions_tensor.shape)}."
+                f"{reference.shape}; received {tuple(positions_tensor.shape)}."
             )
         if positions_tensor.dtype != model_dtype:
             raise TypeError(
@@ -103,7 +113,7 @@ class _TorchModelOnlyMACEPolCalculator(MACEPolCalculator):
         if not bool(torch.isfinite(positions_tensor).all()):
             raise ValueError("positions_tensor must contain only finite values.")
         reference_positions = torch.as_tensor(
-            atoms.get_positions(), dtype=model_dtype, device=model_device
+            reference, dtype=model_dtype, device=model_device
         )
         if not torch.equal(positions_tensor.detach(), reference_positions):
             raise ValueError(
@@ -111,8 +121,6 @@ class _TorchModelOnlyMACEPolCalculator(MACEPolCalculator):
                 "geometry; changed coordinates require rebuilding and certifying "
                 "the MACE neighbor topology before analytic differentiation."
             )
-        result["positions"] = positions_tensor
-        return self._long_range_evaluator.prepare_batch(result, r_max=self.r_max)
 
     def zero_field_energy_source_torch(
         self, atoms, positions_tensor: Any
@@ -167,6 +175,97 @@ class _TorchModelOnlyMACEPolCalculator(MACEPolCalculator):
                 "caller-owned coordinate graph."
             )
         return energy, density
+
+    def zero_field_energy_source_torch_batch(
+        self, atoms_list, positions_tensor: Any
+    ) -> tuple[Any, Any]:
+        """Return zero-field energies ``[B]`` and raw sources ``[B,N,4]``.
+
+        ``positions_tensor`` holds ``B`` geometries ``(B,N,3)`` of one molecule.
+        Each member's graph (with its own charge/spin) is built by the same
+        upstream calls as ``MACECalculator._atoms_to_batch`` without compile
+        padding; the ``B`` disjoint graphs are collated into one MACE batch, so
+        one forward evaluates all members.  Only the molecular real-space
+        long-range profile, which evaluates every graph separately, is
+        supported.
+        """
+        torch = __import__("torch")
+        from mace import data as mace_data
+        from mace.tools import torch_geometric, torch_tools
+
+        mace = self._mace
+        if not self._long_range_evaluator.is_default or mace.use_compile:
+            raise NotImplementedError(
+                "Batched MACE-POLAR graphs require the uncompiled molecular "
+                "real-space long-range profile."
+            )
+        members = list(atoms_list)
+        if not members:
+            raise ValueError("atoms_list must contain at least one structure.")
+        self._check_live_positions(
+            positions_tensor, np.stack([atoms.get_positions() for atoms in members])
+        )
+        mace.arrays_keys.update({mace.charges_key: "charges"})
+        keys = mace_data.KeySpecification(
+            info_keys=mace.info_keys, arrays_keys=mace.arrays_keys
+        )
+        graphs = []
+        with torch_tools.default_dtype(mace.default_dtype):
+            for atoms in members:
+                config = mace_data.config_from_atoms(
+                    self._atoms_for_mace(atoms),
+                    key_specification=keys,
+                    head_name=mace.head,
+                )
+                graphs.append(
+                    mace_data.AtomicData.from_config(
+                        config,
+                        z_table=mace.z_table,
+                        cutoff=mace.r_max,
+                        heads=mace.available_heads,
+                    )
+                )
+        model_dtype = next(self.model.parameters()).dtype
+        batch = (
+            torch_geometric.Batch.from_data_list(graphs).to(mace.device).to_dict()
+        )
+        for key, value in tuple(batch.items()):
+            if torch.is_tensor(value) and torch.is_floating_point(value):
+                batch[key] = value.to(dtype=model_dtype)
+        batch["positions"] = positions_tensor.reshape(-1, 3)
+        output = self._model_forward(
+            self._long_range_evaluator.prepare_batch(batch, r_max=self.r_max),
+            compute_force=False,
+            compute_stress=False,
+            compute_hessian=False,
+        )
+        if not isinstance(output, dict):
+            raise TypeError("MACE-POLAR zero-field forward must return a dictionary.")
+        energy = output.get("energy")
+        density = output.get("density_coefficients")
+        count, atom_count = positions_tensor.shape[:2]
+        for name, value, shape in (
+            ("energy", energy, (count,)),
+            ("raw density", density, (count * atom_count, 4)),
+        ):
+            if (
+                not torch.is_tensor(value)
+                or value.shape != shape
+                or value.dtype != self.dtype
+                or value.device != positions_tensor.device
+            ):
+                raise RuntimeError(
+                    f"MACE-POLAR batched zero-field {name} must have shape {shape} "
+                    "on the configured device and dtype."
+                )
+            if not bool(torch.isfinite(value).all()):
+                raise RuntimeError("MACE-POLAR zero-field energy/source is non-finite.")
+            if positions_tensor.requires_grad and not value.requires_grad:
+                raise RuntimeError(
+                    "MACE-POLAR zero-field energy/source is disconnected from the "
+                    "caller-owned coordinate graph."
+                )
+        return energy, density.reshape(count, atom_count, 4)
 
 
 def _hash(payload: object) -> str:
@@ -324,6 +423,9 @@ class MACEPolarTorchGraphAdapter:
         """
 
         self.configuration_sha256()
+        return self._topology_diagnostics(atoms)
+
+    def _topology_diagnostics(self, atoms: object) -> dict[str, object]:
         self.domain.validate_atoms(atoms)
         coordinate_dtype = np.dtype(
             str(self._model_metadata["neighbor_coordinate_dtype"])
@@ -399,7 +501,7 @@ class MACEPolarTorchGraphAdapter:
                     "neighbor-cutoff guard band; the FP32 mask was evaluated and "
                     "recorded, not rejected (C2 polynomial envelope).",
                     RuntimeWarning,
-                    stacklevel=3,
+                    stacklevel=4,
                 )
         return result
 
@@ -411,6 +513,17 @@ class MACEPolarTorchGraphAdapter:
         self.topology_diagnostics(atoms)
         return self._calculator.zero_field_energy_source_torch(
             atoms,
+            positions_angstrom,
+        )
+
+    def energy_source_torch_batch(self, atoms_list, positions_angstrom):
+        """Return vacuum energies ``[B]`` (eV) and raw ``(B,N,4)`` sources."""
+
+        self.configuration_sha256()
+        for atoms in atoms_list:
+            self._topology_diagnostics(atoms)
+        return self._calculator.zero_field_energy_source_torch_batch(
+            atoms_list,
             positions_angstrom,
         )
 

@@ -157,8 +157,141 @@ that case on this GPU. An HVP peaks at 4.35 GiB for 63 atoms and 6.70 GiB for
 
 The second-order limit comes from the dense formulation: the retained pair
 harmonic intermediates grow as `N^2 * 194 * 36`, about 33 GB for 200 atoms.
-Hessians of molecules that large need a matrix-free (iterative, adjoint)
-ddPCM, which is not implemented.
+An analytic Hessian of molecules that large needs a matrix-free (iterative,
+adjoint) ddPCM, which is not implemented. Beyond the analytic limit V5 forms
+the Hessian from force differences (next section).
+
+### Hessian when the analytic Hessian does not fit
+
+V5 (only) catches the `MemoryError` of the second-order preflight, or a CUDA
+out-of-memory error during the analytic Hessian, releases the failed graph and
+builds the Hessian from central differences of analytic forces:
+
+```text
+H[:, j] = -(F(x + h e_j) - F(x - h e_j)) / (2h),   h = 0.005 A,   j = 1..3N
+```
+
+The 6N displaced force evaluations run as native batches (next section) whose
+width halves on a memory error, so only first-order memory is needed. Energy
+and forces in the record are the analytic values at `x`. The record states
+`derivative_method = central-difference-of-autograd-forces` with its own
+derivative-policy digest; the diagnostics give the reason, step, stencil, batch
+width and the raw antisymmetry. FREQ, TS (P-RFO) and IRC accept it; the
+summaries say that the Hessian is numerical. An HVP (dimer) that does not fit
+is formed the same way, `Hv = -|v| (F(x + h u) - F(x - h u)) / 2h` with
+`u = v/|v|` (three force evaluations); its record binds a policy that fixes
+`h = 0.005 A`. V4/V3 still fail closed.
+
+The step was chosen against the FP64 analytic Hessians of the audit below
+(V5 FP32 forces, CUDA; maximum / mean frequency error, cm^-1):
+
+| Molecule | h = 0.0025 A | 0.005 A | 0.01 A | 4-point, 0.02 A | analytic FP32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ethanol (9) | 5.5 / 1.9 | 5.7 / 1.7 | 12.7 / 2.9 | 25.7 / 4.1 | 0.03 / 0.01 |
+| paracetamol (20) | 13.3 / 1.8 | 3.6 / 0.7 | 5.0 / 0.7 | 5.2 / 0.8 | 0.04 / 0.01 |
+| ibuprofen (33) | - | 6.4 / 0.9 | 8.7 / 0.9 | 5.8 / 0.9 | 0.03 / 0.01 |
+
+FP32 force noise (about 1e-3 eV/A) limits any difference stencil: the
+numerical Hessian is about 100 times less accurate than the analytic one, and
+a four-point stencil does not help at twice the cost. The error of a mode grows
+as it softens (`d nu ~ d lambda / 2 nu`): on the flat, V5-optimized planar
+paracetamol (FREQ job, analytic forced to fail) the two softest modes moved
+from -28.8/31.0 to -46.5/17.4 cm^-1; the mean over the listed modes was
+4.6 cm^-1. The analytic Hessian
+therefore stays the default; the numerical one only replaces a failure.
+
+The ddPCM overlap normalizer `chi/max(1, f)` is the scalar's only non-C2
+element: forces jump where `f` crosses 1 on a multi-interior node. The record
+lists every column whose `+h` or `-h` geometry lies on the other side of such a
+switch than `x` (`normalizer_kink_columns`), the summary prints their count,
+and a `RuntimeWarning` reports the fallback. On real molecules most columns
+cross some switch at `h = 0.005 A`, but the jumps there are tiny (at most
+1.5e-4 eV/A in the FP64 replays of "Topology guards"); the flagged columns
+are as accurate as the others:
+
+| Molecule | Flagged columns | Median / max error, flagged | Median / max error, others (eV/A^2) |
+| --- | ---: | ---: | ---: |
+| ethanol | 8 of 27 | 0.036 / 0.055 | 0.040 / 0.48 |
+| paracetamol | 40 of 60 | 0.077 / 0.24 | 0.091 / 0.25 |
+| ibuprofen | 64 of 99 | 0.083 / 0.24 | 0.074 / 0.22 |
+
+A model with large switch jumps (the smooth stand-in of the unit tests) can
+show errors several times larger than the Hessian itself in flagged columns;
+the list identifies them. Displacements ignore ASE constraints, as the
+analytic path does (constrained Hessians are rejected by the calculator).
+
+| Case (RTX 4060 Laptop) | Hessian | Time | Peak |
+| --- | --- | ---: | ---: |
+| paracetamol (20), analytic | analytic | 7.8 s | - |
+| paracetamol (20), analytic forced to fail | numerical, batch 16 | 9.8 s | 3.0 GiB |
+| (Ala)8 (83), preflight needs 8.1 GB, 7.2 GB free | numerical, batch 4 | 406 s | 5.1 GiB |
+
+CLI jobs with the analytic Hessian and HVP forced to fail (in-process
+monkeypatch, NH3 and paracetamol, CUDA):
+
+| Job | Outcome |
+| --- | --- |
+| FREQ, paracetamol | completes; summary states the numerical method |
+| TS, P-RFO (recalc=1) | converges; FREQ at the TS: one imaginary mode, -828.3 cm^-1 (analytic: -826.9) |
+| TS, Dimer (force-difference HVP) | converges in 7 steps; computed index-one stationary point |
+| IRC, GS | forward reaches the minimum; backward stops at the micro-cycle limit 0.12 kcal/mol above it, as it does with the analytic Hessian from the same TS |
+
+## Native batching
+
+`enhance` evaluates several structures through `calculate_batch`, which calls a
+calculator's `_calculate_batch` if it has one. V5 now has one: B geometries of
+the same molecule are evaluated in one Torch graph.
+
+- MACE-POLAR: the B member graphs (each with its own charge and spin) are
+  built by the same upstream calls as a single graph and collated into one
+  batch of disjoint graphs (molecular real-space long-range profile only).
+- ddPCM: the member axis is folded into the target-atom axis of the bounded
+  pair chunks (`L`, `D` become `B x 36N x 36N`), followed by batched direct
+  solves. Topology, stability (one batched guarded LU estimate) and residual
+  gates are checked for each member, as before.
+- CDS: the smooth surface uses the union of the members' neighbour tables. A
+  pair beyond the cutoff contributes the exact factor 1 with zero derivative,
+  so each member's energy is unchanged.
+- One reverse pass of `sum_b E_b` gives every member's forces; no member
+  depends on another member's coordinates.
+
+The memory preflight scales the per-member envelope by B. A batch that does not
+fit raises `MemoryError` and `calculate_batch` halves it. A batch rejected by a
+physical or numerical gate is re-evaluated member by member, so each failure
+is reported for its own structure. Unbatched V3/V4/V5 evaluations are bitwise
+unchanged (checked against the previous commit on CPU, energy, gradient, HVP
+and diagnostics).
+
+Batched records equal single evaluations to FP32 rounding: paracetamol energy
+within 1e-3 eV (one FP32 ulp of the 14 keV vacuum energy), forces within
+1.4e-3 eV/A. Two identical single MACE-POLAR evaluations on the GPU already
+differ by up to 9e-5 relative.
+
+| Paracetamol, CUDA, B structures | Batch | Sequential | Speed-up | Peak |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.44 s | 0.90 s | 2.1x | 0.9 GiB |
+| 8 | 0.75 s | 1.91 s | 2.5x | 1.6 GiB |
+| 16 | 1.31 s | 4.13 s | 3.2x | 3.0 GiB |
+
+CLI jobs (CUDA, model loading excluded; HEAD = the previous commit):
+
+| Job | This branch | HEAD |
+| --- | ---: | ---: |
+| SP trajectory, 32 paracetamol frames, verbose | 3.3 s | 7.8 s |
+| NEB, NH3 inversion | 15.4 s | 62.1 s |
+| String, NH3 inversion (wall, incl. loading) | 526 s | 830 s |
+
+The frame energies agree within 1e-3 eV. Both NEB bands converge, to
+different bands: plain NEB (no climbing image) follows the FP32 rounding of
+nearly degenerate initial images. The String job stops at its iteration limit
+on both branches with the same final path forces (a property of this String
+setup, not of batching).
+
+Workflows that use it: SP trajectories (frames sharing one V5 calculator),
+NEB/CI-NEB, String and AutoNEB images (`energy_forces_images`), and the
+numerical Hessian above. OPT, IRC, MD and P-RFO steps are sequential by nature
+and gain nothing. For about 80 atoms and more the GPU is already saturated by
+one structure, and batching gains little.
 
 ## Topology guards
 
@@ -349,8 +482,9 @@ worktree. Run this branch with `PYTHONPATH=<this worktree>` and check
 - V5 evaluates geometries inside the two FP32 topology bands instead of
   rejecting them (see "Topology guards"). Its forces and Hessians there carry
   the measured branch jumps, which are below the FP32 noise; V4 still rejects.
-- HVP and Hessian stay limited to about 70 atoms on an 8 GB GPU (dense
-  second-order formulation).
+- HVP and the analytic Hessian stay limited to about 70 atoms on an 8 GB GPU
+  (dense second-order formulation). Beyond that both are force differences
+  (a few cm^-1 frequency error; 6N force evaluations per Hessian).
 - Source-file tamper detection now relies on the file stat signature
   (`st_dev, st_ino, st_size, st_mtime_ns`). A rewrite that preserves all four
   is not detected. Already-imported code never changes when a file changes.

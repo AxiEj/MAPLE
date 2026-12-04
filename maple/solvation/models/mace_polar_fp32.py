@@ -392,6 +392,44 @@ class MACEPolarFP32Adapter:
         self.configuration_sha256()
         return energy, source
 
+    def energy_source_torch_batch(self, atoms_list, positions_angstrom: Any):
+        """Batched ``energy_source_torch``: energies ``[B]``, sources ``[B,N,4]``."""
+        import torch
+
+        self.configuration_sha256()
+        _require_process_float32("before model forward")
+        if (
+            not torch.is_tensor(positions_angstrom)
+            or positions_angstrom.dtype is not torch.float32
+            or str(positions_angstrom.device) != self.device
+        ):
+            raise TypeError(
+                "FP32 MACE-POLAR positions must be float32 on the configured device."
+            )
+        try:
+            energy, source = self._graph.energy_source_torch_batch(
+                atoms_list, positions_angstrom
+            )
+        finally:
+            _require_process_float32("after model forward")
+        count = len(atoms_list)
+        if (
+            not torch.is_tensor(energy)
+            or energy.shape != (count,)
+            or energy.dtype is not torch.float32
+            or energy.device != positions_angstrom.device
+            or not torch.is_tensor(source)
+            or source.shape != (count, len(atoms_list[0]), 4)
+            or source.dtype is not torch.float32
+            or source.device != positions_angstrom.device
+        ):
+            raise RuntimeError(
+                "FP32 MACE-POLAR batched forward must return float32 [B] energies "
+                "and float32 (B,N,4) sources on the configured device."
+            )
+        self.configuration_sha256()
+        return energy, source
+
 
 def build_official_mace_polar_fp32_adapter(
     device: str = "cpu",

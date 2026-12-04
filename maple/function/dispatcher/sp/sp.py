@@ -126,6 +126,33 @@ class SinglePoint(JobABC):
             )
             return result
 
+    def _native_batch_frames(self, frames, contexts):
+        """Raw Hartree (energy, forces) of all frames from one native batch.
+
+        Only a calculator that evaluates several structures natively (V5:
+        ``native_batch``) and is shared by every frame is batched; otherwise
+        ``None`` keeps the per-frame path with its frame-by-frame guards.
+        Every frame identity is checked before the batch and, by the caller,
+        after it.
+        """
+        from .result import require_unchanged_frame_context
+
+        calculator = frames[0].calc
+        if not getattr(calculator, "native_batch", False) or any(
+            frame.calc is not calculator for frame in frames
+        ):
+            return None
+        for frame, context in zip(frames, contexts):
+            require_unchanged_frame_context(frame, context)
+        properties = ['energy', 'forces'] if self.verbose >= 1 else ['energy']
+        batch = calculate_batch(calculator, list(frames), properties,
+                                batch_size=self.params.batch_size)
+        return [
+            (batch['energy'][index],
+             batch['forces'][index] if self.verbose >= 1 else None)
+            for index in range(len(frames))
+        ]
+
     def _evaluate_structure(
         self,
         atoms: Atoms,
@@ -321,29 +348,22 @@ class SinglePoint(JobABC):
 
                 self.results = result
             else:
+                from .result import (
+                    capture_raw_frame_result,
+                    frame_result_from_values,
+                    require_unchanged_frame_context,
+                )
+
+                raw = self._native_batch_frames(targets, contexts)
                 energies_hartree = []
 
                 for frame_index, atoms_frame in enumerate(targets):
                     idx = frame_index + 1
-                    if contexts is not None:
-                        from .result import require_unchanged_frame_context
-
-                        require_unchanged_frame_context(
-                            atoms_frame, contexts[frame_index]
+                    require_unchanged_frame_context(atoms_frame, contexts[frame_index])
+                    if raw is None:
+                        energy_hartree, forces = self._evaluate_structure(
+                            atoms_frame, context=contexts[frame_index]
                         )
-                    energy_hartree, forces = self._evaluate_structure(
-                        atoms_frame,
-                        context=(
-                            None if contexts is None else contexts[frame_index]
-                        ),
-                    )
-                    energies_hartree.append(energy_hartree)
-                    if contexts is not None:
-                        from .result import (
-                            capture_raw_frame_result,
-                            require_unchanged_frame_context,
-                        )
-
                         require_unchanged_frame_context(
                             atoms_frame, contexts[frame_index]
                         )
@@ -354,6 +374,21 @@ class SinglePoint(JobABC):
                                 forces_requested=self.verbose >= 1,
                             )
                         )
+                    else:
+                        raw_energy, raw_forces = raw[frame_index]
+                        frame_results.append(
+                            frame_result_from_values(
+                                atoms_frame,
+                                contexts[frame_index],
+                                raw_energy,
+                                raw_forces,
+                                forces_requested=self.verbose >= 1,
+                            )
+                        )
+                        energy_hartree, forces = _apply_constraints(
+                            atoms_frame, float(raw_energy), raw_forces
+                        )
+                    energies_hartree.append(energy_hartree)
 
                     self.log_info(
                         self._trajectory_frame_lines(

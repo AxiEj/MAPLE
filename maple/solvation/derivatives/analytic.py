@@ -41,6 +41,34 @@ ANALYTIC_HESSIAN_DERIVATIVE_POLICY_SHA256 = hashlib.sha256(
     _canonical_bytes(dict(ANALYTIC_HESSIAN_DERIVATIVE_POLICY))
 ).hexdigest()
 
+# Step of the force-difference Hessian/HVP memory fallbacks (V5; audited
+# 2026-12-03 against FP64 analytic Hessians, docs/route2/PURE_MACE_POLAR_TORCH_V5.md).
+FORCE_DIFFERENCE_STEP_ANGSTROM = 0.005
+
+# A Hessian whose columns are central differences of analytic (autograd)
+# forces.  Used only when the analytic Hessian does not fit in memory; the
+# step and the raw antisymmetry are recorded in the evaluation diagnostics.
+FORCE_DIFFERENCE_HESSIAN_DERIVATIVE_POLICY = MappingProxyType(
+    {
+        "policy_id": "maple-central-difference-of-torch-autograd-forces-hessian-v1",
+        "derivative_method": "central-difference-of-autograd-forces",
+        "coordinate_finite_differences": True,
+        "hessian_symmetrization": "none",
+        "numerical_uncertainty": "step-and-raw-antisymmetry-in-diagnostics",
+    }
+)
+
+FORCE_DIFFERENCE_HESSIAN_DERIVATIVE_POLICY_SHA256 = hashlib.sha256(
+    _canonical_bytes(dict(FORCE_DIFFERENCE_HESSIAN_DERIVATIVE_POLICY))
+).hexdigest()
+
+_HESSIAN_DERIVATIVE_POLICY_SHA256 = {
+    "torch-autograd": ANALYTIC_HESSIAN_DERIVATIVE_POLICY_SHA256,
+    "central-difference-of-autograd-forces": (
+        FORCE_DIFFERENCE_HESSIAN_DERIVATIVE_POLICY_SHA256
+    ),
+}
+
 ANALYTIC_FORCE_DERIVATIVE_POLICY = MappingProxyType(
     {
         "policy_id": "maple-coordinate-connected-torch-autograd-force-v1",
@@ -68,6 +96,31 @@ ANALYTIC_HVP_DERIVATIVE_POLICY = MappingProxyType(
 ANALYTIC_HVP_DERIVATIVE_POLICY_SHA256 = hashlib.sha256(
     _canonical_bytes(dict(ANALYTIC_HVP_DERIVATIVE_POLICY))
 ).hexdigest()
+
+# ``Hv = -|v| (F(x + h v/|v|) - F(x - h v/|v|)) / 2h`` from analytic forces,
+# used only when the analytic HVP does not fit in memory (V5).
+FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY = MappingProxyType(
+    {
+        "policy_id": "maple-central-difference-of-torch-autograd-forces-hvp-v1",
+        "derivative_method": "central-difference-of-autograd-forces",
+        "hvp_evaluation": "two-point-central-along-unit-direction",
+        "step_angstrom": FORCE_DIFFERENCE_STEP_ANGSTROM,
+        "coordinate_finite_differences": True,
+        "dense_hessian_materialization": False,
+        "numerical_uncertainty": "unavailable",
+    }
+)
+
+FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY_SHA256 = hashlib.sha256(
+    _canonical_bytes(dict(FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY))
+).hexdigest()
+
+_HVP_DERIVATIVE_POLICY_SHA256 = {
+    "torch-autograd": ANALYTIC_HVP_DERIVATIVE_POLICY_SHA256,
+    "central-difference-of-autograd-forces": (
+        FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY_SHA256
+    ),
+}
 
 _REGISTERED_TORCH_V3_SCALAR_PREFIX = (
     "route2-experimental-pure-macepolar-frozen-point-l1-ddpcm-smd-torch-"
@@ -155,7 +208,10 @@ class AnalyticHessianEvaluation:
 
     ``hessian_eV_per_A2`` is retained exactly as evaluated so raw
     antisymmetry remains observable. Consumers may symmetrize only for the
-    eigensolve and must not rewrite this record.
+    eigensolve and must not rewrite this record.  ``derivative_method`` is
+    ``torch-autograd`` unless the Hessian is the memory fallback
+    ``central-difference-of-autograd-forces`` (energy and forces stay
+    analytic); each method binds its own derivative policy digest.
     """
 
     hessian_eV_per_A2: np.ndarray
@@ -172,10 +228,16 @@ class AnalyticHessianEvaluation:
     verification_evidence_id: str | None = None
     computation_dtype: str = "float64"
     evaluation_sha256: str = ""
+    derivative_method: str = "torch-autograd"
     maximum_antisymmetry_eV_per_A2: float = field(init=False)
     derivative_policy_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
+        policy_sha256 = _HESSIAN_DERIVATIVE_POLICY_SHA256.get(self.derivative_method)
+        if policy_sha256 is None:
+            raise ValueError(
+                f"Unsupported Hessian derivative_method {self.derivative_method!r}."
+            )
         forces = _immutable_float64_array(self.forces_eV_per_A, name="forces_eV_per_A")
         if forces.ndim != 2 or forces.shape[1] != 3 or forces.shape[0] == 0:
             raise ValueError("forces_eV_per_A must have non-empty shape (N,3).")
@@ -281,7 +343,7 @@ class AnalyticHessianEvaluation:
         frozen_diagnostics = _freeze_json(self.diagnostics, path="diagnostics")
         antisymmetry = float(np.max(np.abs(hessian - hessian.T)))
         payload = {
-            "derivative_policy_sha256": ANALYTIC_HESSIAN_DERIVATIVE_POLICY_SHA256,
+            "derivative_policy_sha256": policy_sha256,
             "hessian_eV_per_A2": hessian.tolist(),
             "forces_eV_per_A": forces.tolist(),
             "energy_eV": energy,
@@ -319,16 +381,8 @@ class AnalyticHessianEvaluation:
         object.__setattr__(self, "component_energies_eV", frozen_components)
         object.__setattr__(self, "diagnostics", frozen_diagnostics)
         object.__setattr__(self, "maximum_antisymmetry_eV_per_A2", antisymmetry)
-        object.__setattr__(
-            self,
-            "derivative_policy_sha256",
-            ANALYTIC_HESSIAN_DERIVATIVE_POLICY_SHA256,
-        )
+        object.__setattr__(self, "derivative_policy_sha256", policy_sha256)
         object.__setattr__(self, "evaluation_sha256", expected_sha256)
-
-    @property
-    def derivative_method(self) -> str:
-        return "torch-autograd"
 
     @staticmethod
     def _optional_identity(value: object, *, name: str) -> str | None:
@@ -521,16 +575,24 @@ class AnalyticHVPEvaluation:
 
     ``direction`` must be the probe values actually used by the producing
     computation. The producer, rather than this storage contract, owns any
-    rounding into the computation dtype.
+    rounding into the computation dtype.  ``derivative_method`` is
+    ``torch-autograd`` unless the HVP is the memory fallback
+    ``central-difference-of-autograd-forces``.
     """
 
     force_evaluation: AnalyticForceEvaluation
     direction: np.ndarray
     hvp_eV_per_A2: np.ndarray
     evaluation_sha256: str = ""
+    derivative_method: str = "torch-autograd"
     derivative_policy_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
+        policy_sha256 = _HVP_DERIVATIVE_POLICY_SHA256.get(self.derivative_method)
+        if policy_sha256 is None:
+            raise ValueError(
+                f"Unsupported HVP derivative_method {self.derivative_method!r}."
+            )
         force_evaluation = self.force_evaluation
         if type(force_evaluation) is not AnalyticForceEvaluation:
             raise TypeError("force_evaluation must be an AnalyticForceEvaluation.")
@@ -555,7 +617,7 @@ class AnalyticHVPEvaluation:
             shape=shape,
         )
         payload = {
-            "derivative_policy_sha256": ANALYTIC_HVP_DERIVATIVE_POLICY_SHA256,
+            "derivative_policy_sha256": policy_sha256,
             "force_evaluation_sha256": force_evaluation.evaluation_sha256,
             "direction": direction.tolist(),
             "hvp_eV_per_A2": hvp.tolist(),
@@ -567,20 +629,12 @@ class AnalyticHVPEvaluation:
         object.__setattr__(self, "force_evaluation", force_evaluation)
         object.__setattr__(self, "direction", direction)
         object.__setattr__(self, "hvp_eV_per_A2", hvp)
-        object.__setattr__(
-            self,
-            "derivative_policy_sha256",
-            ANALYTIC_HVP_DERIVATIVE_POLICY_SHA256,
-        )
+        object.__setattr__(self, "derivative_policy_sha256", policy_sha256)
         object.__setattr__(self, "evaluation_sha256", expected_sha256)
 
     @property
     def computation_dtype(self) -> str:
         return self.force_evaluation.computation_dtype
-
-    @property
-    def derivative_method(self) -> str:
-        return self.force_evaluation.derivative_method
 
     @property
     def dtype(self) -> str:
@@ -601,4 +655,9 @@ __all__ = [
     "AnalyticForceEvaluation",
     "AnalyticHessianEvaluation",
     "AnalyticHVPEvaluation",
+    "FORCE_DIFFERENCE_HESSIAN_DERIVATIVE_POLICY",
+    "FORCE_DIFFERENCE_STEP_ANGSTROM",
+    "FORCE_DIFFERENCE_HESSIAN_DERIVATIVE_POLICY_SHA256",
+    "FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY",
+    "FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY_SHA256",
 ]

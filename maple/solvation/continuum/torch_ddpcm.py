@@ -713,8 +713,9 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             weights = self._constant(positions, self._grid_weights)
         radii_bohr = self._constant(positions, self._radii_angstrom / Bohr)
         centres_bohr = positions / Bohr
-        nodes = centres_bohr[:, None, :] + radii_bohr[:, None, None] * directions
-        pair_delta = nodes[:, :, None, :] - centres_bohr[None, None, :, :]
+        # Optional leading batch axis: (B, N, 3) geometries of this molecule.
+        nodes = centres_bohr[..., :, None, :] + radii_bohr[:, None, None] * directions
+        pair_delta = nodes[..., :, :, None, :] - centres_bohr[..., None, None, :, :]
         pair_distance = torch.linalg.vector_norm(pair_delta, dim=-1)
         atom_count = len(self._symbols)
         owner_mask = torch.eye(atom_count, dtype=torch.bool, device=positions.device)[
@@ -852,27 +853,30 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         self, nodes: Any, centres_bohr: Any, radii_bohr: Any, source: Any
     ):
         torch = __import__("torch")
-        delta = nodes[:, :, None, :] - centres_bohr[None, None, :, :]
+        # Optional leading batch axis on nodes/centres/source (same ops unbatched).
+        delta = nodes[..., :, :, None, :] - centres_bohr[..., None, None, :, :]
         distance = torch.linalg.vector_norm(delta, dim=-1)
         if bool((distance <= 1.0e-13).any().detach().cpu()):
             raise RuntimeError("a point source coincides with a ddPCM surface node.")
-        charges = source[:, 0]
+        charges = source[..., 0]
         dipoles_bohr = (
-            torch.stack((source[:, 4], source[:, 2], source[:, 3]), dim=-1) / Bohr
+            torch.stack((source[..., 4], source[..., 2], source[..., 3]), dim=-1) / Bohr
         )
         phi = torch.sum(
-            charges[None, None, :] / distance
-            + torch.sum(delta * dipoles_bohr[None, None, :, :], dim=-1) / distance**3,
+            charges[..., None, None, :] / distance
+            + torch.sum(delta * dipoles_bohr[..., None, None, :, :], dim=-1)
+            / distance**3,
             dim=-1,
         )
 
         basis = (self._lmax + 1) ** 2
-        psi = source.new_zeros((len(self._symbols), basis))
-        psi[:, 0] = math.sqrt(4.0 * math.pi) * source[:, 0]
+        batch_shape = tuple(source.shape[:-2])
+        psi = source.new_zeros((*batch_shape, len(self._symbols), basis))
+        psi[..., 0] = math.sqrt(4.0 * math.pi) * source[..., 0]
         dipole_normalizer = Bohr * math.sqrt(4.0 * math.pi / 3.0)
-        multipoles_l1 = source[:, (2, 3, 4)] / dipole_normalizer
-        psi[:, 1:4] = (4.0 * math.pi / 3.0) * multipoles_l1 / radii_bohr[:, None]
-        return phi, psi.reshape(-1)
+        multipoles_l1 = source[..., (2, 3, 4)] / dipole_normalizer
+        psi[..., 1:4] = (4.0 * math.pi / 3.0) * multipoles_l1 / radii_bohr[:, None]
+        return phi, psi.reshape(*batch_shape, -1)
 
     def _operators(self, positions: Any, geometry: tuple[Any, ...]):
         torch = __import__("torch")
@@ -968,18 +972,32 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         normalizer = fp32_partition_normalizer(
             ratios, owner[:, None, :], fi, eta=self._eta
         )
-        L = positions.new_zeros((atom_count, atom_count, basis, basis))
-        D = positions.new_zeros((atom_count, atom_count, basis, basis))
-        ids = torch.arange(atom_count, device=positions.device)
-        L[ids, ids] = torch.diag(single_scale)
-        target_weight = weights[None, :] * ui
+        # An optional leading batch axis (B geometries of this molecule) is
+        # folded into the target axis: row b*N+i is target atom i of member b,
+        # whose sources are the N atoms of member b.  Unbatched, every reshape
+        # below is a view and the pair schedule is unchanged.
+        batch_shape = tuple(positions.shape[:-2])
+        rows = math.prod(batch_shape) * atom_count
+        pair_distance = pair_distance.reshape(rows, *pair_distance.shape[-2:])
+        pair_delta = pair_delta.reshape(rows, *pair_delta.shape[-3:])
+        chi = chi.reshape(rows, *chi.shape[-2:])
+        normalizer = normalizer.reshape(rows, -1)
+        L = positions.new_zeros((rows, atom_count, basis, basis))
+        D = positions.new_zeros((rows, atom_count, basis, basis))
+        ids = torch.arange(rows, device=positions.device)
+        L[ids, ids % atom_count] = torch.diag(single_scale)
+        target_weight = weights[None, :] * ui.reshape(rows, -1)
         self_potential = -0.5 * design * single_scale[None, :]
-        D[ids, ids] = design.T @ (target_weight[:, :, None] * self_potential)
+        D[ids, ids % atom_count] = design.T @ (
+            target_weight[:, :, None] * self_potential
+        )
 
         # Construct the invariant pair schedule on the host, once per assembly.
         # Bound temporary harmonic arrays even for explicit larger grid/order
         # requests; no atom pair is dropped or approximated.
-        host_target, host_source = np.where(~np.eye(atom_count, dtype=bool))
+        host_target, host_source = np.where(
+            np.tile(~np.eye(atom_count, dtype=bool), (rows // atom_count, 1))
+        )
         targets = torch.as_tensor(host_target, device=positions.device)
         sources = torch.as_tensor(host_source, device=positions.device)
         if self._memory_policy == "recompute-pair-chunks":
@@ -1024,9 +1042,10 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             L[target, source_index] = l_block
             D[target, source_index] = d_block
         dimension = atom_count * basis
+        blocks = (*batch_shape, atom_count, atom_count, basis, basis)
         return (
-            L.permute(0, 2, 1, 3).reshape(dimension, dimension),
-            D.permute(0, 2, 1, 3).reshape(dimension, dimension),
+            L.reshape(blocks).transpose(-3, -2).reshape(*batch_shape, dimension, -1),
+            D.reshape(blocks).transpose(-3, -2).reshape(*batch_shape, dimension, -1),
             design,
             ui,
         )
@@ -1202,16 +1221,19 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         """
 
         torch = __import__("torch")
+        # A stack ``(B, n, n)`` is estimated by the same batched iterations and
+        # returns one result per member; a single matrix returns one result.
         if (
             not torch.is_tensor(matrix)
-            or matrix.ndim != 2
-            or matrix.shape[0] != matrix.shape[1]
-            or matrix.shape[0] < 1
+            or matrix.ndim not in (2, 3)
+            or matrix.shape[-2] != matrix.shape[-1]
+            or matrix.shape[-1] < 1
+            or (matrix.ndim == 3 and matrix.shape[0] < 1)
         ):
             raise ValueError(f"{matrix_name} must be a nonempty square tensor.")
         with torch.no_grad():
             A = matrix.detach()
-            dimension = int(A.shape[0])
+            dimension = int(A.shape[-1])
             factors, pivots, info = torch.linalg.lu_factor_ex(A)
             generator = torch.Generator(device=A.device)
             generator.manual_seed(_STABILITY_ESTIMATE_SEED)
@@ -1220,55 +1242,65 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             )
             x = start[:, :1] / torch.linalg.vector_norm(start[:, :1])
             z = start[:, 1:] / torch.linalg.vector_norm(start[:, 1:])
+            x = x.expand(*A.shape[:-2], dimension, 1)
+            z = z.expand(*A.shape[:-2], dimension, 1)
             s2 = r2 = None
             for _ in range(_STABILITY_ESTIMATE_ITERATIONS):
                 y = A.mT @ (A @ x)
-                s2 = torch.linalg.vector_norm(y)
+                s2 = torch.linalg.vector_norm(y, dim=(-2, -1), keepdim=True)
                 x = y / s2
                 w = torch.linalg.lu_solve(
                     factors,
                     pivots,
                     torch.linalg.lu_solve(factors, pivots, z, adjoint=True),
                 )
-                r2 = torch.linalg.vector_norm(w)
+                r2 = torch.linalg.vector_norm(w, dim=(-2, -1), keepdim=True)
                 z = w / r2
-            # One host transfer for the decision metadata.
+            # One host transfer for the decision metadata of every member.
             host = torch.stack(
-                (s2.to(torch.float64), r2.to(torch.float64), info.to(torch.float64))
+                [
+                    value.to(torch.float64).reshape(-1)
+                    for value in (s2, r2, info)
+                ]
             ).cpu()
-        s2_host, r2_host, info_host = (float(value) for value in host)
-        if (
-            info_host != 0.0
-            or not math.isfinite(s2_host)
-            or not math.isfinite(r2_host)
-            or s2_host <= 0.0
-            or r2_host <= 0.0
-        ):
-            return TorchDDPCM._assess_matrix_stability(matrix_name, matrix)
-        maximum = math.sqrt(s2_host)
-        minimum = 1.0 / math.sqrt(r2_host)
         epsilon = torch.finfo(matrix.dtype).eps
-        rank_tolerance = dimension * epsilon * maximum
         minimum_reciprocal = math.sqrt(epsilon)
-        reciprocal_condition = minimum / maximum
-        if not (
-            reciprocal_condition >= _STABILITY_ESTIMATE_GUARD * minimum_reciprocal
-            and minimum >= _STABILITY_ESTIMATE_GUARD * rank_tolerance
-        ):
-            return TorchDDPCM._assess_matrix_stability(matrix_name, matrix)
-        diagnostics = MatrixStabilityDiagnostics(
-            matrix_name=matrix_name,
-            dimension=dimension,
-            numerical_rank=dimension,
-            condition_number=maximum / minimum,
-            reciprocal_condition=reciprocal_condition,
-            minimum_reciprocal_condition=minimum_reciprocal,
-            rank_tolerance=rank_tolerance,
-            maximum_singular_value=maximum,
-            minimum_singular_value=minimum,
-            assessment="guarded-lu-power-estimate-v2",
-        )
-        return diagnostics, ()
+        results = []
+        for index, (s2_host, r2_host, info_host) in enumerate(host.T.tolist()):
+            member = matrix if matrix.ndim == 2 else matrix[index]
+            if (
+                info_host != 0.0
+                or not math.isfinite(s2_host)
+                or not math.isfinite(r2_host)
+                or s2_host <= 0.0
+                or r2_host <= 0.0
+            ):
+                results.append(TorchDDPCM._assess_matrix_stability(matrix_name, member))
+                continue
+            maximum = math.sqrt(s2_host)
+            minimum = 1.0 / math.sqrt(r2_host)
+            rank_tolerance = dimension * epsilon * maximum
+            reciprocal_condition = minimum / maximum
+            if not (
+                reciprocal_condition >= _STABILITY_ESTIMATE_GUARD * minimum_reciprocal
+                and minimum >= _STABILITY_ESTIMATE_GUARD * rank_tolerance
+            ):
+                results.append(TorchDDPCM._assess_matrix_stability(matrix_name, member))
+                continue
+            diagnostics = MatrixStabilityDiagnostics(
+                matrix_name=matrix_name,
+                dimension=dimension,
+                numerical_rank=dimension,
+                condition_number=maximum / minimum,
+                reciprocal_condition=reciprocal_condition,
+                minimum_reciprocal_condition=minimum_reciprocal,
+                rank_tolerance=rank_tolerance,
+                maximum_singular_value=maximum,
+                minimum_singular_value=minimum,
+                assessment="guarded-lu-power-estimate-v2",
+            )
+            results.append((diagnostics, ()))
+        return results[0] if matrix.ndim == 2 else results
 
     @staticmethod
     def _validate_matrix_stability(
@@ -1286,15 +1318,20 @@ class TorchDDPCM(ContinuumEnergyFunctional):
             )
         return diagnostics
 
-    def _validate_tensor_inputs(self, positions: Any, source: Any) -> None:
+    def _validate_tensor_inputs(
+        self, positions: Any, source: Any, *, batched: bool = False
+    ) -> None:
         torch = __import__("torch")
         if not torch.is_tensor(positions) or not torch.is_tensor(source):
             raise TypeError("positions and source must be Torch tensors.")
+        # ``batched``: one leading axis of B >= 1 geometries of this molecule.
+        members = tuple(positions.shape[:1]) if batched else ()
         if (
-            positions.ndim != 2
-            or positions.shape != (len(self._symbols), 3)
-            or source.ndim != 2
-            or source.shape != (len(self._symbols), self.source_space.component_count)
+            positions.ndim != 2 + len(members)
+            or (batched and positions.shape[0] < 1)
+            or positions.shape != (*members, len(self._symbols), 3)
+            or source.shape
+            != (*members, len(self._symbols), self.source_space.component_count)
             or not torch.is_floating_point(positions)
             or not torch.is_floating_point(source)
             or positions.dtype != source.dtype
@@ -1315,6 +1352,52 @@ class TorchDDPCM(ContinuumEnergyFunctional):
                 and torch.backends.cuda.matmul.allow_tf32
             ):
                 raise RuntimeError("TorchDDPCM float32 forbids CUDA TF32 matmul.")
+
+    def _topology_gate(self, ratios: Any, owner: Any, chi: Any, fi: Any, ui: Any):
+        """Return ``(certificate, failures, fp32_partition)`` of one geometry."""
+
+        torch = __import__("torch")
+        fp32_partition = None
+        if fi.dtype is torch.float32:
+            fp32_partition = assess_fp32_partition(
+                ratios,
+                owner,
+                chi,
+                fi,
+                ui,
+                eta=self._eta,
+                margin=self._topology_margin,
+            )
+            topology = DDPCMTopologyCertificate(
+                contract=fp32_partition.contract,
+                topology_sha256=fp32_partition.support_sha256,
+                active_node_count=fp32_partition.active_node_count,
+                buried_plateau_count=fp32_partition.buried_plateau_node_count,
+                transition_node_count=fp32_partition.transition_node_count,
+                minimum_switch_margin=fp32_partition.minimum_switch_margin,
+                minimum_active_f_margin=fp32_partition.minimum_active_f_margin,
+            )
+            topology_failures = fp32_partition.hard_failures
+            if fp32_partition.warnings:
+                warnings.warn(
+                    "ddPCM FP32 topology used a mathematically certified "
+                    "one-sided/C2 branch: " + ", ".join(fp32_partition.warnings),
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+            if self._topology_ambiguity == "warn" and topology_failures:
+                # Recorded in fp32_partition.hard_failures; see the policy note.
+                warnings.warn(
+                    "ddPCM FP32 multi-interior f=1 branch ambiguity was evaluated "
+                    "on the FP32 branch and recorded, not rejected: "
+                    + ", ".join(topology_failures),
+                    RuntimeWarning,
+                    stacklevel=4,
+                )
+                topology_failures = ()
+        else:
+            topology, topology_failures = self._assess_topology(ratios, chi, fi, ui)
+        return topology, topology_failures, fp32_partition
 
     def _state_torch(
         self, positions: Any, source: Any, *, enforce_checks: bool = True
@@ -1352,46 +1435,9 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         ratios = torch.where(
             owner, torch.ones_like(pair_distance), pair_distance / radii[None, None, :]
         )
-        fp32_partition = None
-        if positions.dtype is torch.float32:
-            fp32_partition = assess_fp32_partition(
-                ratios,
-                owner,
-                chi,
-                fi,
-                ui,
-                eta=self._eta,
-                margin=self._topology_margin,
-            )
-            topology = DDPCMTopologyCertificate(
-                contract=fp32_partition.contract,
-                topology_sha256=fp32_partition.support_sha256,
-                active_node_count=fp32_partition.active_node_count,
-                buried_plateau_count=fp32_partition.buried_plateau_node_count,
-                transition_node_count=fp32_partition.transition_node_count,
-                minimum_switch_margin=fp32_partition.minimum_switch_margin,
-                minimum_active_f_margin=fp32_partition.minimum_active_f_margin,
-            )
-            topology_failures = fp32_partition.hard_failures
-            if fp32_partition.warnings:
-                warnings.warn(
-                    "ddPCM FP32 topology used a mathematically certified "
-                    "one-sided/C2 branch: " + ", ".join(fp32_partition.warnings),
-                    RuntimeWarning,
-                    stacklevel=3,
-                )
-            if self._topology_ambiguity == "warn" and topology_failures:
-                # Recorded in fp32_partition.hard_failures; see the policy note.
-                warnings.warn(
-                    "ddPCM FP32 multi-interior f=1 branch ambiguity was evaluated "
-                    "on the FP32 branch and recorded, not rejected: "
-                    + ", ".join(topology_failures),
-                    RuntimeWarning,
-                    stacklevel=3,
-                )
-                topology_failures = ()
-        else:
-            topology, topology_failures = self._assess_topology(ratios, chi, fi, ui)
+        topology, topology_failures, fp32_partition = self._topology_gate(
+            ratios, owner, chi, fi, ui
+        )
         if enforce_checks and topology_failures:
             raise RuntimeError(
                 "ddPCM topology is within the certified branch-change margin."
@@ -1443,6 +1489,8 @@ class TorchDDPCM(ContinuumEnergyFunctional):
         try:
             dielectric_rhs = torch.linalg.solve(r_eps, r_inf @ rhs)
             solution = torch.linalg.solve(L, dielectric_rhs)
+        except torch.OutOfMemoryError:
+            raise  # a memory error stays one, so callers can shrink the work
         except RuntimeError as exc:
             raise RuntimeError("TorchDDPCM dense linear solve failed.") from exc
         reps_residual = self._relative_residual(r_eps, dielectric_rhs, r_inf @ rhs)
@@ -1489,6 +1537,148 @@ class TorchDDPCM(ContinuumEnergyFunctional):
 
     def _energy_torch(self, positions: Any, source: Any):
         return self._state_torch(positions, source).energy
+
+    def normalizer_branches(self, positions: Any):
+        """Detached ``f > 1`` side of ``chi/max(1, f)`` for every grid node.
+
+        The overlap normalizer is the only non-C2 element of the ddPCM scalar
+        (the partition switches are quintic, C2).  Comparing these masks of two
+        geometries tells whether a finite difference between them crosses the
+        kink.  Accepts ``(N,3)`` or ``(B,N,3)`` coordinates.
+        """
+
+        torch = __import__("torch")
+        with torch.no_grad():
+            geometry = self._geometry(positions.detach())
+            radii, pair_distance, fi = geometry[2], geometry[6], geometry[8]
+            if fi.dtype is torch.float32:
+                owner = torch.eye(
+                    len(self._symbols), dtype=torch.bool, device=fi.device
+                )[:, None, :]
+                ratios = torch.where(
+                    owner,
+                    torch.ones_like(pair_distance),
+                    pair_distance / radii[None, None, :],
+                )
+                normalizer = fp32_partition_normalizer(
+                    ratios, owner, fi, eta=self._eta
+                )
+            else:
+                normalizer = torch.clamp(fi, min=1.0)
+            return normalizer > 1.0
+
+    def energy_torch_batch(self, positions: Any, source: Any):
+        """Return the energies ``[B]`` (eV) of ``B`` geometries of this molecule.
+
+        ``positions`` is ``(B, N, 3)`` and ``source`` ``(B, N, 8)``.  Every
+        member solves the unchanged equations of ``_state_torch``: the same
+        bounded pair chunks assemble all ``L``/``D`` blocks, two batched direct
+        solves give ``X = L^-1 R_eps^-1 R_inf rhs`` and ``E = psi.X/2``.  Each
+        member passes the same topology, stability and residual gates as an
+        unbatched evaluation; one failing member fails the call.  Only the
+        ``batched-fp32`` assembly policy (V5) is supported.  Batched kernels
+        round differently, so members agree with unbatched evaluations to
+        float32 rounding, not bitwise.
+        """
+
+        torch = __import__("torch")
+        if self._operator_assembly != "batched-fp32":
+            raise NotImplementedError(
+                "Batched ddPCM energies require the batched-fp32 assembly policy."
+            )
+        self.configuration_sha256()
+        self._validate_tensor_inputs(positions, source, batched=True)
+        if bool(
+            torch.count_nonzero(source[..., _UNUSED_SOURCE_INDICES]).detach().cpu()
+        ):
+            raise ValueError(
+                "TorchDDPCM requires exact zeros in source columns (1,5,6,7)."
+            )
+        members = int(positions.shape[0])
+        resource = self.estimate_resources(len(self._symbols))
+        if members * resource.conservative_peak_bytes > resource.limit_bytes:
+            raise MemoryError(
+                "TorchDDPCM dense preflight rejected allocation: estimated "
+                f"{members} x {resource.conservative_peak_bytes} bytes exceeds "
+                f"limit {resource.limit_bytes} bytes (B={resource.basis_dimension})."
+            )
+        geometry = self._geometry(positions)
+        _, weights, radii, centres, nodes, _, pair_distance, chi, fi, ui = geometry
+        owner = torch.eye(
+            len(self._symbols), dtype=torch.bool, device=positions.device
+        )[:, None, :]
+        ratios = torch.where(
+            owner, torch.ones_like(pair_distance), pair_distance / radii[None, None, :]
+        )
+        for member in range(members):
+            _, failures, _ = self._topology_gate(
+                ratios[member], owner, chi[member], fi[member], ui[member]
+            )
+            if failures:
+                raise RuntimeError(
+                    "ddPCM topology is within the certified branch-change margin."
+                )
+        phi, psi = self._point_source(nodes, centres, radii, source)
+        L, D, design, ui = self._operators_batched(positions, geometry)
+        # rhs_i = -Y^T (w * U_i * Phi_i) for every sphere of every member.
+        rhs = -((weights[None, :] * ui * phi) @ design).reshape(members, -1)
+        identity = torch.eye(
+            resource.basis_dimension, dtype=positions.dtype, device=positions.device
+        )
+        r_inf = 2.0 * math.pi * identity - D
+        r_eps = (
+            2.0
+            * math.pi
+            * (self._dielectric + 1.0)
+            / (self._dielectric - 1.0)
+            * identity
+            - D
+        )
+        for name, matrices in (("L", L), ("R_epsilon", r_eps)):
+            # The guarded estimate iterates on the whole stack at once.
+            assessed = (
+                self._assess_matrix_stability_estimated(name, matrices)
+                if self._stability_check == "guarded-lu-power-estimate"
+                else [self._assess_matrix_stability(name, matrix) for matrix in matrices]
+            )
+            for stability, failures in assessed:
+                if failures:
+                    raise RuntimeError(
+                        f"TorchDDPCM {name} is rank deficient or ill-conditioned: "
+                        f"rank={stability.numerical_rank}/{stability.dimension}, "
+                        f"rcond={stability.reciprocal_condition:.3e}, "
+                        f"required>{stability.minimum_reciprocal_condition:.3e}."
+                    )
+        reps_rhs = (r_inf @ rhs[..., None])[..., 0]
+        try:
+            dielectric_rhs = torch.linalg.solve(r_eps, reps_rhs)
+            solution = torch.linalg.solve(L, dielectric_rhs)
+        except torch.OutOfMemoryError:
+            raise  # a memory error stays one, so callers can shrink the work
+        except RuntimeError as exc:
+            raise RuntimeError("TorchDDPCM dense linear solve failed.") from exc
+        limit = max(100.0 * np.finfo(np.float64).eps, self._solve_residual_tolerance)
+        for member in range(members):
+            residuals = (
+                self._relative_residual(
+                    r_eps[member], dielectric_rhs[member], reps_rhs[member]
+                ),
+                self._relative_residual(
+                    L[member], solution[member], dielectric_rhs[member]
+                ),
+            )
+            if not all(math.isfinite(value) for value in residuals):
+                raise RuntimeError(
+                    "TorchDDPCM dense solve produced a non-finite residual."
+                )
+            if max(residuals) > limit:
+                raise RuntimeError(
+                    "TorchDDPCM dense solve residual exceeded its declared tolerance."
+                )
+        energy = 0.5 * torch.sum(psi * solution, dim=-1) * HARTREE_TO_EV
+        if not bool(torch.isfinite(energy).all().detach().cpu()):
+            raise RuntimeError("TorchDDPCM dense solve produced a non-finite energy.")
+        return energy
 
     def diagnostics(
         self, positions: Any, source: Any, *, allow_unqualified: bool = False

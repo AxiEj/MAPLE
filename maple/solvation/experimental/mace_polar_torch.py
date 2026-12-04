@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from dataclasses import InitVar, asdict, dataclass, field
 import hashlib
 import json
+import warnings
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -27,6 +28,7 @@ from maple.solvation.coupling.exact_gto import (
 from maple.solvation.coupling.state_equation import geometry_sha256
 from maple.solvation.coupling.operator import source_files_sha256
 from maple.solvation.derivatives.analytic import (
+    FORCE_DIFFERENCE_STEP_ANGSTROM,
     AnalyticForceEvaluation,
     AnalyticHessianEvaluation,
     AnalyticHVPEvaluation,
@@ -68,6 +70,13 @@ _VERIFICATION_EVIDENCE_IDS = {
 _HESSIAN_SAFETY_FACTORS = {"v3": 100.0, "v4": 100.0, "v5": 1000.0}
 # V5 CUDA Hessian rows are evaluated in batches sized from free device memory.
 _HESSIAN_MAX_ROW_BATCH = 32
+# V5 numerical Hessian fallback (``_force_difference_hessian``).  The step was
+# chosen against FP64 analytic Hessians (2026-12-03): with FP32 force noise of
+# ~1e-3 eV/A, h=0.0025/0.005/0.01 A gave max frequency errors of 5.5/5.7/12.7
+# (ethanol), 13.3/3.6/5.0 (paracetamol) and -/6.4/8.7 cm^-1 (ibuprofen); a
+# four-point stencil was no better at twice the cost.
+_FD_HESSIAN_STEP_ANGSTROM = FORCE_DIFFERENCE_STEP_ANGSTROM
+_FD_HESSIAN_MAX_BATCH = 32
 _HESSIAN_MEMORY_FRACTION = 0.5
 # V5 has no fixed dense-memory cap.  Every evaluation compares the continuum
 # envelope plus the runtime reserve with the memory available now (free CUDA
@@ -184,6 +193,7 @@ def _resource_preflight(
     limit_bytes: int = _SECOND_ORDER_CONTINUUM_LIMIT_BYTES,
     *,
     derivative_order: int = 2,
+    members: int = 1,
 ) -> dict[str, object]:
     """Check one derivative order's continuum envelope against free memory.
 
@@ -193,6 +203,8 @@ def _resource_preflight(
     The continuum estimate is an engineering envelope, not a formal allocator
     upper bound. The reserve covers the model, Python/autograd and runtime;
     an allocation failure still propagates and never triggers another backend.
+    ``members`` evaluations of the molecule in one batched graph need the
+    per-member continuum envelope and model reserve ``members`` times.
     """
     estimate = continuum.preflight_resources(
         derivative_order=derivative_order, limit_bytes=limit_bytes
@@ -204,11 +216,13 @@ def _resource_preflight(
         if device == "cpu"
         else _CUDA_MODEL_RUNTIME_RESERVE_BYTES
     )
-    if limit_bytes == _V5_MAX_DENSE_BYTES:
-        reserve += (
-            _V5_MODEL_RESERVE_BYTES_PER_ATOM[derivative_order] * estimate.atom_count
-        )
-    required = estimate.conservative_peak_bytes + reserve
+    member_reserve = (
+        _V5_MODEL_RESERVE_BYTES_PER_ATOM[derivative_order] * estimate.atom_count
+        if limit_bytes == _V5_MAX_DENSE_BYTES
+        else 0
+    )
+    reserve += members * member_reserve
+    required = members * estimate.conservative_peak_bytes + reserve
     if device == "cpu":
         available = host_available
     else:
@@ -228,7 +242,9 @@ def _resource_preflight(
             f"Torch {order} preflight requires an estimated {required} bytes "
             f"including runtime reserve, but {device} has {available} bytes available."
         )
+    batch = {"batch_members": members} if members != 1 else {}
     return {
+        **batch,
         "policy": (
             "torch-v3-second-order-memory-envelope-v1"
             if limit_bytes == _SECOND_ORDER_CONTINUUM_LIMIT_BYTES
@@ -485,10 +501,7 @@ class MACEPolarTorchPES:
         # The context intentionally spans both reverse passes, not only forward.
         return cuda_model_execution()
 
-    def _positions(self, atoms, *, requires_grad: bool):
-        import torch
-
-        self.configuration_sha256()
+    def _validate_structure(self, atoms) -> None:
         if tuple(atoms.get_chemical_symbols()) != self.symbols:
             raise ValueError("Torch PES ordered symbols changed.")
         validate_route2_domain(
@@ -498,27 +511,53 @@ class MACEPolarTorchPES:
                 None if self._version == "v5" else MAX_MOLECULAR_MASS_DA
             ),
         )
+
+    def _positions(self, atoms, *, requires_grad: bool):
+        """Leaf coordinates ``(N,3)``; a list of B structures gives ``(B,N,3)``."""
+        import torch
+
+        self.configuration_sha256()
+        members = atoms if isinstance(atoms, list) else [atoms]
+        for member in members:
+            self._validate_structure(member)
         if self._version == "v5" and not self._testing:
             _resource_preflight(
                 self.continuum,
                 self.device,
                 derivative_order=1,
                 limit_bytes=_V5_MAX_DENSE_BYTES,
+                members=len(members),
             )
+        coordinates = (
+            np.stack([member.get_positions() for member in members])
+            if isinstance(atoms, list)
+            else atoms.get_positions()
+        )
         return torch.tensor(
-            atoms.get_positions(),
+            coordinates,
             dtype=torch.float32 if self._fp32 else torch.float64,
             device=self.device,
             requires_grad=requires_grad,
         )
 
     def _energy_components(self, atoms, positions):
+        """Return ``(total, terms, source)``; batched for a list of structures.
+
+        With ``atoms`` a list of B structures and ``positions`` ``(B,N,3)``
+        (V5), every term is ``[B]``: one MACE batch of disjoint graphs and the
+        batched ddPCM/CDS functionals, each member exactly its own scalar.
+        """
         import torch
 
-        vacuum, learned = self.model.energy_source_torch(atoms, positions)
+        batched = isinstance(atoms, list)
+        members = atoms if batched else [atoms]
+        if batched:
+            vacuum, learned = self.model.energy_source_torch_batch(atoms, positions)
+        else:
+            vacuum, learned = self.model.energy_source_torch(atoms, positions)
         if (
             not torch.is_tensor(learned)
-            or learned.shape != (len(self.symbols), 4)
+            or learned.shape != (*positions.shape[:-1], 4)
             or learned.dtype != positions.dtype
             or learned.device != positions.device
             or not bool(torch.isfinite(learned).all())
@@ -527,22 +566,23 @@ class MACEPolarTorchPES:
                 "Torch source has invalid shape, dtype, device or values."
             )
         from maple.solvation.numerical_precision import source_charge_tolerance
-
-        charge_tolerance = (
-            source_charge_tolerance(learned[:, 0])
-            if self._fp32
-            else _SOURCE_CHARGE_ATOL_E
-        )
         from maple.solvation.models.base import model_charge_and_multiplicity
 
-        requested_charge, _ = model_charge_and_multiplicity(atoms)
-        source_charge = float(learned[:, 0].sum().detach())
-        if abs(source_charge - requested_charge) > charge_tolerance:
-            raise RuntimeError(
-                "Torch source violates the molecular charge contract "
-                f"(source={source_charge:.8g} e, requested={requested_charge} e, "
-                f"tolerance={charge_tolerance:.3e} e)."
+        for index, member in enumerate(members):
+            charges = learned[index, :, 0] if batched else learned[:, 0]
+            charge_tolerance = (
+                source_charge_tolerance(charges)
+                if self._fp32
+                else _SOURCE_CHARGE_ATOL_E
             )
+            requested_charge, _ = model_charge_and_multiplicity(member)
+            source_charge = float(charges.sum().detach())
+            if abs(source_charge - requested_charge) > charge_tolerance:
+                raise RuntimeError(
+                    "Torch source violates the molecular charge contract "
+                    f"(source={source_charge:.8g} e, requested={requested_charge} e, "
+                    f"tolerance={charge_tolerance:.3e} e)."
+                )
         if positions.requires_grad and not _graph_has_path(learned, positions):
             raise RuntimeError("MACE source is disconnected from the coordinate graph.")
         embedding = torch.tensor(
@@ -553,16 +593,24 @@ class MACEPolarTorchPES:
         source = learned @ embedding.T
         energies = {
             "vacuum": vacuum,
-            "ddpcm": self.continuum.energy_torch(positions, source),
-            "cds": self.solvent_term.energy_torch(positions),
+            "ddpcm": (
+                self.continuum.energy_torch_batch(positions, source)
+                if batched
+                else self.continuum.energy_torch(positions, source)
+            ),
+            "cds": (
+                self.solvent_term.energy_torch_batch(positions)
+                if batched
+                else self.solvent_term.energy_torch(positions)
+            ),
         }
         for name, energy in energies.items():
             if (
                 not torch.is_tensor(energy)
-                or energy.ndim != 0
+                or energy.shape != positions.shape[:-2]
                 or energy.device != positions.device
                 or energy.dtype != positions.dtype
-                or not bool(torch.isfinite(energy))
+                or not bool(torch.isfinite(energy).all())
             ):
                 raise RuntimeError(
                     f"{name} must return a finite scalar on the coordinate device."
@@ -609,15 +657,65 @@ class MACEPolarTorchPES:
                 atoms, total, terms, gradient, input_sha256
             )
 
+    @property
+    def native_batch(self) -> bool:
+        """V5 evaluates several geometries of the molecule in one graph."""
+        return self._version == "v5"
+
+    def evaluate_forces_batch(self, atoms_list) -> list[AnalyticForceEvaluation]:
+        """Energies and analytic forces of B geometries of this molecule (V5).
+
+        One forward graph holds every member (a MACE batch of disjoint graphs
+        and the batched ddPCM/CDS functionals); one reverse pass of
+        ``sum_b E_b`` gives each member's gradient, because no member depends
+        on another member's coordinates.  The records equal ``evaluate_forces``
+        to FP32 rounding of the batched kernels.
+        """
+        import torch
+
+        if self._version != "v5":
+            raise NotImplementedError("Batched Torch PES evaluation requires V5.")
+        members = list(atoms_list)
+        if not members:
+            raise ValueError("atoms_list must contain at least one structure.")
+        with self._execution_context():
+            input_sha256 = [model_input_sha256(atoms) for atoms in members]
+            positions = self._positions(members, requires_grad=True)
+            totals, terms, _ = self._energy_components(members, positions)
+            gradient = torch.autograd.grad(totals.sum(), positions)[0]
+            self.configuration_sha256()
+            return [
+                self._force_evaluation_from_graph(
+                    atoms,
+                    totals[index],
+                    {name: value[index] for name, value in terms.items()},
+                    gradient[index],
+                    input_sha256[index],
+                    verify_configuration=False,
+                )
+                for index, atoms in enumerate(members)
+            ]
+
     def _force_evaluation_from_graph(
-        self, atoms, total, terms, gradient, input_sha256: str
+        self,
+        atoms,
+        total,
+        terms,
+        gradient,
+        input_sha256: str,
+        *,
+        verify_configuration: bool = True,
     ) -> AnalyticForceEvaluation:
-        """Detach a first derivative already computed by a force or HVP request."""
+        """Detach a first derivative already computed by a force or HVP request.
+
+        A batch verifies the configuration once for all of its members.
+        """
         import torch
 
         if not bool(torch.isfinite(gradient).all()):
             raise RuntimeError("Torch total-PES coordinate gradient is not finite.")
-        self.configuration_sha256()
+        if verify_configuration:
+            self.configuration_sha256()
         if model_input_sha256(atoms) != input_sha256:
             raise RuntimeError(
                 "Torch PES model inputs changed during force evaluation."
@@ -731,10 +829,35 @@ class MACEPolarTorchPES:
         return torch.cat(rows), largest
 
     def evaluate_hvp(self, atoms, direction) -> AnalyticHVPEvaluation:
-        """Evaluate HVP and its central energy/forces from one transient graph."""
-        tensors = self._evaluate_hvp_tensors(
-            atoms, direction, include_central_force=True
-        )
+        """Evaluate HVP and its central energy/forces from one transient graph.
+
+        V5 falls back to a force-difference HVP (``_force_difference_hvp``)
+        when the second-order memory preflight fails or the device runs out of
+        memory; the record states the method.
+        """
+        if self._version != "v5":
+            tensors = self._evaluate_hvp_tensors(
+                atoms, direction, include_central_force=True
+            )
+        else:
+            import torch
+
+            try:
+                tensors = self._evaluate_hvp_tensors(
+                    atoms, direction, include_central_force=True
+                )
+            except (MemoryError, torch.OutOfMemoryError):
+                tensors = None
+            if tensors is None:
+                if self.device != "cpu":
+                    torch.cuda.empty_cache()
+                warnings.warn(
+                    "V5 analytic HVP unavailable (memory); used central "
+                    "differences of analytic forces.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return self._force_difference_hvp(atoms, direction)
         evaluation = AnalyticHVPEvaluation(
             force_evaluation=self._force_evaluation_from_graph(
                 atoms,
@@ -748,6 +871,45 @@ class MACEPolarTorchPES:
         )
         self._validate_hvp_request(atoms, direction, tensors)
         return evaluation
+
+    def _force_difference_hvp(self, atoms, direction) -> AnalyticHVPEvaluation:
+        """``Hv = -|v| (F(x + h u) - F(x - h u)) / 2h`` with ``u = v/|v|``.
+
+        Three analytic force evaluations (central, +h, -h) at first-order
+        memory.  ``h`` is bound by the record's derivative policy and equals
+        the audited force-difference Hessian step.
+        """
+        from maple.solvation.derivatives.analytic import (
+            FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY,
+        )
+
+        vector = np.array(direction, dtype=np.float64, copy=True, order="C")
+        if vector.shape != (len(self.symbols), 3) or not np.all(np.isfinite(vector)):
+            raise ValueError("HVP direction must be finite with shape (N,3).")
+        # The probe actually used, rounded like the analytic path's probe.
+        probe = vector.astype(np.float32 if self._fp32 else np.float64)
+        central = self.evaluate_forces(atoms)
+        norm = float(np.linalg.norm(probe.astype(np.float64)))
+        hvp = np.zeros_like(vector)
+        if norm > 0.0:
+            step = float(FORCE_DIFFERENCE_HVP_DERIVATIVE_POLICY["step_angstrom"])
+            unit = probe.astype(np.float64) / norm
+            displaced = []
+            for sign in (1.0, -1.0):
+                member = atoms.copy()
+                member.set_positions(
+                    atoms.get_positions() + sign * step * unit, apply_constraint=False
+                )
+                displaced.append(self.evaluate_forces(member).forces_eV_per_A)
+            hvp = -norm * (displaced[0] - displaced[1]) / (2.0 * step)
+        if not np.array_equal(np.asarray(direction, dtype=np.float64), vector):
+            raise RuntimeError("HVP direction changed during evaluation.")
+        return AnalyticHVPEvaluation(
+            force_evaluation=central,
+            direction=probe,
+            hvp_eV_per_A2=hvp,
+            derivative_method="central-difference-of-autograd-forces",
+        )
 
     def _evaluate_hvp_tensors(self, atoms, direction, *, include_central_force: bool):
         """Share the forward, not two numerically distinct reverse-mode paths.
@@ -806,14 +968,216 @@ class MACEPolarTorchPES:
             raise RuntimeError("HVP direction changed during evaluation.")
 
     def hessian_vector_product(self, atoms, direction) -> np.ndarray:
-        tensors = self._evaluate_hvp_tensors(
-            atoms, direction, include_central_force=False
-        )
+        if self._version == "v5":
+            import torch
+
+            try:
+                tensors = self._evaluate_hvp_tensors(
+                    atoms, direction, include_central_force=False
+                )
+            except (MemoryError, torch.OutOfMemoryError):
+                tensors = None
+            if tensors is None:
+                if self.device != "cpu":
+                    torch.cuda.empty_cache()
+                warnings.warn(
+                    "V5 analytic HVP unavailable (memory); used central "
+                    "differences of analytic forces.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return self._force_difference_hvp(atoms, direction).hvp_eV_per_A2.copy()
+        else:
+            tensors = self._evaluate_hvp_tensors(
+                atoms, direction, include_central_force=False
+            )
         result = tensors.product.detach().cpu().numpy().copy()
         self._validate_hvp_request(atoms, direction, tensors)
         return result
 
     def evaluate_hessian(self, atoms) -> AnalyticHessianEvaluation:
+        """Return the analytic Hessian; V5 falls back to force differences.
+
+        When the V5 second-order memory preflight rejects the analytic Hessian
+        or it runs out of device memory, the Hessian is formed from central
+        differences of analytic forces (``_force_difference_hessian``), which
+        needs only first-order memory.  The record states the method.
+        """
+        if self._version != "v5":
+            return self._analytic_hessian(atoms)
+        import torch
+
+        try:
+            return self._analytic_hessian(atoms)
+        except (MemoryError, torch.OutOfMemoryError) as error:
+            # Leaving the handler releases the failed graph before the retry.
+            reason = f"{type(error).__name__}: {error}"
+        if self.device != "cpu":
+            torch.cuda.empty_cache()
+        evaluation = self._force_difference_hessian(atoms, reason)
+        diagnostics = evaluation.diagnostics
+        warnings.warn(
+            f"V5 analytic Hessian unavailable ({reason}); used central "
+            "differences of analytic forces (h="
+            f"{diagnostics['finite_difference_step_angstrom']:g} A); "
+            f"{diagnostics['normalizer_kink_column_count']} of "
+            f"{3 * len(atoms)} columns cross a ddPCM f=1 kink.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return evaluation
+
+    def _observation_diagnostics(self, atoms, positions, source) -> dict:
+        """A detached *second* observation; it never supplies a derivative.
+
+        It avoids retaining graphs/mutable caches inside scalar providers.
+        """
+        return {
+            "ddpcm": self.continuum.diagnostics(positions.detach(), source.detach()),
+            "cds": asdict(
+                self.solvent_term.evaluate_torch(positions.detach()).diagnostics
+            ),
+            "model_topology": self.model.topology_diagnostics(atoms),
+            "model_provenance": self.model.metadata(),
+        }
+
+    def _force_difference_hessian(self, atoms, reason: str) -> AnalyticHessianEvaluation:
+        """Hessian columns from central differences of analytic forces (V5).
+
+        ``H[:, j] = -(F(x + h e_j) - F(x - h e_j)) / 2h`` with
+        ``h = _FD_HESSIAN_STEP_ANGSTROM`` for every Cartesian coordinate ``j``.
+        The 6N displaced force evaluations run in batches
+        (``evaluate_forces_batch``) whose width halves on a memory error, so
+        only first-order memory is needed.  Energy and forces are the analytic
+        values at ``x``.  The raw (unsymmetrized) matrix is recorded; its
+        antisymmetry measures the difference error.  FP32 force noise bounds
+        the accuracy: about 1 cm^-1 mean and 4-6 cm^-1 maximum frequency error
+        against the FP64 analytic Hessian, against 0.04 cm^-1 for the analytic
+        FP32 Hessian (2026-12-03 step audit, ethanol/paracetamol/ibuprofen).
+        A column whose +h or -h geometry lies on the other side of the ddPCM
+        ``chi/max(1,f)`` kink than ``x`` (the scalar's only non-C2 element) is
+        listed in ``normalizer_kink_columns``; such a column mixes both sides
+        of the kink and can be off by much more than the noise.
+        """
+        import torch
+
+        step = _FD_HESSIAN_STEP_ANGSTROM
+        central = self.evaluate_forces(atoms)
+        count = 3 * len(atoms)
+        displaced = []
+        for coordinate in range(count):
+            for sign in (1.0, -1.0):
+                member = atoms.copy()
+                coordinates = member.get_positions()
+                coordinates.flat[coordinate] += sign * step
+                # The analytic path ignores ASE constraints; so must the stencil.
+                member.set_positions(coordinates, apply_constraint=False)
+                displaced.append(member)
+        forces: list[np.ndarray] = []
+        width = min(_FD_HESSIAN_MAX_BATCH, len(displaced))
+        largest = 0
+        while len(forces) < len(displaced):
+            chunk = displaced[len(forces) : len(forces) + width]
+            try:
+                records = self.evaluate_forces_batch(chunk)
+            except (MemoryError, torch.OutOfMemoryError):
+                if width == 1:
+                    raise
+                records = None
+            if records is None:
+                if self.device != "cpu":
+                    torch.cuda.empty_cache()
+                width //= 2
+                continue
+            forces.extend(record.forces_eV_per_A.reshape(-1) for record in records)
+            largest = max(largest, len(chunk))
+        hessian = np.empty((count, count))
+        for coordinate in range(count):
+            hessian[:, coordinate] = -(
+                forces[2 * coordinate] - forces[2 * coordinate + 1]
+            ) / (2.0 * step)
+        kink_columns = self._kink_columns(atoms, displaced)
+        diagnostics = {
+            "coordinate_finite_differences": True,
+            "hessian_method": "central-difference-of-autograd-forces",
+            "analytic_hessian_unavailable": reason,
+            "finite_difference_step_angstrom": step,
+            "finite_difference_stencil": "two-point-central-per-cartesian-coordinate",
+            "force_evaluation_count": len(displaced),
+            "force_batch_width": largest,
+            "normalizer_kink_columns": kink_columns,
+            "normalizer_kink_column_count": len(kink_columns),
+            "raw_hessian_antisymmetry_eV_per_A2": float(
+                np.abs(hessian - hessian.T).max()
+            ),
+            "component_configuration_sha256": dict(
+                zip(("model", "ddpcm", "cds"), self._component_hashes)
+            ),
+            "model_device": self.device,
+            "continuum_device": self.device,
+            "cds_device": self.device,
+            "scientific_release_admitted": False,
+        }
+        if not self._testing:
+            # Not under no_grad: MACE marks its live coordinates as requiring
+            # grad internally (as for ``get_potential_energy``).
+            with self._execution_context():
+                positions = self._positions(atoms, requires_grad=False)
+                _, _, source = self._energy_components(atoms, positions)
+                diagnostics.update(
+                    self._observation_diagnostics(atoms, positions, source)
+                )
+        self.configuration_sha256()
+        if geometry_sha256(atoms) != central.geometry_sha256:
+            raise RuntimeError("Torch PES geometry changed during the Hessian.")
+        return AnalyticHessianEvaluation(
+            computation_dtype=central.computation_dtype,
+            hessian_eV_per_A2=hessian,
+            forces_eV_per_A=central.forces_eV_per_A,
+            energy_eV=central.energy_eV,
+            geometry_sha256=central.geometry_sha256,
+            configuration_sha256=self._configuration_hash,
+            scalar_contract_id=self.scalar_contract_id,
+            device=self.device,
+            component_energies_eV=dict(central.component_energies_eV),
+            diagnostics=diagnostics,
+            provider_id=self.provider_id,
+            profile_id=self.profile_id,
+            verification_evidence_id=_VERIFICATION_EVIDENCE_IDS[self._version],
+            derivative_method="central-difference-of-autograd-forces",
+        )
+
+    def _kink_columns(self, atoms, displaced) -> list[int]:
+        """Columns whose +h/-h stencil changes the ddPCM normalizer branch."""
+        import torch
+
+        def positions(members):
+            return torch.tensor(
+                np.stack([member.get_positions() for member in members]),
+                dtype=torch.float32 if self._fp32 else torch.float64,
+                device=self.device,
+            )
+
+        reference = self.continuum.normalizer_branches(positions([atoms]))[0]
+        # Bound the detached (B, N, n_leb, N, 3) geometry to about 256 MiB.
+        width = max(
+            1, (1 << 28) // (16 * len(atoms) ** 2 * self.continuum.n_lebedev)
+        )
+        changed: list[bool] = []
+        for first in range(0, len(displaced), width):
+            masks = self.continuum.normalizer_branches(
+                positions(displaced[first : first + width])
+            )
+            changed.extend(
+                (masks != reference).flatten(1).any(dim=1).cpu().tolist()
+            )
+        return [
+            column
+            for column in range(len(changed) // 2)
+            if changed[2 * column] or changed[2 * column + 1]
+        ]
+
+    def _analytic_hessian(self, atoms) -> AnalyticHessianEvaluation:
         import torch
 
         with self._execution_context():
@@ -873,16 +1237,9 @@ class MACEPolarTorchPES:
                 # V3/V4 diagnostics keep their historical key set.
                 diagnostics["hessian_row_batch"] = row_batch
             if not self._testing:
-                # A detached *second* observation does not supply any derivative.
-                # It avoids retaining graphs/mutable caches inside scalar providers.
-                diagnostics["ddpcm"] = self.continuum.diagnostics(
-                    positions.detach(), source.detach()
+                diagnostics.update(
+                    self._observation_diagnostics(atoms, positions, source)
                 )
-                diagnostics["cds"] = asdict(
-                    self.solvent_term.evaluate_torch(positions.detach()).diagnostics
-                )
-                diagnostics["model_topology"] = self.model.topology_diagnostics(atoms)
-                diagnostics["model_provenance"] = self.model.metadata()
             self.configuration_sha256()
             return AnalyticHessianEvaluation(
                 computation_dtype="float32" if self._fp32 else "float64",

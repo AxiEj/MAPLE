@@ -186,10 +186,14 @@ class _TensionTables:
 def smooth_atomic_tensions(
     positions: torch.Tensor, tables: _TensionTables
 ) -> torch.Tensor:
-    """Vectorized SMD atomic surface tensions (cal mol^-1 A^-2)."""
+    """Vectorized SMD atomic surface tensions (cal mol^-1 A^-2).
 
-    n = positions.shape[0]
-    delta = positions[:, None, :] - positions[None, :, :]
+    ``positions`` is ``(N, 3)`` or a batch ``(B, N, 3)``; reductions use the
+    last axis, so the unbatched case is the same arithmetic.
+    """
+
+    n = positions.shape[-2]
+    delta = positions[..., :, None, :] - positions[..., None, :, :]
     diagonal = torch.eye(n, dtype=torch.bool, device=positions.device)[:, :, None]
     safe_delta = torch.where(diagonal, torch.ones_like(delta), delta)
     distance = torch.linalg.vector_norm(safe_delta, dim=-1)
@@ -203,15 +207,15 @@ def smooth_atomic_tensions(
 
     tension = tables.base.clone()
     tension = tension + is_h * (cot @ tables.hydrogen_coefficient)
-    tension = tension + is_o * torch.sum(cot * tables.oxygen_coefficient, dim=1)
-    tension = tension + is_s * torch.sum(cot * tables.sulfur_coefficient, dim=1)
+    tension = tension + is_o * torch.sum(cot * tables.oxygen_coefficient, dim=-1)
+    tension = tension + is_s * torch.sum(cot * tables.sulfur_coefficient, dim=-1)
 
     carbon_columns = is_c[None, :] * not_self
     r0, w = tables.constants["cc1"]
-    cc1 = torch.sum(carbon_columns * cutoff_switch(distance, constant(r0), constant(w)), dim=1)
+    cc1 = torch.sum(carbon_columns * cutoff_switch(distance, constant(r0), constant(w)), dim=-1)
     r0, w = tables.constants["cc2"]
-    cc2 = torch.sum(carbon_columns * cutoff_switch(distance, constant(r0), constant(w)), dim=1)
-    cn = torch.sum(cot * is_n[None, :], dim=1)
+    cc2 = torch.sum(carbon_columns * cutoff_switch(distance, constant(r0), constant(w)), dim=-1)
+    cn = torch.sum(cot * is_n[None, :], dim=-1)
     tension = tension + is_c * (
         cc1 * tables.sigma[101] + cc2 * tables.sigma[102] + cn * cn * tables.sigma[110]
     )
@@ -224,13 +228,13 @@ def smooth_atomic_tensions(
         tables.environment_reference,
         constant(tables.constants["environment_width"]),
     )
-    total = torch.sum(environment, dim=1)
-    oxygen_total = torch.sum(environment * is_o[None, :], dim=1)
-    carbon_environment = total[None, :] - environment.T
-    rtkk = torch.sum(cot * is_c[None, :] * carbon_environment**2, dim=1)
-    carbonyl = torch.sum(cot * is_c[None, :] * oxygen_total[None, :], dim=1)
+    total = torch.sum(environment, dim=-1)
+    oxygen_total = torch.sum(environment * is_o[None, :], dim=-1)
+    carbon_environment = total[..., None, :] - environment.transpose(-2, -1)
+    rtkk = torch.sum(cot * is_c[None, :] * carbon_environment**2, dim=-1)
+    carbonyl = torch.sum(cot * is_c[None, :] * oxygen_total[..., None, :], dim=-1)
     r0, w = tables.constants["triple"]
-    triple = torch.sum(carbon_columns * cutoff_switch(distance, constant(r0), constant(w)), dim=1)
+    triple = torch.sum(carbon_columns * cutoff_switch(distance, constant(r0), constant(w)), dim=-1)
     with torch.no_grad():
         positive = rtkk > 0.0
     # Exact-zero branch as in the legacy kernel: x**1.3 has an undefined
@@ -432,6 +436,48 @@ class TorchSmoothSMDCDS:
 
     def energy_torch(self, positions_angstrom: torch.Tensor) -> torch.Tensor:
         return self.evaluate_torch(positions_angstrom).energy_eV
+
+    def energy_torch_batch(self, positions_angstrom: torch.Tensor) -> torch.Tensor:
+        """Energies (eV) of a batch ``(B, N, 3)`` of this molecule's geometries.
+
+        Same scalar as :meth:`energy_torch` for every member: areas use the
+        union neighbour table (exact), tensions reduce over the last axis.
+        """
+
+        if not isinstance(positions_angstrom, torch.Tensor):
+            raise TypeError("Smooth SMD CDS positions must be a Torch tensor.")
+        if positions_angstrom.dtype != self._dtype:
+            raise TypeError(
+                "Smooth SMD CDS positions must match the configured dtype "
+                f"{self._dtype}; received {positions_angstrom.dtype}."
+            )
+        if positions_angstrom.device != self._device:
+            raise ValueError(
+                f"Positions are on {positions_angstrom.device}, expected {self._device}."
+            )
+        if positions_angstrom.ndim != 3 or positions_angstrom.shape[1:] != (
+            len(self._symbols),
+            3,
+        ):
+            raise ValueError(
+                "Smooth SMD CDS batch positions must have shape "
+                f"(B, {len(self._symbols)}, 3)."
+            )
+        if not bool(torch.isfinite(positions_angstrom).all()):
+            raise ValueError("Smooth SMD CDS positions must be finite.")
+        legacy_positions = positions_angstrom * _COORDINATE_SCALE
+        areas = smooth_sasa_areas_torch(
+            legacy_positions,
+            self._radii,
+            self._config.surface,
+            grid_tensors=self._grid_tensors,
+        ).areas_angstrom2
+        tensions = smooth_atomic_tensions(legacy_positions, self._tables)
+        energy_kcal = torch.sum(areas * (tensions + self._cssigma), dim=-1) * 0.001
+        energy_ev = energy_kcal / _LEGACY_HARTREE_TO_KCAL_MOL * _HARTREE_TO_EV
+        if not bool(torch.isfinite(energy_ev).all()):
+            raise RuntimeError("Smooth SMD CDS produced a non-finite energy.")
+        return energy_ev
 
 
 __all__ = [

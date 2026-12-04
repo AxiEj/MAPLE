@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import hashlib
+import warnings
 from pathlib import Path
 from typing import TypeGuard
 
@@ -14,6 +15,7 @@ from maple.function.calculator.calculator_base import (
     EV2HARTREE,
     CalcABC,
     ResultComposition,
+    _convert_energy_force_units,
 )
 from maple.function.calculator.extra_correction.implicit.route2_domain import (
     validate_route2_domain,
@@ -432,6 +434,64 @@ class PureMACEPolarTorchCalculator(CalcABC):
             self._hessian_cache_key = None
             self._hessian_evaluation = None
 
+    @property
+    def native_batch(self) -> bool:
+        """Whether the PES evaluates several structures in one graph (V5)."""
+        return bool(getattr(self._pes, "native_batch", False))
+
+    def _calculate_batch(self, atoms_list, properties):
+        """Batched energy/forces for ``CalcABC.calculate_batch`` (Hartree units).
+
+        Uses the PES's native batch (V5: one graph for all members; a single
+        structure keeps the single-evaluation path) and returns
+        ``NotImplemented`` otherwise, so the caller evaluates members one by
+        one.  A batch rejected by a physical/numerical gate (``RuntimeError``
+        or ``ValueError`` other than out-of-memory) is also handed back, with a
+        ``RuntimeWarning``, so the members are re-evaluated singly and each
+        failure is reported for its own structure exactly as a single
+        evaluation reports it.  Memory errors propagate: the caller halves
+        the batch.
+        """
+        if not self.native_batch:
+            return NotImplemented
+        keys = [self._validate_atoms(atoms) for atoms in atoms_list]
+        if len(atoms_list) == 1:
+            # One structure keeps the exact single-evaluation kernels.
+            evaluations = [self._pes.evaluate_forces(atoms_list[0])]
+        else:
+            try:
+                evaluations = self._pes.evaluate_forces_batch(list(atoms_list))
+            except NotImplementedError:
+                return NotImplemented
+            except (RuntimeError, ValueError) as error:
+                from .._batch import _oom
+
+                if _oom(error):
+                    raise
+                warnings.warn(
+                    f"V5 batch of {len(atoms_list)} structures failed ({error}); "
+                    "evaluating its members one by one.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return NotImplemented
+        results = {name: [] for name in ("energy", "free_energy", "forces")}
+        for atoms, key, evaluation in zip(atoms_list, keys, evaluations):
+            self._validate_force_evaluation(evaluation, atoms, key)
+            if self._validate_atoms(atoms) != key:
+                raise RuntimeError(
+                    "pure Torch model input or configuration changed during evaluation."
+                )
+            energy, forces = _convert_energy_force_units(
+                evaluation.energy_eV,
+                np.array(evaluation.forces_eV_per_A, dtype=float, copy=True),
+                source_unit="eV",
+            )
+            results["energy"].append(float(energy))
+            results["free_energy"].append(float(energy))
+            results["forces"].append(forces)
+        return {name: results[name] for name in properties}
+
     def _validate_force_evaluation(self, evaluation, atoms, cache_key) -> None:
         """Shared identity boundary for first-order and composed HVP results."""
         if not isinstance(evaluation, AnalyticForceEvaluation):
@@ -472,8 +532,15 @@ class PureMACEPolarTorchCalculator(CalcABC):
         ):
             return self._hessian_evaluation
         evaluation = self._pes.evaluate_hessian(atoms)
-        if getattr(evaluation, "derivative_method", None) != "torch-autograd":
-            raise RuntimeError("pure Torch PES returned a non-analytic Hessian result.")
+        # The force-difference Hessian is V5's memory fallback; its record
+        # states the method, step and raw antisymmetry.
+        if getattr(evaluation, "derivative_method", None) not in (
+            "torch-autograd",
+            "central-difference-of-autograd-forces",
+        ):
+            raise RuntimeError(
+                "pure Torch PES returned an unsupported Hessian derivative method."
+            )
         hessian = np.asarray(getattr(evaluation, "hessian_eV_per_A2"), dtype=float)
         if hessian.shape != (3 * len(atoms), 3 * len(atoms)) or not np.all(
             np.isfinite(hessian)

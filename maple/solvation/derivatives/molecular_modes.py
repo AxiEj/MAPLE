@@ -246,7 +246,7 @@ def hessian_numerical_diagnostics(evaluation) -> dict[str, object]:
     from .scalar_finite_difference import RichardsonScalarHessianEvaluation
 
     if isinstance(evaluation, AnalyticHessianEvaluation):
-        return {
+        record = {
             "evaluation_sha256": evaluation.evaluation_sha256,
             "derivative_policy_sha256": evaluation.derivative_policy_sha256,
             "derivative_method": evaluation.derivative_method,
@@ -267,6 +267,13 @@ def hessian_numerical_diagnostics(evaluation) -> dict[str, object]:
             "configuration_sha256": evaluation.configuration_sha256,
             "geometry_sha256": evaluation.geometry_sha256,
         }
+        if evaluation.derivative_method != "torch-autograd":
+            for key in (
+                "finite_difference_step_angstrom",
+                "normalizer_kink_column_count",
+            ):
+                record[key] = evaluation.diagnostics[key]
+        return record
     if not isinstance(evaluation, RichardsonScalarHessianEvaluation):
         raise TypeError(
             "evaluation must be RichardsonScalarHessianEvaluation or "
@@ -302,6 +309,22 @@ def hessian_numerical_diagnostics(evaluation) -> dict[str, object]:
 def hessian_numerical_summary(evaluation) -> str:
     """Compact log projection; complete ordered diagnostics remain available."""
     record = hessian_numerical_diagnostics(evaluation)
+    if record["derivative_method"] == "central-difference-of-autograd-forces":
+        return (
+            f"Hessian evaluation SHA256: {record['evaluation_sha256']}\n"
+            f"Identity: provider={record['provider_id'] or 'unavailable'}; "
+            f"profile={record['profile_id'] or 'unavailable'}; "
+            f"scalar={record['scalar_contract_id']}; dtype={record['dtype']}\n"
+            "Derivative method: central differences of analytic forces "
+            "(analytic Hessian did not fit in memory); step "
+            f"{record['finite_difference_step_angstrom']:.6g} A; device: "
+            f"{record['derivative_device']}; eigensolver: "
+            f"{record['eigensolver_device']} ({record['eigensolver_library']})\n"
+            "Numerical uncertainty: no error estimate; raw antisymmetry: "
+            f"{record['maximum_raw_antisymmetry_eV_per_A2']:.8e} eV/A^2; "
+            "columns crossing a ddPCM f=1 kink: "
+            f"{record['normalizer_kink_column_count']}"
+        )
     if record["derivative_method"] == "torch-autograd":
         return (
             f"Hessian evaluation SHA256: {record['evaluation_sha256']}\n"

@@ -84,16 +84,20 @@ def _neighbour_table(
 
     The selection is discrete but exact: excluded atoms contribute ``h = 1`` to
     every grid point of the sphere, so changing the set at the cutoff does not
-    change the area or any of its derivatives.
+    change the area or any of its derivatives.  For a batch of geometries
+    ``(B, N, 3)`` the table is the union over members, which is exact for the
+    same reason.
     """
 
     with torch.no_grad():
-        n = positions.shape[0]
+        n = positions.shape[-2]
         distance = torch.cdist(positions, positions)
         cutoff = radii[:, None] + radii[None, :] + 0.5 * width
         mask = (distance < cutoff) & ~torch.eye(
             n, dtype=torch.bool, device=positions.device
         )
+        if mask.ndim == 3:
+            mask = mask.any(dim=0)
         counts = mask.sum(dim=1)
         width_k = int(counts.max().item()) if n > 1 else 0
         if width_k == 0:
@@ -130,17 +134,19 @@ def smooth_sasa_areas_torch(
 ) -> SmoothSASAResult:
     """Return per-atom smooth accessible areas in Angstrom**2.
 
-    ``grid_tensors`` may pass the rule from ``lebedev_tensors`` once per
-    component; it must match ``config``, the input dtype and device.
+    ``positions_angstrom`` is ``(N, 3)`` or a batch ``(B, N, 3)`` of one
+    molecule's geometries (areas ``(N,)`` or ``(B, N)``).  ``grid_tensors`` may
+    pass the rule from ``lebedev_tensors`` once per component; it must match
+    ``config``, the input dtype and device.
     """
 
     if not isinstance(positions_angstrom, torch.Tensor) or not isinstance(
         radii_angstrom, torch.Tensor
     ):
         raise TypeError("positions and radii must be Torch tensors.")
-    if positions_angstrom.ndim != 2 or positions_angstrom.shape[1] != 3:
-        raise ValueError("positions must have shape (N, 3).")
-    n = positions_angstrom.shape[0]
+    if positions_angstrom.ndim not in (2, 3) or positions_angstrom.shape[-1] != 3:
+        raise ValueError("positions must have shape (N, 3) or (B, N, 3).")
+    n = positions_angstrom.shape[-2]
     if n < 1 or radii_angstrom.shape != (n,):
         raise ValueError("radii must have shape (N,) for a nonempty molecule.")
     dtype = positions_angstrom.dtype
@@ -173,17 +179,17 @@ def smooth_sasa_areas_torch(
     index, valid, neighbour_count = _neighbour_table(
         positions_angstrom.detach(), radii_angstrom.detach(), width
     )
-    # Grid points on each sphere: (N, P, 3).
+    # Grid points on each sphere: ([B,] N, P, 3).
     points = (
-        positions_angstrom[:, None, :]
+        positions_angstrom[..., :, None, :]
         + radii_angstrom[:, None, None] * directions[None, :, :]
     )
     if neighbour_count == 0:
         exposure = torch.ones_like(points[..., 0])
     else:
-        neighbour_positions = positions_angstrom[index]  # (N, K, 3)
+        neighbour_positions = positions_angstrom[..., index, :]  # ([B,] N, K, 3)
         neighbour_radii = radii_angstrom[index]  # (N, K)
-        delta = points[:, :, None, :] - neighbour_positions[:, None, :, :]
+        delta = points[..., :, :, None, :] - neighbour_positions[..., :, None, :, :]
         squared = torch.sum(delta * delta, dim=-1)
         # A grid point cannot coincide with a neighbour centre unless
         # R_k = |r_k - r_j|, where h is already 0 with zero derivatives; the

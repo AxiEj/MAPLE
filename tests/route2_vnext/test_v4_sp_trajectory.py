@@ -627,3 +627,46 @@ def test_dispatcher_single_v4_keeps_compatible_verbose_force_fields(
         "raw_cartesian_total_pes_force"
     )
     assert calculator.requested_properties == [("forces",)]
+
+
+class _NativeBatchFrameCalculator(_CanonicalFrameCalculator):
+    """Same scalar, evaluated for all frames at once (as V5 does natively)."""
+
+    native_batch = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.batch_calls = 0
+
+    def _calculate_batch(self, atoms_list, properties):
+        self.batch_calls += 1
+        x = np.array([float(atoms.positions[0, 0]) for atoms in atoms_list])
+        output = {"energy": list((x * x + 1.0) * EV2HARTREE)}
+        output["free_energy"] = output["energy"]
+        output["forces"] = [
+            np.array([[-2.0 * value, 0.0, 0.0]]) * EV2HARTREE for value in x
+        ]
+        return {name: output[name] for name in properties}
+
+
+def test_native_batch_frames_are_evaluated_together(direct_v4, tmp_path):
+    calculator = _NativeBatchFrameCalculator()
+    frames = [_frame(x, calculator) for x in (0.0, 0.5, 0.0)]
+    batched = SinglePoint(
+        str(tmp_path / "batched.out"),
+        frames,
+        {"sp": {"mode": "trajectory", "verbose": 1}},
+    ).run()
+    sequential_calculator = _CanonicalFrameCalculator()
+    sequential = SinglePoint(
+        str(tmp_path / "sequential.out"),
+        [_frame(x, sequential_calculator) for x in (0.0, 0.5, 0.0)],
+        {"sp": {"mode": "trajectory", "verbose": 1}},
+    ).run()
+
+    assert calculator.batch_calls == 1
+    assert calculator.calculate_calls == 0
+    assert isinstance(batched, SPBatchResult)
+    assert [frame.to_record() for frame in batched.frames] == [
+        frame.to_record() for frame in sequential.frames
+    ]

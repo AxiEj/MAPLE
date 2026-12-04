@@ -390,3 +390,18 @@ def test_post_translation_hvp_exception_restores_and_preserves_structured_state(
         status["geometry"][0]["positions_angstrom"],
         authoritative.positions_angstrom,
     )
+
+
+def test_v4_dimer_run_publishes_results_for_ts_dispatch(monkeypatch, tmp_path):
+    atoms = _water()
+    job = object.__new__(Dimer)
+    job.atoms = atoms
+    status = {"converged": True, "iterations": 3}
+    monkeypatch.setattr(
+        "maple.function.dispatcher.pure_nonmd_status.is_pure_torch_v4",
+        lambda atoms: True,
+    )
+    monkeypatch.setattr(job, "_run_v4", lambda: status)
+
+    assert job.run() is status
+    assert job.results == {"atoms": atoms, "converged": True, "iterations": 3}

@@ -1003,7 +1003,14 @@ class Dimer(JobABC):
         """
         from ...pure_nonmd_status import is_pure_torch_v4
         if is_pure_torch_v4(self.atoms):
-            return self._run_v4()
+            status = self._run_v4()
+            # TS.run reads ``results`` for every method (mainline contract).
+            self.results = {
+                'atoms': self.atoms,
+                'converged': bool(status['converged']),
+                'iterations': int(status['iterations']),
+            }
+            return status
 
         import torch
 

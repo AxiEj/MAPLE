@@ -18,21 +18,25 @@ class Optimization(JobABC):
             method = str(self.commandcontrol.get('method') or 'lbfgs').lower()
             if isinstance(self.atoms, (list, Molecules)):
                 return self._run_batch(method)
-            if method == 'lbfgs':
-                from .algorithm import LBFGS
-                job = LBFGS(self.atoms, output=self.output, paras=self.commandcontrol)
-            elif method == 'rfo':
-                from .algorithm import RFO
-                job = RFO(self.atoms, output=self.output, paras=self.commandcontrol)
-            elif method in ('sd', 'sdcg', 'cg'):
-                from .algorithm import SDCG
-                job = SDCG(self.atoms, output=self.output, paras=self.commandcontrol)
-            else:
-                raise NotImplementedError(f"Unknown opt method: {method!r}. "
-                                          "Supported: lbfgs, rfo, sd, sdcg, cg.")
-            result = job.run()
-            self.results = job.results
-            return result
+            return self._run_single(method)
+
+    def _run_single(self, method):
+        """One structure; no timer of its own (members of a batch reuse it)."""
+        if method == 'lbfgs':
+            from .algorithm import LBFGS
+            job = LBFGS(self.atoms, output=self.output, paras=self.commandcontrol)
+        elif method == 'rfo':
+            from .algorithm import RFO
+            job = RFO(self.atoms, output=self.output, paras=self.commandcontrol)
+        elif method in ('sd', 'sdcg', 'cg'):
+            from .algorithm import SDCG
+            job = SDCG(self.atoms, output=self.output, paras=self.commandcontrol)
+        else:
+            raise NotImplementedError(f"Unknown opt method: {method!r}. "
+                                      "Supported: lbfgs, rfo, sd, sdcg, cg.")
+        result = job.run()
+        self.results = job.results
+        return result
 
     def _run_batch(self, method):
         from .algorithm.LBFGS import LBFGSParams
@@ -57,7 +61,8 @@ class Optimization(JobABC):
         self.results = batch_results(mols.multiatoms)
         for i, (atoms, output) in enumerate(zip(mols.multiatoms, outputs)):
             job = Optimization(params=self.commandcontrol, output=output, atoms=atoms)
-            result.append(job.run())
+            # job.run() would start the "Optimization" timer a second time.
+            result.append(job._run_single(method))
             for name in ('energy', 'forces', 'iterations', 'converged'):
                 self.results[name][i] = job.results[name]
             self.log_info([f'Member {i + 1}: {method.upper()} '

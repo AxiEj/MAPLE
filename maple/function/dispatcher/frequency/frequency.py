@@ -14,7 +14,7 @@ from dataclasses import dataclass, fields
 from typing import Tuple, Optional, Dict, Tuple as Tup, Literal
 from ase import Atoms
 from ..jobABC import JobABC
-from maple.function.calculator._batch import calculate_batch, hessian_single
+from maple.function.calculator._batch import calculate_batch, hessian_single, numerical_hessian
 from maple.function.utility import Molecules
 
 from maple.function.timer import timer
@@ -40,6 +40,16 @@ AMU = 1.66053906660e-27            # Atomic mass unit (kg)
 ANG2_TO_M2 = 1e-20                 # Å² -> m² conversion factor
 # Grimme (2012), doi:10.1002/chem.201200497: B_av = 10⁻⁴⁴ kg·m².
 GRIMME_BAV_AMU_A2 = 1e-44 / (AMU * ANG2_TO_M2)
+HARTREE_J = 4.3597447222071e-18    # Hartree energy (J), CODATA 2018
+# Eigenvalue of a Hessian in Ha/Å² mass-weighted with amu -> wavenumber:
+# nu = sqrt(lambda * Eh / (amu * Å²)) / (2 pi c) = sqrt(lambda) * 2720.2286 cm⁻¹.
+# The former literal 2721.1383 equals 100 x (eV per Hartree) and overstated
+# every frequency by 3.3e-4.
+HA_AMU_A2_TO_CM1 = float(
+    np.sqrt(HARTREE_J / (AMU * ANG2_TO_M2)) / (2.0 * np.pi * C / CM_TO_M)
+)
+# Default central-difference step (Å) of MAPLE numerical Hessians (_batch.numerical_hessian).
+DEFAULT_FD_STEP = 0.002
 
 # ======================================================================
 # Unit conversions (kJ <-> kcal / Hartree)
@@ -102,6 +112,36 @@ def _update_dataclass_from_dict(dc_obj, d: Dict):
             setattr(dc_obj, fld_names[k_low], v)
     return dc_obj
 
+def fd_step_hessian(calc, atoms, step: float, batch_size: Optional[int] = None) -> np.ndarray:
+    """Central-difference Hessian (Ha/Å²) with a user step in Å.
+
+    Only for calculators in numerical Hessian mode: an analytic Hessian has no
+    step, so the request would otherwise be silently ignored.
+    """
+    _require_numerical_hessian(calc)
+    return numerical_hessian(calc, atoms, delta=step, batch_size=batch_size)
+
+
+def _require_numerical_hessian(calc) -> None:
+    if getattr(calc, "hessian", None) != "numerical":
+        raise ValueError(
+            "#freq(fd_step=...) requires a numerical (finite-difference) Hessian; "
+            "add hessian=numerical to #model=...(...)."
+        )
+
+
+def _hessian_description(calc, fd_step: Optional[float]) -> str:
+    if getattr(calc, "hessian", None) == "analytic":
+        text = "analytic (double autograd)"
+        fallbacks = int(getattr(calc, "hessian_fallbacks", 0) or 0)
+        if fallbacks:
+            text += (f"; {fallbacks} Hessian(s) in this job ran out of memory and used "
+                     f"central differences (step {DEFAULT_FD_STEP:g} Angstrom)")
+        return text
+    step = DEFAULT_FD_STEP if fd_step is None else fd_step
+    return f"central differences of forces, step {step:g} Angstrom"
+
+
 @dataclass
 class FrequencyParams:
     """User-facing knobs to steer a frequency job. Keep this sane by default."""
@@ -113,6 +153,9 @@ class FrequencyParams:
     pressure_kpa: float = 101.325
     device: str = "cpu"
     batch_size: Optional[int] = None
+    # Central-difference step (Angstrom) for numerical Hessians; None keeps the
+    # MAPLE default DEFAULT_FD_STEP. Rejected for analytic Hessians.
+    fd_step: Optional[float] = None
 
 @dataclass
 class PrintParams:
@@ -234,6 +277,7 @@ class FrequencyBase(JobABC):
         # User/print-surface injection points (set by FrequencyDriver)
         self.verbosity: int = 1
         self.treat_imag_as_real: bool = False
+        self.fd_step: Optional[float] = None
         self._print = PrintParams()
 
     # ---------------------- main workflow ----------------------
@@ -326,7 +370,11 @@ class FrequencyBase(JobABC):
             calc = self.atoms.calc
             if calc is None or not hasattr(calc, "get_hessian"):
                 raise RuntimeError("Atom calculator must implement get_hessian method")
-            hessian = hessian_single(calc, self.atoms, self.batch_size)
+            if self.fd_step is None:
+                hessian = hessian_single(calc, self.atoms, self.batch_size)
+            else:
+                hessian = fd_step_hessian(calc, self.atoms, self.fd_step, self.batch_size)
+                self.log_info([f"Numerical Hessian central-difference step: {self.fd_step:g} Angstrom\n"])
 
         # Convert to numpy array defensively.
         if _TORCH_OK and isinstance(hessian, torch.Tensor):
@@ -401,21 +449,20 @@ class FrequencyBase(JobABC):
 
         # Step 4: Convert eigenvalues to frequencies (cm⁻¹)
         # CRITICAL: Conversion factor for Ha/Angstrom² + amu units
-        # Formula: ν = sqrt(E_h/(amu·Å²)) / (2πc) × 10^8
+        # Formula: ν = sqrt(E_h/(amu·Å²)) / (2πc)
         #
         # Derivation:
         #   sqrt(Hartree / (amu * Angstrom²))
-        #   = sqrt(4.3597e-18 J / (1.6605e-27 kg * 1e-20 m²))
-        #   = sqrt(2.625e29) s⁻¹
-        #   = 5.124e14 s⁻¹
-        #   Divide by 2πc (in cm/s) and multiply by 10^8:
-        #   = 5.124e14 / (2π * 2.998e10) * 1e8
-        #   = 2721.1383 cm⁻¹
+        #   = sqrt(4.3597447e-18 J / (1.66053907e-27 kg * 1e-20 m²))
+        #   = 5.1239e14 s⁻¹
+        #   Divide by 2πc with c in cm/s (2.99792458e10):
+        #   = 2720.2286 cm⁻¹ (HA_AMU_A2_TO_CM1; the former literal 2721.1383
+        #     was 100 x eV/Hartree, not this conversion)
         #
         # NOTE: This is different from ORCA's 5140.4867 because:
         #       - ORCA uses Ha/Bohr² (not Angstrom²)
         #       - ORCA uses electron mass (not amu)
-        conversion = 2721.1383  # Ha/Angstrom² + amu -> cm⁻¹
+        conversion = HA_AMU_A2_TO_CM1  # Ha/Angstrom² + amu -> cm⁻¹
 
         freqs_cm1 = np.sign(evals) * np.sqrt(np.abs(evals)) * conversion
 
@@ -491,7 +538,7 @@ class FrequencyBase(JobABC):
 
         # This conversion is only valid for mass-weighted systems
         # Using it here gives incorrect results - use MW method instead!
-        conversion = 2721.1383  # Ha/Angstrom² -> cm⁻¹ (assumes unit mass)
+        conversion = HA_AMU_A2_TO_CM1  # Ha/Angstrom² -> cm⁻¹ (assumes unit mass)
         freqs_cm1 = np.sign(evals) * np.sqrt(np.abs(evals)) * conversion
 
         modes_cart = evecs.T
@@ -791,8 +838,22 @@ class FrequencyBase(JobABC):
         
         # 1. Frequencies
         self._write_frequencies(freqs)
-        
+
         # 2. Thermodynamics
+        calc = getattr(self.atoms, "calc", None)
+        correction = getattr(calc, "additive_correction", None)
+        if correction is not None:
+            solvent = getattr(correction, "solvent", "?")
+            self.log_info([
+                "-" * 60 + "\n",
+                f"SOLVATED SURFACE (gas model + AnySolv, {solvent})\n",
+                "-" * 60 + "\n",
+                f"Hessian: {_hessian_description(calc, self.fd_step)} of gas model + AnySolv.\n",
+                "Thermal terms below are RRHO/qRRHO on this solution-phase surface with\n",
+                "ideal-gas translation and rotation (G = E + Gcorr; pressure as printed,\n",
+                "no 1 atm -> 1 M standard-state correction).\n",
+                "Experimental combination; no Gibbs free-energy accuracy claim.\n\n",
+            ])
         self._write_thermochemistry(thermo)
         
         # 3. Normal modes (with zeros masked)
@@ -1206,6 +1267,14 @@ class Frequency:
             raise ValueError("pressure_kpa must be > 0 kPa")
         if str(self.params.method).lower() not in ("mw", "nonmw", "both"):
             raise ValueError('method must be one of: "mw", "nonmw", "both"')
+        if self.params.fd_step is not None:
+            try:
+                step = float(self.params.fd_step)
+            except (TypeError, ValueError):
+                raise ValueError("fd_step must be a number in Angstrom") from None
+            if not np.isfinite(step) or not 1e-4 <= step <= 0.05:
+                raise ValueError("fd_step must be between 1e-4 and 0.05 Angstrom")
+            self.params.fd_step = step
 
      
   
@@ -1231,6 +1300,7 @@ class Frequency:
             job = MWFrequency(**common_kwargs)
         job.verbosity = int(self.params.verbose)
         job.treat_imag_as_real = bool(self.params.treat_imag_as_real)
+        job.fd_step = self.params.fd_step
         # pass print-layer params if available
         if hasattr(self, "print_params"):
             job._print = self.print_params
@@ -1256,15 +1326,116 @@ class Frequency:
             for i, atoms in enumerate(atoms_list):
                 groups.setdefault(id(atoms.calc), []).append(i)
             self.results = [None] * len(atoms_list)
+            energies = [None] * len(atoms_list)
+            step, batch_size = self.params.fd_step, self.params.batch_size
             with open(self.output, 'a') as file:
                 for indices in groups.values():
                     members = [atoms_list[i] for i in indices]
-                    result = calculate_batch(members[0].calc, members, ['hessian'], self.params.batch_size)
-                    for i, hessian in zip(indices, result['hessian']):
+                    calc = members[0].calc
+                    if step is None:
+                        result = calculate_batch(calc, members, ['energy', 'hessian'], batch_size)
+                        hessians = result['hessian']
+                    else:
+                        _require_numerical_hessian(calc)  # before any model evaluation
+                        result = calculate_batch(calc, members, ['energy'], batch_size)
+                        hessians = [fd_step_hessian(calc, atoms, step, batch_size) for atoms in members]
+                    for i, energy, hessian in zip(indices, result['energy'], hessians):
+                        energies[i] = float(energy)
                         self.results[i] = self._run_single(atoms_list[i], outputs[i], hessian)
                         file.write(f'Member {i + 1}: frequency analysis completed; output: {outputs[i]}\n')
                         file.flush()
                 file.write(f'Frequency analysis completed for {len(atoms_list)} members.\n')
+            self.member_summary = self._write_member_summary(energies, outputs)
+
+    def _write_member_summary(self, energies: list, outputs: list) -> list:
+        """Append a G = E + Gcorr table to the main output and write {base}_summary.csv.
+
+        E is the calculator energy at each member geometry (including a bound
+        solvation correction such as AnySolv); Gcorr is the member's
+        thermochemical correction (mass-weighted analysis for method=both).
+        Boltzmann weights run over the members of this job only, and relative
+        values are given only when all members share formula, charge and
+        multiplicity. method=nonmw has no physical Gcorr, so G columns are n/a.
+        """
+        import csv
+        from pathlib import Path
+        from maple.function.calculator._inputs import _state
+        from ..md.logger import _backup_file
+
+        atoms_list = self.atoms.multiatoms if isinstance(self.atoms, Molecules) else self.atoms
+        identities = {(tuple(sorted(atoms.numbers)), _state(atoms)) for atoms in atoms_list}
+        comparable = len(identities) == 1
+        have_g = str(self.params.method).lower() != 'nonmw'
+        rows = []
+        for index, (energy, result, output) in enumerate(zip(energies, self.results, outputs), start=1):
+            analysis = result.get('mw', result)
+            freqs = np.asarray(analysis['freqs_cm1'], dtype=float)
+            real = freqs[freqs > 5.0]
+            gcorr = analysis['thermo'].g_correction_kjmol / HARTREE_TO_KJ_PER_MOL if have_g else None
+            rows.append({
+                'member': index, 'energy': energy, 'gcorr': gcorr,
+                'G': energy + gcorr if have_g else None,
+                'dE': None, 'dG': None, 'wE': None, 'wG': None,
+                'n_imag': int(np.sum(freqs < -5.0)),
+                'lowest': float(real.min()) if real.size else float('nan'),
+                'output': output,
+            })
+        temperature = float(self.params.temperature)
+        rt_kcal = R_GAS * temperature / 4184.0
+        relative = [('energy', 'dE', 'wE')] + ([('G', 'dG', 'wG')] if have_g else [])
+        for key, delta_key, weight_key in (relative if comparable else []):
+            reference = min(row[key] for row in rows)
+            for row in rows:
+                row[delta_key] = (row[key] - reference) * HARTREE_TO_KCAL_PER_MOL
+            factors = np.exp(-np.array([row[delta_key] for row in rows]) / rt_kcal)
+            for row, factor in zip(rows, factors / factors.sum()):
+                row[weight_key] = 100.0 * float(factor)
+
+        def cell(value, spec):
+            return 'n/a' if value is None else format(value, spec)
+
+        lines = [
+            '\n' + '=' * 100 + '\n',
+            f'CONFORMER SUMMARY  (T = {temperature:.2f} K; G = E + Gcorr; '
+            'Boltzmann weights over the members of this run)\n',
+            'E is the calculator energy at each geometry, including any bound '
+            'implicit-solvent correction.\n',
+        ]
+        if not comparable:
+            lines.append('Members differ in formula, charge or multiplicity: '
+                         'relative energies and weights are not given.\n')
+        if not have_g:
+            lines.append('method=nonmw frequencies are not mass-weighted: Gcorr and G are not given.\n')
+        lines += [
+            '=' * 100 + '\n',
+            f"{'Member':>6} {'E (Eh)':>18} {'Gcorr (Eh)':>12} {'G (Eh)':>18} "
+            f"{'dE kcal':>8} {'dG kcal':>8} {'wE %':>7} {'wG %':>7} {'Nimag':>5} "
+            f"{'low cm-1':>9}\n",
+        ]
+        for row in rows:
+            lines.append(
+                f"{row['member']:>6d} {row['energy']:>18.10f} {cell(row['gcorr'], '12.6f'):>12} "
+                f"{cell(row['G'], '18.10f'):>18} {cell(row['dE'], '8.3f'):>8} "
+                f"{cell(row['dG'], '8.3f'):>8} {cell(row['wE'], '7.2f'):>7} "
+                f"{cell(row['wG'], '7.2f'):>7} {row['n_imag']:>5d} {row['lowest']:>9.2f}\n"
+            )
+        csv_path = Path(os.path.splitext(self.output)[0] + '_summary.csv')
+        _backup_file(csv_path)
+        fields = {
+            'member': 'member', 'energy': 'E_hartree', 'gcorr': 'Gcorr_hartree',
+            'G': 'G_hartree', 'dE': 'dE_kcal_mol', 'dG': 'dG_kcal_mol',
+            'wE': 'wE_percent', 'wG': 'wG_percent', 'n_imag': 'n_imag',
+            'lowest': 'lowest_cm1', 'output': 'output',
+        }
+        with csv_path.open('w', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(fields.values()))
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({name: row[key] for key, name in fields.items()})
+        lines.append(f'Summary table written to {csv_path}\n')
+        with open(self.output, 'a') as handle:
+            handle.writelines(lines)
+        return rows
 
 # Public API
 __all__ = [

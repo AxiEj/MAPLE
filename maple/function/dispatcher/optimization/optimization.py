@@ -49,6 +49,7 @@ class Optimization(JobABC):
             )
             result = job.run(mols)
             self.results = job.results
+            self._write_combined_final_frames(mols.multiatoms)
             return result
         from .algorithm._common import member_outputs, batch_results
         outputs = member_outputs(self.output, mols.multiatoms, ('_opt', '_opt_traj'))
@@ -62,7 +63,38 @@ class Optimization(JobABC):
             self.log_info([f'Member {i + 1}: {method.upper()} '
                            f'{"converged" if job.results["converged"] else "NOT converged"} '
                            f'after {job.results["iterations"]} iterations.\n'])
+        self._write_combined_final_frames(mols.multiatoms)
         return result
+
+    def _write_combined_final_frames(self, atoms_list):
+        """Concatenate member final frames into {base}_opt.xyz in input order.
+
+        The file feeds a following multi-structure job directly
+        (XYZTRAJ <charge> <mult> {base}_opt.xyz). Member names follow
+        _common.member_outputs: {base}_{i:04d}_opt.xyz. PDB-template members
+        keep their per-member .pdb files only.
+        """
+        import os
+        from pathlib import Path
+        from ..md.logger import _backup_file
+
+        if any(atoms.info.get('pdb_template') for atoms in atoms_list):
+            self.log_info(['PDB-template members: final frames stay in the per-member '
+                           '_opt.pdb files; no combined XYZ file is written.\n'])
+            return
+        base = os.path.splitext(self.output)[0]
+        members = [Path(f'{base}_{i:04d}_opt.xyz') for i in range(1, len(atoms_list) + 1)]
+        missing = [str(path) for path in members if not path.is_file()]
+        if missing:
+            self.log_info([f'No combined final-frame file: member files missing ({", ".join(missing)}).\n'])
+            return
+        combined = Path(f'{base}_opt.xyz')
+        _backup_file(combined)
+        combined.write_text(''.join(path.read_text() for path in members))
+        unconverged = int(len(atoms_list) - sum(bool(x) for x in self.results['converged']))
+        note = (f' ({unconverged} member(s) did not converge; their last frames are included)'
+                if unconverged else '')
+        self.log_info([f'Final frames of all {len(atoms_list)} members written to {combined}{note}\n'])
 
 
 # Backward compatibility for the historical misspelling.

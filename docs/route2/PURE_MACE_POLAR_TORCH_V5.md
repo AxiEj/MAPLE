@@ -254,6 +254,38 @@ The tight-optimized paracetamol structure in the last row is a planar saddle
 started from a planar MMFF geometry cannot leave the symmetry plane. Displace
 along the imaginary mode and re-optimize before thermochemistry.
 
+### End-to-end workflows after the `enhance` merge
+
+Since the merge of `enhance` (2026-12-03) MAPLE calculators publish Hartree,
+Hartree/A and Hartree/A^2 (mainline convention); V5 evaluation records keep
+their eV names and values. One CLI job per row, RTX 4060 Laptop, CUDA FP32,
+water, default V5 profile, default convergence level; times include model
+loading (about 5 s).
+
+| Task | System | Outcome | Wall time |
+| --- | --- | --- | ---: |
+| SP, verbose | paracetamol (20) | E = -515.518 Hartree | 9 s |
+| OPT, LBFGS | paracetamol (20) | converged in 7 iterations | 9 s |
+| OPT, LBFGS | ibuprofen (33) | converged | 10 s |
+| FREQ, mw | both optimized minima | one soft mode each (-29 and -15 cm^-1), see below | 16 s, 31 s |
+| TS, P-RFO, recalc=1 | NH3 inversion from planar guess | one imaginary mode, -827 cm^-1 | 18 s + 9 s FREQ |
+| IRC, GS | from that TS | both directions reach the pyramidal minimum (energies equal to 0.003 kcal/mol); barrier 4.9 kcal/mol | 35 s |
+| SCAN, relaxed | water O-H, 3 steps | 4 of 4 points converged | 9 s |
+| MD, NVE | paracetamol, 200 x 0.5 fs | total-energy drift 0.05 kcal/mol (kinetic energy varies by 9.5 kcal/mol) | 61 s |
+
+The soft imaginary modes of the two minima come from the default (loose)
+convergence level on flat torsions, not from the Hessian: the paracetamol start
+is the planar MMFF conformer discussed above. Optimize with `#level=tight` and
+displace along the mode before thermochemistry. The NVE drift shows that the
+recorded (not rejected) FP32 topology cases leave forces consistent with the
+energy.
+
+The merged `MWFrequency` (mass-weight, then project rigid motions in
+mass-weighted space; CODATA factor 2720.2286 cm^-1) matches an independent
+reference implementation to 3e-12 cm^-1 on the FP64 ethanol Hessian. The
+previous order (project the Cartesian Hessian, then mass-weight) was off by up
+to 569 cm^-1 (19.5%) on the same Hessian.
+
 ## Performance
 
 RTX 4060 Laptop, FP32, water. Each row alternates V4 and V5 in one process;

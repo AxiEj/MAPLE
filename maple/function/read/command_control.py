@@ -271,7 +271,14 @@ class CommandControl:
                     raise ValueError(f"Multiple tasks defined: '{task}' and '{key}'.")
 
                 task = key
-                params.update(cls.DEFAULTS.get(key, {}))
+                # A task default must not overwrite an explicit global option
+                # merely because its header appeared earlier (notably device:
+                # the freq defaults carry device=cpu, which silently moved a
+                # '#device=cuda:0' + '#freq' job to the CPU).
+                params.update({
+                    name: value for name, value in cls.DEFAULTS.get(key, {}).items()
+                    if name not in seen_keys
+                })
                 log_lines.append(f"Task set to '{task}'\n")
 
                 inline_md_keys = set()

@@ -516,6 +516,17 @@ class UMACalculator(FAIRChemCalculator):
             raise ValueError(f"UMA requires integer atoms.info['{key}']; got {value!r}.")
         return int(numeric_value)
 
+    # _calculate_batch adds a bound additive correction itself (see _batch.py).
+    ADDITIVE_BATCH_COMPOSES = True
+    additive_correction = None
+    # Analytic Hessians that ran out of memory and used central differences.
+    hessian_fallbacks = 0
+
+    def bind_additive_correction(self, correction) -> None:
+        """Add an E/F/H correction (e.g. AnySolv) to every result of this calculator."""
+        self.additive_correction = correction
+        self.results = {}
+
     def get_hessian(self, atoms: Atoms, delta: float = 0.002) -> np.ndarray:
         """Cartesian Hessian of the UMA energy in Hartree/Å².
 
@@ -530,10 +541,20 @@ class UMACalculator(FAIRChemCalculator):
         if self.hessian != "analytic":
             raise ValueError(f"Unknown hessian mode: {self.hessian!r}")
         try:
-            return self._analytic_hessian(atoms)
+            hessian = self._analytic_hessian(atoms)
         except Exception as error:
             if not _oom(error):
                 raise
+        else:
+            correction = self.additive_correction
+            if correction is not None:
+                hessian = np.asarray(hessian, dtype=np.float64) + correction.evaluate_hessian(atoms)
+                for constraint in atoms.constraints:
+                    if isinstance(constraint, FixAtoms):
+                        for index in constraint.get_indices():
+                            hessian[3 * index:3 * index + 3] = 0.0
+                            hessian[:, 3 * index:3 * index + 3] = 0.0
+            return hessian
         # Out of memory in the forward pass or with a one-row block. Leaving the
         # handler first drops the traceback that pins the failed graph; central
         # differences then need only one batched force evaluation at a time.
@@ -544,6 +565,7 @@ class UMACalculator(FAIRChemCalculator):
             RuntimeWarning,
             stacklevel=2,
         )
+        self.hessian_fallbacks += 1  # reported in frequency output labels
         return numerical_hessian_from_atoms(self, atoms, delta)
 
     # ------------------------------------------------------------------
@@ -640,6 +662,13 @@ class UMACalculator(FAIRChemCalculator):
             energies[start:start + size] = chunk_energies
             forces[start:start + size] = chunk_forces
             start += size
+        if self.additive_correction is not None:
+            # Member by member: a batched correction pass gave <= 1.2x on an 8 GB
+            # GPU for 74 atoms and spilled VRAM at 8+ members.
+            for index, atoms in enumerate(atoms_list):
+                delta_e, delta_f = self.additive_correction.evaluate(atoms, need_forces=True)
+                energies[index] = float(energies[index]) + delta_e
+                forces[index] = np.asarray(forces[index], dtype=np.float64) + delta_f
         result = {}
         if "energy" in requested:
             result["energy"] = energies
@@ -944,6 +973,19 @@ class UMACalculator(FAIRChemCalculator):
                 self.results["energy"] += solvent_energy.item()
             if "free_energy" in self.results:
                 self.results["free_energy"] += solvent_energy.item()
+
+        if self.additive_correction is not None:
+            # Additive correction (E_gas + dE, F_gas + dF), summed in float64.
+            delta_e, delta_f = self.additive_correction.evaluate(
+                atoms, need_forces="forces" in self.results
+            )
+            for key in ("energy", "free_energy"):
+                if key in self.results:
+                    self.results[key] = float(self.results[key]) + delta_e
+            if "forces" in self.results:
+                self.results["forces"] = (
+                    np.asarray(self.results["forces"], dtype=np.float64) + delta_f
+                )
 
         # FAIR-Chem's check_state treats any atoms.info difference as a change.
         # The copy stored by super().calculate carries the added "spin"/"charge"

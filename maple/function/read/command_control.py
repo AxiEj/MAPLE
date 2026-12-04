@@ -206,6 +206,9 @@ class CommandControl:
         "write_shell",
         "shell_cutoff",
         "solvent_pdb",
+        # method=anysolv only: pinned AnySolv source checkout and MoE checkpoint.
+        "source_root",
+        "model_path",
         # Compatibility aliases / explicit rejections.
         "clash_cutoff",
         "write_cell",
@@ -572,25 +575,83 @@ class CommandControl:
         if method is not None:
             method = str(method).lower()
             solv_params["method"] = method
-            if method != "gbsa":
-                msg = "Implicit solvation method must be 'gbsa'."
+            if method not in {"gbsa", "anysolv"}:
+                msg = "Implicit solvation method must be 'gbsa' or 'anysolv'."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
+
+        anysolv_keys = sorted(key for key in ("source_root", "model_path") if key in solv_params)
+        if anysolv_keys and method != "anysolv":
+            msg = f"{', '.join(anysolv_keys)} is only valid with method=anysolv."
+            cls._log_error(output_path, msg)
+            raise ValueError(msg)
 
         if explicit is not None and implicit is not None:
             msg = "Use either explicit=<solvent> or implicit=<solvent>, not both."
             cls._log_error(output_path, msg)
             raise ValueError(msg)
 
+        explicit_only = {
+            "radius",
+            "padding",
+            "shape",
+            "box_size",
+            "density",
+            "density_scale",
+            "number",
+            "clash_method",
+            "tolerance",
+            "vdw_scale",
+            "vdw_fallback_radius",
+            "seed",
+            "randomize",
+            "write_shell",
+            "shell_cutoff",
+            "solvent_pdb",
+            "clash_cutoff",
+            "write_cell",
+        }
+
         if implicit is not None:
-            if method != "gbsa":
-                msg = "Implicit solvation requires method=gbsa."
+            if method not in {"gbsa", "anysolv"}:
+                msg = "Implicit solvation requires method=gbsa or method=anysolv."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
             if str(implicit).lower() in {"", "none"}:
                 msg = "Implicit solvation requires a real solvent name, not 'none'."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
+            if method == "anysolv":
+                # E/F/H = gas model + AnySolv correction (additive, float64). Forces and
+                # Hessians exist, so no task or verbose restriction applies here.
+                if solv_params.get("experimental") is not True:
+                    msg = (
+                        "AnySolv implicit solvation adds an unvalidated gas-model + "
+                        "AnySolv combination; add experimental=true in #solv(...) to "
+                        "request it explicitly."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if not str(solv_params.get("source_root") or "").strip():
+                    msg = (
+                        "method=anysolv requires source_root=<path to the pinned "
+                        "AnySolv source checkout>."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if "pbc" in params:
+                    msg = "AnySolv implicit solvation is non-periodic; remove #pbc."
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                conflicts = sorted(key for key in explicit_only if key in solv_params)
+                if conflicts:
+                    msg = (
+                        "Explicit-solvent options cannot be combined with implicit "
+                        f"AnySolv solvation: {', '.join(conflicts)}."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                return
             if solv_params.get("experimental") is not True:
                 msg = (
                     "Implicit GB-polar/QEq solvation is experimental and "
@@ -618,26 +679,6 @@ class CommandControl:
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
 
-            explicit_only = {
-                "radius",
-                "padding",
-                "shape",
-                "box_size",
-                "density",
-                "density_scale",
-                "number",
-                "clash_method",
-                "tolerance",
-                "vdw_scale",
-                "vdw_fallback_radius",
-                "seed",
-                "randomize",
-                "write_shell",
-                "shell_cutoff",
-                "solvent_pdb",
-                "clash_cutoff",
-                "write_cell",
-            }
             conflicts = sorted(key for key in explicit_only if key in solv_params)
             if conflicts:
                 msg = (
@@ -649,12 +690,15 @@ class CommandControl:
             return
 
         if method is not None:
-            msg = "method=gbsa requires implicit=<solvent>; omit method for explicit solvent."
+            msg = f"method={method} requires implicit=<solvent>; omit method for explicit solvent."
             cls._log_error(output_path, msg)
             raise ValueError(msg)
 
         if "experimental" in solv_params:
-            msg = "experimental=true is only valid with method=gbsa, implicit=<solvent>."
+            msg = (
+                "experimental=true is only valid with method=gbsa or method=anysolv, "
+                "implicit=<solvent>."
+            )
             cls._log_error(output_path, msg)
             raise ValueError(msg)
 

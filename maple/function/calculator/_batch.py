@@ -54,7 +54,10 @@ def hvp_single(calc, atoms, n, delta=0.005, batch_size=None):
     """Return Hn, forces and energy at the center; FD uses three structures."""
     native = getattr(calc, 'get_hvp', None)
     # ASE constraints can add energy and project forces outside the model graph.
-    if native is not None and not atoms.constraints:
+    # A bound additive correction (AnySolv) is outside the backend's native HVP too;
+    # the finite difference below goes through the composed forces.
+    if (native is not None and not atoms.constraints
+            and getattr(calc, 'additive_correction', None) is None):
         try:
             values = native(atoms, n)
         except NotImplementedError:
@@ -111,6 +114,11 @@ def calculate_batch(calc, atoms_list, properties=None, batch_size=None):
     properties = [name for name in requested if name != 'hessian'] if separate_hessian else requested
     batch_call = getattr(calc, '_calculate_batch', None)
     if getattr(calc, 'solvent_correction', None) is not None:
+        batch_call = None
+    if (getattr(calc, 'additive_correction', None) is not None
+            and not getattr(calc, 'ADDITIVE_BATCH_COMPOSES', False)):
+        # A backend batch that does not add the correction would silently return
+        # gas-only results; evaluate member by member through calculate().
         batch_call = None
     batch_key = getattr(calc, '_batch_key', None)
     groups = OrderedDict()

@@ -288,6 +288,25 @@ ASE preamble contract for independently registered plugins.
 - `None`, `none`, `null`, `false`, `0`, and empty strings normalize to
   `none`. `implicit='gbsa'` requires a real solvent name such as
   `solvent='water'`; MAPLE fails early instead of looking for `None.dat`.
+- `implicit='anysolv'` never reaches the backend constructor. SetCalculator
+  builds the gas calculator with `implicit='none'` and then calls
+  `calculator.bind_additive_correction(AnySolvCorrection(...))`. The
+  correction exposes `evaluate(atoms, need_forces)` → (ΔE Ha, ΔF Ha/Å, float64)
+  and `evaluate_hessian(atoms)` → ΔH Ha/Å² (analytic, double autograd).
+  `CalcABC._finalize_results` adds ΔE/ΔF. `CalcABC.get_hessian` is the only
+  place that adds ΔH: its analytic branch adds `evaluate_hessian`, and its
+  numerical branch differentiates the composed forces. While a correction is
+  bound, `CalcABC.calculate` never asks `_calculate` for a Hessian; it stores
+  `get_hessian()` instead, because a backend Hessian from `_calculate` may be
+  gas-only (own graph) or already composed (FeNNol/SO3LR/GRACE call
+  `get_hessian`). `bind_additive_correction` refuses subclasses without
+  `_calculate` or with their own `get_hessian`. A backend `_calculate_batch`
+  result is gas-only, so `_batch.calculate_batch` evaluates member by member
+  unless the class sets `ADDITIVE_BATCH_COMPOSES = True` and adds the
+  correction itself (UMA does). `_batch.hvp_single` skips a backend's native
+  `get_hvp` while a correction is bound; native `get_hvp` methods stay
+  gas-only. Duck-typed calculators need their own `bind_additive_correction`,
+  or SetCalculator rejects `method=anysolv`.
 
 ## Hessian
 

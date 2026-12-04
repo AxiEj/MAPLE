@@ -16,7 +16,7 @@ dynamics, and related post-processing workflows.
 | **Dynamics** | NVE, NVT, NPT |
 | **Analysis** | Frequency, PES Scan, Single Point |
 | **ML Potentials** | ANI, AIMNet2, MACE, MACEPol, UMA |
-| **Extras** | D4 dispersion, explicit solvent cluster builder, experimental GB-polar SP energy correction, UMA/FAIR-Chem-backed PBC, restart files, DCD output |
+| **Extras** | D4 dispersion, explicit solvent cluster builder, experimental GB-polar SP energy correction, experimental AnySolv implicit solvation (E/F/H, all tasks), UMA/FAIR-Chem-backed PBC, restart files, DCD output |
 
 ## Installation
 
@@ -190,6 +190,34 @@ TIPS:  Charge and spin multiplicity are supported only in the **OMOL task** mode
 MAPLE supports custom explicit-solvent PDB templates; see the
 [solvent documentation](https://www.maplechem.org/functions/solvent.html)
 for usage guidance.
+
+### Experimental AnySolv implicit solvation
+
+`method=anysolv` adds the AnySolv solvation correction to a gas-phase model:
+E, forces and Hessians are `gas + AnySolv`, summed in float64, so every task
+(SP, OPT, FREQ, TS, IRC, MD) runs on the solvated surface. The AnySolv source
+must be the pinned checkout (revision `a4fa252e`, every file SHA256-checked)
+and the checkpoint `model_moe.pt` (SHA256 `77b7d883…`). The output header
+records both models' identities. No gas-model/AnySolv pair is validated by
+MAPLE, so the request must say `experimental=true`. Non-periodic only.
+
+```text
+#model=uma(checkpoint_path=/path/to/uma-s-1p2p1.pt)
+#freq
+#device=gpu0
+#solv(implicit=methanol,method=anysolv,experimental=true,source_root=/path/to/anysolv,model_path=/path/to/model_moe.pt)
+
+XYZTRAJ 0 1 /path/to/conformers.xyz
+```
+
+Multi-structure `#opt` also writes `<job>_opt.xyz` with every member's final
+frame in input order, ready for `XYZTRAJ 0 1 <job>_opt.xyz` in a following
+`#freq`. Multi-structure `#freq` writes one output per member plus a CONFORMER SUMMARY
+table (E, Gcorr, G = E + Gcorr, ΔE, ΔG, Boltzmann weights, imaginary modes) and
+`<job>_summary.csv`. Thermal terms are RRHO/qRRHO on the solvated surface with
+ideal-gas translation and rotation; no 1 atm → 1 M standard-state correction is
+added. `#freq(fd_step=<Å>)` sets the central-difference step of numerical
+Hessians (requires `hessian=numerical` in `#model=...(...)`).
 
 ## Documentation
 

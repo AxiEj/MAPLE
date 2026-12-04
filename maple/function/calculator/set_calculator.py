@@ -222,16 +222,69 @@ class SetCalculator:
         resolved_path_str = str(resolved_model_path) if resolved_model_path is not None else None
         kwargs = cls.build_kwargs_from_options(name, options, resolved_model_path=resolved_path_str)
 
+        # AnySolv is not a backend-native implicit model: build the gas-phase
+        # calculator, then add the AnySolv correction to its E/F/H.
+        anysolv = self.implicit == 'anysolv'
         calculator = cls(
             device=self.device,
             model=name,
-            implicit=self.implicit,
-            solvent=self.solvent,
+            implicit='none' if anysolv else self.implicit,
+            solvent='none' if anysolv else self.solvent,
             **kwargs,
         )
 
         self._apply_hessian_mode(calculator)
+        if anysolv:
+            gas_path = options.get('checkpoint_path') or resolved_path_str
+            self._bind_anysolv(calculator, gas_path)
         return calculator
+
+    def _bind_anysolv(self, calculator, gas_path: Optional[str]) -> None:
+        """Bind the AnySolv correction and write its provenance to the output."""
+        bind = getattr(calculator, 'bind_additive_correction', None)
+        if bind is None:
+            raise ValueError(
+                f"Model '{self.model}' cannot carry an additive solvation correction; "
+                "method=anysolv needs a CalcABC backend or UMA."
+            )
+        check = getattr(calculator, 'check_additive_correction_support', None)
+        if check is not None:
+            check()  # before hashing and loading the AnySolv model
+        from .extra_correction.anysolv import ANYSOLV_SOURCE_SHA256, AnySolvCorrection, _sha256
+
+        try:
+            correction = AnySolvCorrection(
+                solvent=self.solvent,
+                source_root=self.solvation_options['source_root'],
+                model_path=self.solvation_options.get('model_path'),
+                device=str(getattr(calculator, 'device', self.device)),
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f'AnySolv correction for solvent {self.solvent!r} could not be loaded: '
+                f'{type(exc).__name__}: {exc}') from exc
+        bind(correction)
+
+        gas_file = Path(gas_path) if gas_path else None
+        if gas_file is not None and gas_file.is_file():
+            gas_identity = f'{gas_file} (SHA256 {_sha256(gas_file)})'
+        else:
+            gas_identity = (f'{gas_path or "resolved by the backend"}; '
+                            f'model options {self.model_options or {}}')
+        info = correction.provenance
+        self.log_info([
+            '\n [EXPERIMENTAL] Implicit solvation: gas model + AnySolv (additive)\n',
+            f'   E/F/H = gas({self.model}) + AnySolv({info["solvent"]}); sum in float64\n',
+            f'   Gas checkpoint     : {gas_identity}\n',
+            f'   AnySolv checkpoint : {info["anysolv_checkpoint"]} '
+            f'(SHA256 {info["anysolv_checkpoint_sha256"]})\n',
+            f'   AnySolv source     : {info["anysolv_source_root"]} '
+            f'(revision {info["anysolv_source_revision"]}, '
+            f'{len(ANYSOLV_SOURCE_SHA256)} files SHA256-checked)\n',
+            f'   AnySolv device     : {info["device"]}, {info["model_dtype"]}\n',
+            '   Status             : not validated by MAPLE for this gas model; '
+            'energies are on the gas + AnySolv surface\n',
+        ])
 
     def _discover_calculator_class(self, name: str):
         """Resolve `name` to a registered calculator class.
@@ -279,10 +332,27 @@ class SetCalculator:
         if self.implicit == 'none':
             return
 
+        if self.implicit == 'anysolv':
+            if self.solvent == 'none':
+                raise ValueError("implicit='anysolv' requires a solvent name such as 'water'.")
+            if self.solvation_options.get('experimental') is not True:
+                raise ValueError(
+                    "AnySolv implicit solvation is experimental; add experimental=true "
+                    "in #solv(...) to request it explicitly."
+                )
+            if not str(self.solvation_options.get('source_root') or '').strip():
+                raise ValueError(
+                    "method=anysolv requires source_root=<path to the pinned AnySolv "
+                    "source checkout>."
+                )
+            if self.atoms is not None and atoms_has_pbc(self.atoms):
+                raise ValueError("AnySolv implicit solvation is non-periodic; remove #pbc.")
+            return
+
         if self.implicit != 'gbsa':
             raise ValueError(
                 "Unsupported implicit solvation method: "
-                f"'{self.implicit}'. Supported experimental method: gbsa."
+                f"'{self.implicit}'. Supported experimental methods: gbsa, anysolv."
             )
 
         if self.solvation_options.get('experimental') is not True:

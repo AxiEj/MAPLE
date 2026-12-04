@@ -280,9 +280,34 @@ class CalcABC(ase.calculators.calculator.Calculator):
             if name not in {'energy', 'forces', 'hessian'}:
                 self.results[name] = values[0]
 
+    def bind_additive_correction(self, correction) -> None:
+        """Add an E/F/H correction (e.g. AnySolv) to every result of this calculator.
+
+        Composition lives in calculate() -> _finalize_results (E/F) and
+        CalcABC.get_hessian (H). A subclass that writes its own results or its
+        own get_hessian would silently return gas-only values, so it is refused.
+        """
+        self.check_additive_correction_support()
+        self.additive_correction = correction
+        self.results = {}
+        self._input_state = None
+
+    def check_additive_correction_support(self) -> None:
+        """Raise unless calculate()/get_hessian() of this class compose a bound correction."""
+        if getattr(self, '_calculate', None) is None:
+            raise NotImplementedError(
+                f'{type(self).__name__} writes results outside the _calculate/_finalize_results '
+                'lifecycle; an additive correction would be skipped.')
+        if type(self).get_hessian is not CalcABC.get_hessian:
+            raise NotImplementedError(
+                f'{type(self).__name__} overrides get_hessian; an additive correction would '
+                'be missing from its Hessian.')
+
     def _reject_unsupported_pbc(self, atoms) -> None:
         if getattr(self, 'solvent_correction', None) is not None and atoms_has_pbc(atoms):
             raise ValueError('Implicit GBSA/QEq solvent correction has no periodic implementation')
+        if getattr(self, 'additive_correction', None) is not None and atoms_has_pbc(atoms):
+            raise ValueError('The additive implicit-solvent correction is non-periodic only')
         if not self.SUPPORTS_PBC:
             reject_periodic_atoms(atoms, type(self).__name__)
 
@@ -332,12 +357,17 @@ class CalcABC(ase.calculators.calculator.Calculator):
             return target_atoms
         requested = ['energy' if name == 'free_energy' else name for name in properties]
         requested = list(dict.fromkeys(['energy', *requested]))
-        numerical = ('hessian' in requested and
-                     getattr(self, 'hessian', self.SUPPORTED_HESSIAN_MODES[0]) == 'numerical')
-        if numerical:
+        # With a bound additive correction, get_hessian() is the only owner of the
+        # Hessian (gas + correction, added once). Backends build the Hessian in
+        # _calculate either from their own graph (gas only) or by calling
+        # get_hessian() (already composed), so it must not come from _calculate.
+        separate_hessian = 'hessian' in requested and (
+            getattr(self, 'hessian', self.SUPPORTED_HESSIAN_MODES[0]) == 'numerical'
+            or getattr(self, 'additive_correction', None) is not None)
+        if separate_hessian:
             requested.remove('hessian')
         result = evaluate([target_atoms], requested)
-        if numerical:
+        if separate_hessian:
             result['hessian'] = [self.get_hessian(target_atoms)]
         self._store_properties(target_atoms, result)
 
@@ -368,6 +398,15 @@ class CalcABC(ase.calculators.calculator.Calculator):
             se = solvent_energy.item() if hasattr(solvent_energy, 'item') else float(solvent_energy)
             energy_ha = energy_ha + se
 
+        correction = getattr(self, 'additive_correction', None)
+        if correction is not None:
+            # Additive correction (E_gas + dE, F_gas + dF), summed in float64. A
+            # Hessian here comes from get_hessian(), which already added dH.
+            delta_e, delta_f = correction.evaluate(atoms, need_forces=forces_ha is not None)
+            energy_ha = float(energy_ha) + delta_e
+            if forces_ha is not None:
+                forces_ha = np.asarray(forces_ha, dtype=np.float64) + delta_f
+
         # Sole results-writing chokepoint for every CalcABC backend: clear first
         # so an energy-only call cannot inherit stale forces/hessian from a
         # previous forces/hessian call on the same calculator instance.
@@ -386,7 +425,18 @@ class CalcABC(ase.calculators.calculator.Calculator):
             self._reject_unsupported_pbc(atoms)
             if getattr(self, 'solvent_correction', None) is not None:
                 raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
-            return np.asarray(self._analytic_hessian(atoms))
+            hessian = np.asarray(self._analytic_hessian(atoms))
+            correction = getattr(self, 'additive_correction', None)
+            if correction is not None:
+                hessian = hessian.astype(np.float64) + correction.evaluate_hessian(atoms)
+                # Same FixAtoms convention as numerical and UMA composed Hessians.
+                from ase.constraints import FixAtoms
+                for constraint in atoms.constraints:
+                    if isinstance(constraint, FixAtoms):
+                        for index in constraint.get_indices():
+                            hessian[3 * index:3 * index + 3] = 0.0
+                            hessian[:, 3 * index:3 * index + 3] = 0.0
+            return hessian
         if mode == 'numerical':
             if getattr(self, 'solvent_correction', None) is not None:
                 raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)

@@ -14,6 +14,8 @@ Integration loop:
     - v-rescale: Velocity Verlet step followed by global velocity rescaling
 """
 
+import warnings
+
 import numpy as np
 from dataclasses import dataclass
 from typing import Optional
@@ -37,6 +39,7 @@ from ..utils import (
     get_n_dof_from_policy,
     get_runtime_dof_policy,
     initialize_velocities,
+    is_linear_molecule,
     HA_PER_ANG_TO_AU,
     lfmiddle_carried_to_standard,
     set_atoms_velocity_representation,
@@ -254,6 +257,8 @@ class NVT(JobABC):
         )
         self._runtime_n_dof = get_n_dof_from_policy(runtime_policy)
         self._runtime_dof_description = describe_dof_policy(runtime_policy)
+        if self.params.thermostat == 'v-rescale' and not any(atoms.pbc):
+            self._warn_unremoved_rotation_for_vrescale()
 
         if self.params.thermostat == 'langevin':
             self.thermostat = LangevinThermostat(
@@ -281,6 +286,47 @@ class NVT(JobABC):
             verbose=self.params.verbose,
             debug=self.params.debug,
         )
+
+    def _warn_unremoved_rotation_for_vrescale(self) -> None:
+        """Warn when v-rescale on an isolated system keeps the rigid rotation.
+
+        V-rescale (Bussi, Donadio & Parrinello, J. Chem. Phys. 126, 014101
+        (2007)) samples the canonical distribution of the N_f degrees of
+        freedom that the Hamiltonian dynamics exchanges energy among.  In an
+        isolated system the total angular momentum is conserved and a global
+        velocity scaling only multiplies it, so the rigid rotation never
+        exchanges energy with the internal motion (the "flying ice cube"
+        class of artefact; Harvey, Tan & Cheatham, J. Comput. Chem. 19, 726
+        (1998)).  Counting the rotation in N_f puts the target kinetic energy
+        of N_f degrees of freedom into the 3N - 6 internal ones; with zero
+        initial angular momentum the internal temperature is
+        N_f / (3N - 6) times the target (ethanol, N_f = 3N - 3: 343 K for
+        300 K) while the logged temperature looks correct.
+
+        The settings are respected, as in GROMACS: N_f follows the requested
+        COM/rotation removal (GROMACS N_df = 3N - N_c - N_com, N_com = 6 in
+        vacuo), and grompp only notes "Tumbling and flying ice-cubes" for
+        pbc = no without comm-mode = Angular, exempting stochastic dynamics.
+        Likewise only v-rescale is checked here; Langevin friction and noise
+        act on every degree of freedom.
+        """
+        if int(self.params.remove_angular_every) > 0:
+            return
+        n_atoms = len(self.atoms)
+        internal = max(3 * n_atoms - (5 if is_linear_molecule(self.atoms) else 6), 1)
+        factor = self._runtime_n_dof / internal
+        message = (
+            "v-rescale on an isolated (non-periodic) system without runtime rotation "
+            "removal (remove_angular_every = 0). Global velocity scaling cannot exchange "
+            "energy with the conserved rigid-body rotation, so the target kinetic energy "
+            f"of N_f = {self._runtime_n_dof} degrees of freedom goes into {internal} "
+            f"internal ones: the internal temperature can reach {factor:.3f} x "
+            f"{self.params.temperature:.1f} K = {factor * self.params.temperature:.1f} K "
+            "while the logged temperature shows the target. Set remove_angular_every = 1 "
+            "and remove_angular = yes (N_f = 3N-6), or use thermostat = langevin."
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        self.log_info([f"\n*** WARNING (tumbling and flying ice-cubes): {message}\n\n"])
 
     def _prepare_langevin_velocities(
         self,

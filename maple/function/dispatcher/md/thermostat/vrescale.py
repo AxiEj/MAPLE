@@ -85,8 +85,11 @@ class VRescaleThermostat:
         self._decay = np.exp(-self.timestep / self.tau_t)
 
         # Whether the system is periodic.  For non-periodic systems the caller
-        # should project out the COM velocity before applying the thermostat so
-        # that the input kinetic energy lives in the intended 3N-3 subspace.
+        # must project out the COM velocity and the rigid-body rotation (both
+        # conserved, and only multiplied by a global rescaling) so that the
+        # kinetic energy lives in the 3N-6 internal subspace; otherwise n_dof
+        # counts degrees of freedom the rescaling cannot thermalize (NVT warns;
+        # see NVT._warn_unremoved_rotation_for_vrescale).
         self._is_periodic = any(atoms.pbc)
 
     def _sample_chi2(self, n: int) -> float:

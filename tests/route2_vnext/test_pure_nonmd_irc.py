@@ -1,3 +1,4 @@
+import inspect
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,6 +44,33 @@ def _side(reason="endpoint_force_criteria_satisfied", converged=True):
     }
 
 
+def _needs_ts_inputs(algorithm_type):
+    """HPC and EulerPC integrate from the TS Hessian and forces (mainline API)."""
+    return "H_cart_ts" in inspect.signature(algorithm_type._one_side).parameters
+
+
+def _ts_hessian(monkeypatch, algorithm, algorithm_type):
+    """The preselected mode is never reselected from the raw TS Hessian.
+
+    Integrators that need the TS Hessian as their initial Hessian may read it
+    (the V4/V5 calculator returns the cached evaluation of the selection);
+    the others must not touch it.
+    """
+    if _needs_ts_inputs(algorithm_type):
+        hessian = np.eye(6)
+        monkeypatch.setattr(algorithm, "_get_hessian_cart", lambda: hessian)
+        return hessian
+    monkeypatch.setattr(
+        algorithm, "_get_hessian_cart", lambda: pytest.fail("raw TS Hessian reselected")
+    )
+    return None
+
+
+def _bind(algorithm_type, algorithm, kwargs):
+    # The stub must accept exactly what the real _one_side accepts.
+    inspect.signature(algorithm_type._one_side).bind(algorithm, **kwargs)
+
+
 @pytest.mark.parametrize("algorithm_type", [GS, HPC, EulerPC, LQA])
 def test_gs_uses_one_preselected_mode_for_opposite_directions(
     monkeypatch, tmp_path, algorithm_type
@@ -54,12 +82,13 @@ def test_gs_uses_one_preselected_mode_for_opposite_directions(
     mode = np.arange(1.0, 7.0)
     gs.preselected_mode_mw = mode
     calls = []
-
-    monkeypatch.setattr(
-        gs, "_get_hessian_cart", lambda: pytest.fail("raw TS Hessian reselected")
-    )
+    hessian = _ts_hessian(monkeypatch, gs, algorithm_type)
 
     def one_side(**kwargs):
+        _bind(algorithm_type, gs, kwargs)
+        if hessian is not None:
+            assert kwargs["H_cart_ts"] is hessian
+            assert kwargs["F_ts_cart"].shape == (2, 3)
         calls.append((kwargs["sign"], kwargs["v_neg_mw"].copy()))
         return _side()
 
@@ -83,8 +112,10 @@ def test_gs_preserves_forward_when_backward_raises(
         atoms, output=str(tmp_path / "irc.out"), paras={"write_traj": False}
     )
     gs.preselected_mode_mw = np.ones(6)
+    _ts_hessian(monkeypatch, gs, algorithm_type)
 
     def one_side(*, forward, **kwargs):
+        _bind(algorithm_type, gs, dict(kwargs, forward=forward))
         if forward:
             return _side()
         gs._active_direction_log = _side("corrector_failure", False)

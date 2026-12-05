@@ -418,7 +418,12 @@ class EulerPC:
         R_ts_cart = self.atoms.get_positions().copy().reshape(-1)
 
         if preselected is not None:
-            return run_directions(self, R_ts_cart, v_neg_mw, E_ts)
+            # Same TS inputs as the legacy path below; the calculator returns
+            # its cached Hessian of this geometry (used for the mode selection).
+            return run_directions(
+                self, R_ts_cart, v_neg_mw, E_ts,
+                H_cart_ts=self._get_hessian_cart(), F_ts_cart=F_ts_cart,
+            )
 
         # Forward and backward EulerPC-IRC
         forward_log = self._one_side(

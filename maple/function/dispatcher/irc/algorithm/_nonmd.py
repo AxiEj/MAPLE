@@ -53,8 +53,12 @@ def finish_direction(algorithm, title, records, energy_ts, reason, converged):
     return result
 
 
-def run_directions(algorithm, positions_ts, mode_mw, energy_ts):
-    """Use one mode in both directions and retain each outcome, including errors."""
+def run_directions(algorithm, positions_ts, mode_mw, energy_ts, **side_inputs):
+    """Use one mode in both directions and retain each outcome, including errors.
+
+    ``side_inputs`` are passed unchanged to every ``_one_side`` call (HPC and
+    EulerPC also take the TS Hessian and forces, ``H_cart_ts``/``F_ts_cart``).
+    """
     mode = np.asarray(mode_mw, dtype=float)
     if mode.shape != (3 * len(algorithm.atoms),) or not np.isfinite(mode).all() or not np.linalg.norm(mode):
         raise ValueError("preselected IRC mode must be a finite nonzero 3N vector")
@@ -69,7 +73,7 @@ def run_directions(algorithm, positions_ts, mode_mw, energy_ts):
         try:
             side = algorithm._one_side(
                 forward=name == "forward", sign=sign, q_ts_cart=positions_ts,
-                v_neg_mw=mode.copy(), E_ts=energy_ts,
+                v_neg_mw=mode.copy(), E_ts=energy_ts, **side_inputs,
             )
         except Exception as exc:
             side = dict(algorithm._active_direction_log)

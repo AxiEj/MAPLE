@@ -563,6 +563,98 @@ def write_status(output: str | os.PathLike[str], status: dict[str, Any]) -> Path
     return target
 
 
+@dataclass(frozen=True, slots=True)
+class MemberBatchResult:
+    """Internal statuses of the independent members of one V5 OPT/FREQ job.
+
+    ``statuses[i]`` is the single-structure status of member ``i`` whose
+    output file is ``outputs[i]``; the Dispatcher serializes each one next to
+    its member output and adds one aggregate record for the job.
+    """
+
+    outputs: tuple[str, ...]
+    statuses: tuple[dict[str, Any], ...]
+
+    def __post_init__(self) -> None:
+        if not self.outputs or len(self.outputs) != len(self.statuses):
+            raise ValueError("Member batch needs one status per member output.")
+
+
+_MEMBER_FAILURE_PRECEDENCE = (
+    "execution_failure", "validation_failure", "bounded_nonconvergence",
+)
+
+
+def member_batch_status(
+    batch: MemberBatchResult,
+    *,
+    workflow: str,
+    capability: Any,
+    provenance: dict[str, Any],
+) -> dict[str, Any]:
+    """Write every member's outcome record and return the job's status.
+
+    Each member status is projected exactly as a single-structure job of the
+    same task would be and written to its own sidecar.  The returned internal
+    status succeeds only if every member succeeded; its geometry is the
+    members' final geometries in order, and ``final_metrics`` indexes the
+    member records (1-based, as in the member file names).  The method is
+    the members' own (e.g. ``lbfgs`` for a default OPT).
+    """
+
+    methods = {str(status["method"]) for status in batch.statuses}
+    if len(methods) != 1:
+        raise ValueError("Member batch statuses must share one method.")
+    method = methods.pop()
+    records = []
+    for output, status in zip(batch.outputs, batch.statuses):
+        member = dict(status)
+        member.update(provenance)
+        record = WorkflowOutcome.from_internal_status(
+            member, capability=capability,
+        ).to_route2_record(capability.outcome_policy)
+        records.append((write_status(output, record), record))
+    failed = [
+        index for index, (_, record) in enumerate(records, start=1)
+        if not record["task_success"]
+    ]
+    failed_classes = {
+        records[index - 1][1]["termination_class"] for index in failed
+    }
+    termination_class = next(
+        (name for name in _MEMBER_FAILURE_PRECEDENCE if name in failed_classes),
+        "bounded_nonconvergence",
+    ) if failed else None
+    status = make_status(
+        workflow=workflow,
+        method=method,
+        converged=not failed,
+        termination_reason="member_failures" if failed else "all_members_succeeded",
+        termination_class=termination_class,
+        iterations=max(int(record["iterations"]) for _, record in records),
+        final_metrics={
+            "member_count": len(records),
+            "failed_members": failed,
+            "members": [
+                {
+                    "member": index,
+                    "status_path": str(path),
+                    "completed": record["completed"],
+                    "task_success": record["task_success"],
+                    "termination_class": record["termination_class"],
+                    "termination_reason": record["termination_reason"],
+                    "iterations": record["iterations"],
+                }
+                for index, (path, record) in enumerate(records, start=1)
+            ],
+        },
+        atoms=[],
+        member_batch=True,
+    )
+    status["geometry"] = [record["geometry"][0] for _, record in records]
+    return status
+
+
 def optimization_metrics(atoms: Any) -> dict[str, float | None]:
     names = ("max_f", "rms_f", "max_dp", "rms_dp")
     return {
@@ -589,6 +681,7 @@ def optimization_converged(atoms: Any) -> bool:
 __all__ = [
     "REQUIRED_STATUS_FIELDS",
     "REQUIRED_V4_OUTCOME_FIELDS",
+    "MemberBatchResult",
     "WorkflowOutcome",
     "WorkflowGeometry",
     "add_v4_outcome_metrics",
@@ -600,6 +693,7 @@ __all__ = [
     "is_pure_torch_v4",
     "is_route2_workflow_status_enabled",
     "make_status",
+    "member_batch_status",
     "optimization_converged",
     "optimization_metrics",
     "status_path",

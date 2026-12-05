@@ -1412,6 +1412,45 @@ class BothFrequency(FrequencyBase):
             self._write_summary(nonmw["freqs_cm1"], nonmw["modes_cart"], nonmw["thermo"],
                                 mode="a", title="NON-MASS-WEIGHTED ANALYSIS")
 
+def route2_frequency_outcome(result, raw_calc):
+    """Status fields of one Route-2 FREQ job from its result and calculator.
+
+    Returns ``(final_metrics, converged, termination_reason,
+    termination_class)``.  A V4/V5 quantity record carries its own metrics; the
+    mass-weighted path reads the calculator's last mode analysis and Hessian
+    record, so a caller running several structures must call this right
+    after each structure's job.
+    """
+    final_metrics = {}
+    if isinstance(result, FrequencyQuantityResult):
+        final_metrics.update(result.to_final_metrics())
+        if not result.cartesian_curvature.computed_operator_quality_passed:
+            return (final_metrics, False, "computed_operator_qa_failed",
+                    "validation_failure")
+        return final_metrics, True, "calculation_completed", None
+    analysis = getattr(raw_calc, "last_frequency_mode_analysis", None)
+    if analysis is not None:
+        final_metrics.update({
+            "rigid_rank": int(analysis.rigid_rank),
+            "internal_mode_count": int(analysis.internal_dimension),
+            "resolved_negative_count": int(analysis.resolved_negative_count),
+            "resolved_positive_count": int(analysis.resolved_positive_count),
+            "uncertain_count": int(analysis.uncertain_count),
+            "eigenvalues_eV_per_A2_amu": [
+                float(value) for value in analysis.eigenvalues_eV_per_A2_amu
+            ],
+        })
+    evaluation = getattr(raw_calc, "last_hessian_evaluation", None)
+    if evaluation is not None:
+        final_metrics["hessian_eV_per_A2"] = (
+            np.asarray(
+                evaluation.hessian_eV_per_A2,
+                dtype=np.float64,
+            ).tolist()
+        )
+    return final_metrics, True, "calculation_completed", None
+
+
 # ======================================================================
 # Front driver 
 # ======================================================================
@@ -1561,6 +1600,8 @@ class Frequency:
             atoms_list = self.atoms.multiatoms if isinstance(self.atoms, Molecules) else self.atoms
             from maple.function.calculator.route2 import is_pure_mace_polar_workflow_calculator
             if any(is_pure_mace_polar_workflow_calculator(a.calc) for a in atoms_list):
+                if self._route2_member_batch(atoms_list):
+                    return self._run_route2_members(atoms_list)
                 raise NotImplementedError(
                     "Route-2 pure total-PES FREQ evaluates one molecule per job."
                 )
@@ -1580,6 +1621,85 @@ class Frequency:
                         file.write(f'Member {i + 1}: frequency analysis completed; output: {outputs[i]}\n')
                         file.flush()
                 file.write(f'Frequency analysis completed for {len(atoms_list)} members.\n')
+
+    @staticmethod
+    def _route2_member_batch(atoms_list) -> bool:
+        """Whether every structure uses one calculator of a member-batch profile."""
+        from maple.function.route2_smd_profiles import route2_member_batch_allowed
+
+        calc = atoms_list[0].calc
+        if any(atoms.calc is not calc for atoms in atoms_list):
+            return False
+        raw = getattr(calc, "raw_calculator", calc)
+        spec = getattr(raw, "profile_spec", None)
+        return spec is not None and route2_member_batch_allowed(spec, "freq")
+
+    def _run_route2_members(self, atoms_list):
+        """V5 member batch: one single-structure Route-2 FREQ per member.
+
+        Members run one after another; each Hessian keeps the V5 row-batched
+        (or force-difference fallback) evaluation of a single structure.  A
+        failing member gets the execution-failure status a single job
+        records, and the next member still runs.
+        """
+        from pathlib import Path
+        from ..optimization.algorithm._common import member_outputs
+        from ..md.logger import _backup_file
+        from ..pure_nonmd_status import MemberBatchResult, make_status
+        from maple.function.route2_smd_profiles import (
+            normalize_frequency_method_request,
+        )
+        from maple.solvation.coupling.state_equation import geometry_sha256
+
+        method = normalize_frequency_method_request(
+            self.params.method, pure_torch_v4=True
+        ).canonical_method
+        outputs = member_outputs(self.output, atoms_list, ())
+        for output in outputs:
+            _backup_file(Path(os.path.splitext(output)[0] + '.sum'))
+        self.results = [None] * len(atoms_list)
+        statuses = []
+        with open(self.output, 'a') as file:
+            for index, (atoms, output) in enumerate(zip(atoms_list, outputs)):
+                raw_calc = getattr(atoms.calc, "raw_calculator", atoms.calc)
+                try:
+                    self.results[index] = self._run_single(atoms, output)
+                    result = self._last_job_result
+                    evaluation = getattr(raw_calc, "last_hessian_evaluation", None)
+                    if not isinstance(result, FrequencyQuantityResult) and (
+                        evaluation is None
+                        or evaluation.geometry_sha256 != geometry_sha256(atoms)
+                    ):
+                        raise RuntimeError(
+                            "Member Hessian record does not belong to this member."
+                        )
+                    metrics, converged, reason, termination_class = (
+                        route2_frequency_outcome(result, raw_calc)
+                    )
+                    status = make_status(
+                        workflow="freq", method=method, converged=converged,
+                        termination_reason=reason,
+                        termination_class=termination_class,
+                        iterations=0, final_metrics=metrics, atoms=atoms,
+                    )
+                    note = "frequency analysis completed"
+                except Exception as exc:
+                    # Same record as a failed single-structure FREQ job.
+                    status = make_status(
+                        workflow="freq", method=method, converged=False,
+                        termination_reason="exception", iterations=0,
+                        final_metrics={
+                            "error_type": type(exc).__name__, "error": str(exc),
+                        },
+                        atoms=atoms, executed=False,
+                        termination_class="execution_failure",
+                    )
+                    note = f"frequency analysis failed ({type(exc).__name__}: {exc})"
+                statuses.append(status)
+                file.write(f'Member {index + 1}: {note}; output: {output}\n')
+                file.flush()
+            file.write(f'Frequency analysis finished for {len(atoms_list)} members.\n')
+        return MemberBatchResult(tuple(outputs), tuple(statuses))
 
 # Public API
 __all__ = [

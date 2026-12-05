@@ -135,6 +135,12 @@ _UNBOUNDED_MASS_PROFILES = frozenset(
         PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_TORCH_CUDA_V5_PROFILE,
     }
 )
+# Profiles whose OPT/FREQ jobs accept several geometries of one molecule as
+# independent members (V5 native batching).  Each member runs the unchanged
+# single-structure task row and gets its own outcome record; V4 stays
+# single-structure.
+_MEMBER_BATCH_PROFILES = _UNBOUNDED_MASS_PROFILES
+_MEMBER_BATCH_TASKS = frozenset({"opt", "freq"})
 DDCOSMO_MULTISOLVENT_SMD_PROFILE = (
     "smd-ddcosmo-l15-n1202-multisolv-v1"
 )
@@ -559,6 +565,19 @@ def route2_workflow_capability_for_params(
     if task == "irc" and params.get("mode_index") is not None:
         return _EXPLORATORY_IRC
     return capability
+
+
+def route2_member_batch_allowed(profile: Route2SMDProfileSpec, task: object) -> bool:
+    """Whether ``task`` may run several geometries of one molecule as members.
+
+    Members share symbols, masses, charge, multiplicity and the PES
+    configuration; each one is an independent single-structure task.
+    """
+
+    return (
+        profile.name in _MEMBER_BATCH_PROFILES
+        and str(task).strip().lower() in _MEMBER_BATCH_TASKS
+    )
 
 _WATER_ONLY = frozenset({"water"})
 _TORCH_V3_SOLVENTS = frozenset({"water", "hexane"})
@@ -1395,6 +1414,7 @@ __all__ = [
     "Route2WorkflowCapability",
     "route2_workflow_capability",
     "route2_workflow_capability_for_params",
+    "route2_member_batch_allowed",
     "route2_smd_profile_spec",
     "resolve_route2_smd_profile",
     "pure_macepolar_allows_charged",

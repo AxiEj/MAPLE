@@ -90,8 +90,9 @@ class Dispatcher():
             resolve_dispatch_request,
         )
         from .pure_nonmd_status import (
-            REQUIRED_STATUS_FIELDS, NonMDWorkflowFailure, WorkflowOutcome,
-            calculator_provenance, make_status, write_status,
+            REQUIRED_STATUS_FIELDS, MemberBatchResult, NonMDWorkflowFailure,
+            WorkflowOutcome, calculator_provenance, make_status,
+            member_batch_status, write_status,
         )
 
         command = _normalize_command_control(commandcontrol)
@@ -171,6 +172,21 @@ class Dispatcher():
                     raise RuntimeError(
                         "V4 SP collection returned an unexpected result shape."
                     )
+            elif request.member_batch:
+                if not isinstance(result, MemberBatchResult) or len(
+                    result.statuses
+                ) != len(images):
+                    raise RuntimeError(
+                        "V5 member batch returned an unexpected result shape."
+                    )
+                # Every member's record is written next to its own output;
+                # the job record aggregates them like a single-structure job.
+                result = member_batch_status(
+                    result,
+                    workflow=str(jobtype),
+                    capability=capability,
+                    provenance=calculator_provenance(images[0]),
+                )
             elif request.sp_shape is not SPShape.LEGACY:
                 from .sp.result import SPBatchResult, SPFrameResult
 
@@ -278,37 +294,15 @@ class Dispatcher():
                                 np.max(np.abs(forces))
                             )
                 elif jobtype == "freq":
-                    from .frequency.quantities import FrequencyQuantityResult
+                    from .frequency.frequency import route2_frequency_outcome
 
-                    if isinstance(result, FrequencyQuantityResult):
-                        final_metrics.update(result.to_final_metrics())
-                        if not (
-                            result.cartesian_curvature.computed_operator_quality_passed
-                        ):
-                            workflow_converged = False
-                            workflow_termination_reason = "computed_operator_qa_failed"
-                            workflow_termination_class = "validation_failure"
-                    else:
-                        analysis = getattr(raw_calc, "last_frequency_mode_analysis", None)
-                        if analysis is not None:
-                            final_metrics.update({
-                                "rigid_rank": int(analysis.rigid_rank),
-                                "internal_mode_count": int(analysis.internal_dimension),
-                                "resolved_negative_count": int(analysis.resolved_negative_count),
-                                "resolved_positive_count": int(analysis.resolved_positive_count),
-                                "uncertain_count": int(analysis.uncertain_count),
-                                "eigenvalues_eV_per_A2_amu": [
-                                    float(value) for value in analysis.eigenvalues_eV_per_A2_amu
-                                ],
-                            })
-                        evaluation = getattr(raw_calc, "last_hessian_evaluation", None)
-                        if evaluation is not None:
-                            final_metrics["hessian_eV_per_A2"] = (
-                                np.asarray(
-                                    evaluation.hessian_eV_per_A2,
-                                    dtype=np.float64,
-                                ).tolist()
-                            )
+                    (
+                        frequency_metrics,
+                        workflow_converged,
+                        workflow_termination_reason,
+                        workflow_termination_class,
+                    ) = route2_frequency_outcome(result, raw_calc)
+                    final_metrics.update(frequency_metrics)
                 result = make_status(
                     workflow=str(jobtype), method=requested_method,
                     converged=workflow_converged,
@@ -330,9 +324,15 @@ class Dispatcher():
                 else result["task_success"]
             )
             if not succeeded:
+                failed_members = result["final_metrics"].get("failed_members")
+                members = (
+                    f" (failed members: {', '.join(map(str, failed_members))})"
+                    if request.member_batch and failed_members else ""
+                )
                 raise RuntimeError(
                     f"Route 2 workflow {jobtype} did not succeed: "
-                    f"{result['termination_reason']}; diagnostics retained in status sidecar."
+                    f"{result['termination_reason']}{members}; diagnostics "
+                    "retained in status sidecar."
                 )
         return result
 

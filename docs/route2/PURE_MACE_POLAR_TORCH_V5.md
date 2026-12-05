@@ -288,10 +288,77 @@ on both branches with the same final path forces (a property of this String
 setup, not of batching).
 
 Workflows that use it: SP trajectories (frames sharing one V5 calculator),
-NEB/CI-NEB, String and AutoNEB images (`energy_forces_images`), and the
-numerical Hessian above. OPT, IRC, MD and P-RFO steps are sequential by nature
-and gain nothing. For about 80 atoms and more the GPU is already saturated by
-one structure, and batching gains little.
+NEB/CI-NEB, String and AutoNEB images (`energy_forces_images`), the numerical
+Hessian above, and L-BFGS member batches (below). The steps of one OPT, IRC,
+MD or P-RFO trajectory are sequential by nature and gain nothing. For about 80
+atoms and more the GPU is already saturated by one structure, and batching
+gains little.
+
+### Member batches: several geometries in one OPT/FREQ job
+
+V5 OPT and FREQ jobs accept several geometries of one molecule (for example a
+conformer set): same ordered symbols, masses, charge, multiplicity and PES
+configuration (`route2_member_batch_allowed`). Every member is an independent
+single-structure task with the unchanged single-structure task row. V4 and the
+other tasks (TS, IRC, MD, SCAN) still accept one structure.
+
+| Job | Execution |
+| --- | --- |
+| OPT `method=lbfgs` | `BatchLBFGS`: all members step together, one native batch evaluation per iteration; converged members leave the batch |
+| OPT `sd`, `cg`, `sdcg`, `rfo` | the single-structure job, member by member |
+| FREQ `mw`, `cartesian-curvature`, `both` | the single-structure job, member by member (each Hessian keeps its row batching or force-difference fallback) |
+
+Outcome records:
+
+- Member `i` writes `<output>_000i.out` and its own record
+  `<output>_000i_status.json`. The record is identical to the one the same
+  single-structure job writes (schema, `task_success`, termination class and
+  reason, iterations, metrics, final geometry, profile/scalar/device).
+- `<output>_status.json` aggregates the job: `task_success` only if every
+  member succeeded, `termination_reason` `all_members_succeeded` or
+  `member_failures`, `final_metrics.failed_members` (1-based), one summary per
+  member with the path of its record, and the members' final geometries in
+  order. `member_batch` is `true`.
+- If any member fails, the job raises after all records are written, as a
+  failed single-structure job does, and the message lists the failed members.
+
+Failure isolation: a member whose evaluation fails does not stop the others.
+In `BatchLBFGS` (opt-in `isolate_failures`, used only here) a batch error other
+than out-of-memory re-evaluates the members one by one; the failing member
+returns to its last evaluated geometry, records `optimizer_execution_failed`
+with its last metrics, and leaves the batch at once (no further log lines or
+convergence rows). Two cases still abort the job, because they are not
+member-specific: out-of-memory at batch size 1, and a first evaluation in
+which every member fails with the batch's own error type (a setup error). For FREQ and the member-by-member
+OPT methods each member runs in its own try block and records the failure a
+single job records.
+
+A batched L-BFGS member follows its single-structure trajectory up to FP32
+rounding of the batched kernels. CPU test (test model, acetamide): same
+iteration count (24), final energies within 5e-7 Hartree, geometries within
+6e-4 A.
+
+GPU check (RTX 4060, real MACE-POLAR-1-M, paracetamol, start geometries =
+optimized geometry + 0.08 A Gaussian noise, model loading excluded; probe
+`member_batch_gpu.py`):
+
+| Job | Member batch | One job per member | Speed-up |
+| --- | ---: | ---: | ---: |
+| OPT L-BFGS, 8 members | 14.7 s (peak 1.65 GiB) | 41.3 s | 2.8x |
+| FREQ mw, 4 members | 31.8 s | 32.2 s | 1.0x |
+
+All members succeeded in both modes. OPT: iteration counts equal for 7 of 8
+members (16 vs 15 for one), final energies within 3.6e-5 Hartree (one FP32
+ulp of the total energy), geometries within 1.9e-3 A. FREQ: eigenvalues
+identical to the single jobs. FREQ members run one after another, so the
+member batch only saves the job overhead; a speed-up would need Hessians of
+several members in one graph (not done). Batched L-BFGS members write
+`<output>_000i_opt.xyz` but no `_opt_traj` trajectory, as the mainline
+`BatchLBFGS` does.
+
+The batch path also fixed a mainline bug: member-by-member batch OPT
+(`sd`, `cg`, `sdcg`, `rfo`) crashed for every calculator because each member's
+job restarted the still-running `Optimization` timer.
 
 ## Topology guards
 
@@ -460,6 +527,22 @@ V5 is the default for `provider=torch` when `profile` is omitted:
 #device=cuda:0
 #solv(method=smd,provider=torch,implicit=water,experimental=true)
 #sp(verbose=1)
+```
+
+Several geometries of one molecule in one OPT or FREQ job (member batch;
+separate the coordinate blocks with `&`):
+
+```text
+#model=macepolm
+#device=cuda:0
+#opt(method=lbfgs)
+#solv(method=smd,provider=torch,implicit=water,experimental=true)
+
+0 1
+<conformer 1>
+&
+0 1
+<conformer 2>
 ```
 
 To reproduce archived V4 results, select V4 explicitly:

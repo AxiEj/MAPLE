@@ -23,6 +23,7 @@ from maple.function.route2_smd_profiles import (
     PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_NONMD_CUDA_V2_PROFILE,
     pure_macepolar_allows_charged,
     route2_max_molecular_mass_da,
+    route2_member_batch_allowed,
     route2_smd_profile_spec,
     route2_workflow_capability_for_params,
 )
@@ -301,14 +302,17 @@ class InputReader():
                 policy_path = (
                     capability is not None and capability.image_policy == "multi"
                 )
+                member_batch = route2_member_batch_allowed(
+                    profile, self.command_control.task
+                )
                 if (
                     len(targets) != 1
                     and not self._collection_mode
-                    and not ((pure_v2 and path_task) or policy_path)
+                    and not ((pure_v2 and path_task) or policy_path or member_batch)
                 ):
                     raise ValueError(
-                        "Route 2 SMD accepts multiple structures only for a pure "
-                        "non-MD v2 NEB, String, or AutoNEB path task."
+                        "Route 2 SMD accepts multiple structures only for a path "
+                        "task, an SP trajectory, or a V5 OPT/FREQ member batch."
                     )
                 expected_symbols = tuple(targets[0].get_chemical_symbols())
                 expected_masses = np.asarray(targets[0].get_masses(), dtype=np.float64)

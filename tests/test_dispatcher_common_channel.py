@@ -116,7 +116,7 @@ def test_closed_request_records_have_only_the_approved_fields():
     ]
     assert [field.name for field in fields(ResolvedDispatchRequest)] == [
         "family_policy", "normalized_request", "v4_capability", "sp_shape",
-        "threshold_policy",
+        "threshold_policy", "member_batch",
     ]
     with pytest.raises(AttributeError):
         setattr(_resolved(CanonicalFamily.ORDINARY), "sp_shape", SPShape.SINGLE)

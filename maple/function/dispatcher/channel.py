@@ -19,6 +19,7 @@ from maple.function.route2_smd_profiles import (
     Route2SMDProfileSpec,
     Route2WorkflowCapability,
     normalize_frequency_method_request,
+    route2_member_batch_allowed,
     route2_smd_profile_spec,
     route2_workflow_capability_for_params,
 )
@@ -112,6 +113,9 @@ class ResolvedDispatchRequest:
     v4_capability: Route2WorkflowCapability | None
     sp_shape: SPShape
     threshold_policy: ThresholdPolicy
+    # Several geometries of one molecule run as independent single-structure
+    # members (V5 OPT/FREQ only); each member gets its own outcome record.
+    member_batch: bool = False
 
 
 _FAMILY_POLICIES = MappingProxyType({
@@ -238,6 +242,7 @@ def resolve_dispatch_request(
 
     capability = None
     sp_shape = SPShape.LEGACY
+    member_batch = False
     if family is CanonicalFamily.TORCH_V4:
         calculator = getattr(images[0], "calc", None)
         raw_calculator = getattr(calculator, "raw_calculator", calculator)
@@ -249,6 +254,12 @@ def resolve_dispatch_request(
             sp_shape = SPShape.BATCH if sp_request.returns_batch else SPShape.SINGLE
         capability = route2_workflow_capability_for_params(
             route2_calculator.profile_spec, task.value, params
+        )
+        member_batch = (
+            len(images) > 1
+            and capability is not None
+            and capability.image_policy == "single"
+            and route2_member_batch_allowed(route2_calculator.profile_spec, task.value)
         )
 
     threshold_policy = (
@@ -266,6 +277,7 @@ def resolve_dispatch_request(
         v4_capability=capability,
         sp_shape=sp_shape,
         threshold_policy=threshold_policy,
+        member_batch=member_batch,
     )
 
 
@@ -361,7 +373,11 @@ def preflight_dispatch_request(
     capability = request.v4_capability
     if capability is None or capability.execution_class == "closed":
         raise ValueError("Pure Torch V4 workflow capability is closed.")
-    if len(images) != 1 and capability.image_policy != "multi":
+    if (
+        len(images) != 1
+        and capability.image_policy != "multi"
+        and not request.member_batch
+    ):
         raise ValueError("Pure Torch V4 task requires one molecular structure.")
     constrained = any(
         tuple(getattr(image, "constraints", ()) or ()) for image in images

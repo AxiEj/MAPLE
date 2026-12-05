@@ -13,11 +13,16 @@ from maple.function.calculator._batch import calculate_batch, _apply_constraints
 from maple.function.calculator._inputs import _state
 
 
+def member_output_paths(output, count):
+    """Member output filenames of a batch job (``<base>_0001<ext>``, ...)."""
+    base, ext = os.path.splitext(output)
+    return [f'{base}_{i + 1:04d}{ext}' for i in range(count)]
+
+
 def member_outputs(output, atoms_list, suffixes):
     """Prepare stable member filenames once, using MAPLE's existing backups."""
     from maple.function.dispatcher.md.logger import _backup_file
-    base, ext = os.path.splitext(output)
-    outputs = [f'{base}_{i + 1:04d}{ext}' for i in range(len(atoms_list))]
+    outputs = member_output_paths(output, len(atoms_list))
     for i, (path, atoms) in enumerate(zip(outputs, atoms_list), start=1):
         stem = os.path.splitext(path)[0]
         structure_ext = '.pdb' if atoms.info.get('pdb_template') else '.xyz'

@@ -350,9 +350,31 @@ class CommandControl:
     def _normalize_key(key: str) -> str:
         return key.strip().replace("\ufeff", "").lower()
 
+    # Commas inside a solvent name separate locants, not parameters:
+    # "1,2-dichloroethane", "N,N-dimethylformamide", "tetrahydrothiophene-S,S-dioxide".
+    # For these keys a following item without '=' is joined back onto the value when
+    # the value ends in a locant and the item starts like a locant continuation.
+    SOLVENT_NAME_KEYS = {"implicit", "explicit", "solvent"}
+    _LOCANT_END = re.compile(r"(?:^|[-,])(?:\d+|[A-Za-z])$")
+    _LOCANT_START = re.compile(r"(?:\d|[A-Za-z]-)")
+
+    @staticmethod
+    def _split_nested(inner: str) -> List[str]:
+        items: List[str] = []
+        for kv in inner.split(","):
+            if items and "=" not in kv and "=" in items[-1]:
+                key, value = items[-1].split("=", 1)
+                if (CommandControl._normalize_key(key) in CommandControl.SOLVENT_NAME_KEYS
+                        and CommandControl._LOCANT_END.search(value.strip())
+                        and CommandControl._LOCANT_START.match(kv.strip())):
+                    items[-1] = f"{items[-1].rstrip()},{kv.strip()}"
+                    continue
+            items.append(kv)
+        return items
+
     @staticmethod
     def _parse_nested(target: Dict[str, Any], inner: str) -> None:
-        for kv in inner.split(","):
+        for kv in CommandControl._split_nested(inner):
             kv = kv.strip()
             if "=" in kv:
                 k, v = kv.split("=", 1)

@@ -471,11 +471,9 @@ class FrequencyBase(JobABC):
 
         # Step 6: Apply mass-weighted normalization (ORCA convention: Q^T M Q = 1)
         M_diag = np.repeat(masses, 3)
-
-        for i in range(len(modes_cart)):
-            norm_mw = np.sqrt(np.sum(modes_cart[i]**2 * M_diag))
-            if norm_mw > 1e-10:
-                modes_cart[i] /= norm_mw
+        norms_mw = np.sqrt(np.sum((modes_cart ** 2) * M_diag[None, :], axis=1))
+        valid_norms = norms_mw > 1e-10
+        modes_cart[valid_norms] /= norms_mw[valid_norms, None]
 
         # Step 7: Sort modes in ORCA order
         zero_tol = 5.0
@@ -552,21 +550,19 @@ class FrequencyBase(JobABC):
         n_atoms = len(atoms)
 
         sqrt_masses = np.sqrt(masses)
-        translations = np.zeros((3 * n_atoms, 3))
-        for atom_index, sqrt_mass in enumerate(sqrt_masses):
-            block = slice(3 * atom_index, 3 * atom_index + 3)
-            translations[block] = sqrt_mass * np.eye(3)
+        translations = (sqrt_masses[:, None, None] * np.eye(3)[None, :, :]).reshape(3 * n_atoms, 3)
         translations /= np.sqrt(np.sum(masses))
 
         center = np.average(positions, axis=0, weights=masses)
-        rotations = np.zeros((3 * n_atoms, 3))
-        for atom_index, (position, sqrt_mass) in enumerate(
-            zip(positions - center, sqrt_masses)
-        ):
-            block = slice(3 * atom_index, 3 * atom_index + 3)
-            rotations[block, 0] = sqrt_mass * np.array([0, position[2], -position[1]])
-            rotations[block, 1] = sqrt_mass * np.array([-position[2], 0, position[0]])
-            rotations[block, 2] = sqrt_mass * np.array([position[1], -position[0], 0])
+        rel = positions - center
+        rotations = np.zeros((n_atoms, 3, 3), dtype=float)
+        rotations[:, 1, 0] = sqrt_masses * rel[:, 2]
+        rotations[:, 2, 0] = -sqrt_masses * rel[:, 1]
+        rotations[:, 0, 1] = -sqrt_masses * rel[:, 2]
+        rotations[:, 2, 1] = sqrt_masses * rel[:, 0]
+        rotations[:, 0, 2] = sqrt_masses * rel[:, 1]
+        rotations[:, 1, 2] = -sqrt_masses * rel[:, 0]
+        rotations = rotations.reshape(3 * n_atoms, 3)
 
         rotations -= translations @ (translations.T @ rotations)
         rotation_vectors, singular_values, _ = np.linalg.svd(
@@ -584,13 +580,14 @@ class FrequencyBase(JobABC):
     def _project_hessian(self, hessian: np.ndarray) -> np.ndarray:
         """Project rigid translations and rotations from a mass-weighted Hessian.
 
-        The rigid basis and Hessian must use the same mass-weighted coordinate
-        space. Projecting the Cartesian Hessian with a mass-weighted basis and
-        applying mass weighting afterward changes the vibrational eigenproblem.
+        Uses the rank-k identity (I - Q Q^T) H (I - Q Q^T) = H - Q(Q^T H) - (HQ)Q^T + Q(Q^T H Q)Q^T
+        with k <= 6, reducing O((3N)^3) dense matmuls to O(k * (3N)^2).
         """
         Q = self._mass_weighted_rigid_basis()
-        P = np.eye(len(hessian)) - Q @ Q.T
-        projected = P @ hessian @ P
+        HQ = hessian @ Q
+        QtH = Q.T @ hessian
+        QtHQ = Q.T @ HQ
+        projected = hessian - Q @ QtH - HQ @ Q.T + Q @ (QtHQ @ Q.T)
         return 0.5 * (projected + projected.T)
 
     def compute_thermo(self, frequencies_cm1: np.ndarray) -> ThermoResults:
@@ -878,46 +875,40 @@ class FrequencyBase(JobABC):
         s_vib_kcalK = thermo.s_vib_jmolK * 1e-3 * KJ_PER_MOL_TO_KCAL
         s_total_kcalK = s_trans_kcalK + s_rot_kcalK + s_vib_kcalK
         
-        self.log_info(["\n"])
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info([f"THERMOCHEMISTRY AT {T:.2f}K\n"])
-        self.log_info(["-" * 60 + "\n\n"])
-        
-        self.log_info([f"Temperature         ...   {T:.2f} K\n"])
-        self.log_info([f"Pressure            ...   {self.pressure_kpa / 101.325:.2f} atm\n"])
-        self.log_info([f"Total Mass          ...   {np.sum(self.atoms.get_masses()):.2f} AMU\n\n"])
-        
-        # Zero point energy and corrections
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info(["INNER ENERGY\n"])
-        self.log_info(["-" * 60 + "\n\n"])
-        
-        self.log_info([f"Zero point energy                ...   {zpe_kcal:10.2f} kcal/mol\n"])
-        self.log_info([f"Thermal vibrational correction   ...   {h_vib_kcal:10.2f} kcal/mol\n"])
-        self.log_info([f"Thermal rotational correction    ...   {h_rot_kcal:10.2f} kcal/mol\n"])
-        self.log_info([f"Thermal translational correction ...   {h_trans_kcal:10.2f} kcal/mol\n"])
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info([f"Total thermal correction         ...   {h_total_kcal:10.2f} kcal/mol\n\n"])
-        
-        # Entropy
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info(["ENTROPY\n"])
-        self.log_info(["-" * 60 + "\n\n"])
-        
-        self.log_info([f"Translational entropy            ...   {s_trans_kcalK:10.6f} kcal/(mol*K)\n"])
-        self.log_info([f"Rotational entropy               ...   {s_rot_kcalK:10.6f} kcal/(mol*K)\n"])
-        self.log_info([f"Vibrational entropy              ...   {s_vib_kcalK:10.6f} kcal/(mol*K)\n"])
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info([f"Total entropy                    ...   {s_total_kcalK:10.6f} kcal/(mol*K)\n\n"])
-        
-        # Gibbs free energy
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info(["GIBBS FREE ENERGY\n"])
-        self.log_info(["-" * 60 + "\n\n"])
-        self.log_info([f"Total enthalpy correction        ...   {h_total_kcal:10.2f} kcal/mol\n"])
-        self.log_info([f"Total entropy correction         ...   {-T * s_total_kcalK:10.2f} kcal/mol\n"])
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info([f"Final Gibbs free energy corr.    ...   {g_corr_kcal:10.2f} kcal/mol\n\n"])
+        lines = [
+            "\n",
+            "-" * 60 + "\n",
+            f"THERMOCHEMISTRY AT {T:.2f}K\n",
+            "-" * 60 + "\n\n",
+            f"Temperature         ...   {T:.2f} K\n",
+            f"Pressure            ...   {self.pressure_kpa / 101.325:.2f} atm\n",
+            f"Total Mass          ...   {np.sum(self.atoms.get_masses()):.2f} AMU\n\n",
+            "-" * 60 + "\n",
+            "INNER ENERGY\n",
+            "-" * 60 + "\n\n",
+            f"Zero point energy                ...   {zpe_kcal:10.2f} kcal/mol\n",
+            f"Thermal vibrational correction   ...   {h_vib_kcal:10.2f} kcal/mol\n",
+            f"Thermal rotational correction    ...   {h_rot_kcal:10.2f} kcal/mol\n",
+            f"Thermal translational correction ...   {h_trans_kcal:10.2f} kcal/mol\n",
+            "-" * 60 + "\n",
+            f"Total thermal correction         ...   {h_total_kcal:10.2f} kcal/mol\n\n",
+            "-" * 60 + "\n",
+            "ENTROPY\n",
+            "-" * 60 + "\n\n",
+            f"Translational entropy            ...   {s_trans_kcalK:10.6f} kcal/(mol*K)\n",
+            f"Rotational entropy               ...   {s_rot_kcalK:10.6f} kcal/(mol*K)\n",
+            f"Vibrational entropy              ...   {s_vib_kcalK:10.6f} kcal/(mol*K)\n",
+            "-" * 60 + "\n",
+            f"Total entropy                    ...   {s_total_kcalK:10.6f} kcal/(mol*K)\n\n",
+            "-" * 60 + "\n",
+            "GIBBS FREE ENERGY\n",
+            "-" * 60 + "\n\n",
+            f"Total enthalpy correction        ...   {h_total_kcal:10.2f} kcal/mol\n",
+            f"Total entropy correction         ...   {-T * s_total_kcalK:10.2f} kcal/mol\n",
+            "-" * 60 + "\n",
+            f"Final Gibbs free energy corr.    ...   {g_corr_kcal:10.2f} kcal/mol\n\n",
+        ]
+        self.log_info(lines)
 
     def _write_frequencies(self, freqs: np.ndarray) -> None:
         """
@@ -929,114 +920,72 @@ class FrequencyBase(JobABC):
             verbosity=1: show 10 non-zero (default)
             verbosity>=2: show all non-zero
         """
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info(["VIBRATIONAL FREQUENCIES\n"])
-        self.log_info(["-" * 60 + "\n\n"])
-        
-        # Count frequency types
         zero_tol = 5.0
         n_zero = int(np.sum(np.abs(freqs) < zero_tol))
-        n_imag = int(np.sum(freqs < -zero_tol))
-        n_real = len(freqs) - n_zero - n_imag
-        
-        self.log_info(["Scaling factor for frequencies = 1.000000000 (already applied!)\n\n"])
-        
-        # Determine how many non-zero frequencies to print
         v = int(getattr(self, "verbosity", 1))
         if v == 0:
             n_nonzero_to_print = 0
         elif v == 1:
-            n_nonzero_to_print = 10  # default: 10 non-zero modes
-        else:  # v >= 2 (including v == 10)
-            n_nonzero_to_print = len(freqs) - n_zero  # all non-zero modes
-        
-        # Total to print: all zeros + limited non-zeros
+            n_nonzero_to_print = 10
+        else:
+            n_nonzero_to_print = len(freqs) - n_zero
         n_to_print = min(n_zero + n_nonzero_to_print, len(freqs))
-        
-        # Print frequencies in ORCA format
+
+        lines = [
+            "-" * 60 + "\n",
+            "VIBRATIONAL FREQUENCIES\n",
+            "-" * 60 + "\n\n",
+            "Scaling factor for frequencies = 1.000000000 (already applied!)\n\n",
+        ]
         for i in range(n_to_print):
             freq_val = freqs[i]
-            
-            # Determine display value and tag
             if np.abs(freq_val) < zero_tol:
-                display_val = 0.00
-                tag = ""
+                display_val, tag = 0.00, ""
             elif freq_val < -zero_tol:
-                display_val = freq_val
-                tag = "  ***imaginary mode***"
+                display_val, tag = freq_val, "  ***imaginary mode***"
             else:
-                display_val = freq_val
-                tag = ""
-            
-            self.log_info([f"{i:6d}:  {display_val:10.2f} cm**-1{tag}\n"])
-        
-        self.log_info(["\n\n"])
-        
+                display_val, tag = freq_val, ""
+            lines.append(f"{i:6d}:  {display_val:10.2f} cm**-1{tag}\n")
+        lines.append("\n\n")
+        self.log_info(lines)
+
     def _write_normal_modes(self, freqs: np.ndarray, modes: np.ndarray) -> None:
         """
-        Print normal modes in ORCA column format.
-        Output control matches frequency output:
-            - Always show all zero-frequency modes
-            - Then show N non-zero modes based on verbosity
-        Zero-frequency modes are displayed as all zeros (ORCA convention).
+        Print normal modes in ORCA column format (single buffered write).
         """
         v = int(getattr(self, "verbosity", 1))
         if v <= 0:
             return
-        
-        # Count zero frequencies
         zero_tol = 5.0
         n_zero = int(np.sum(np.abs(freqs) < zero_tol))
-        
-        # Determine how many non-zero modes to print
-        if v == 1:
-            n_nonzero_to_print = 10  # default: 10 non-zero modes
-        else:  # v >= 2 (including v == 10)
-            n_nonzero_to_print = len(freqs) - n_zero  # all non-zero modes
-        
-        # Total to print: all zeros + limited non-zeros
+        n_nonzero_to_print = 10 if v == 1 else len(freqs) - n_zero
         n_to_print = min(n_zero + n_nonzero_to_print, len(freqs))
-        
         if n_to_print <= 0:
             return
-        
-        self.log_info(["\n"])
-        self.log_info(["-" * 60 + "\n"])
-        self.log_info(["NORMAL MODES\n"])
-        self.log_info(["-" * 60 + "\n\n"])
-        self.log_info(["These modes are the Cartesian displacements weighted by the diagonal matrix\n"])
-        self.log_info(["M(i,i)=1/sqrt(m[i]) where m[i] is the mass of the displaced atom\n"])
-        self.log_info(["Thus, these vectors are normalized but *not* orthogonal\n\n"])
-        
-        n_atoms = len(self.atoms)
-        n_coords = 3 * n_atoms
-        
-        # Mask zero-frequency modes (ORCA convention: display as zeros)
-        modes_display = modes.copy()
-        for i in range(n_to_print):
-            if np.abs(freqs[i]) < zero_tol:
-                modes_display[i, :] = 0.0
-        
-        # Print in blocks of 6 columns (ORCA style)
+
+        n_coords = 3 * len(self.atoms)
+        modes_display = modes[:n_to_print].reshape(n_to_print, n_coords).copy()
+        modes_display[np.abs(freqs[:n_to_print]) < zero_tol, :] = 0.0
+
+        lines = [
+            "\n",
+            "-" * 60 + "\n",
+            "NORMAL MODES\n",
+            "-" * 60 + "\n\n",
+            "These modes are the Cartesian displacements weighted by the diagonal matrix\n",
+            "M(i,i)=1/sqrt(m[i]) where m[i] is the mass of the displaced atom\n",
+            "Thus, these vectors are normalized but *not* orthogonal\n\n",
+        ]
         block_size = 6
         for block_start in range(0, n_to_print, block_size):
             block_end = min(block_start + block_size, n_to_print)
-            
-            # Header line with mode indices
-            header = "       "
-            for col in range(block_start, block_end):
-                header += f"{col:11d}    "
-            self.log_info([header + "\n"])
-            
-            # Print each Cartesian coordinate (3N rows)
+            lines.append("       " + "".join(f"{col:11d}    " for col in range(block_start, block_end)) + "\n")
+            block = modes_display[block_start:block_end].T  # (n_coords, cols)
             for coord_idx in range(n_coords):
-                line = f"{coord_idx:6d}  "
-                for mode_idx in range(block_start, block_end):
-                    value = modes_display[mode_idx].flatten()[coord_idx]
-                    line += f"{value:13.6f}  "
-                self.log_info([line + "\n"])
-            
-            self.log_info(["\n"])
+                row = block[coord_idx]
+                lines.append(f"{coord_idx:6d}  " + "".join(f"{val:13.6f}  " for val in row) + "\n")
+            lines.append("\n")
+        self.log_info(lines)
 
     # ---------------------- verbosity=10 summary writer ----------------------
     def _write_summary(self, freqs: np.ndarray, modes: np.ndarray, thermo: ThermoResults,

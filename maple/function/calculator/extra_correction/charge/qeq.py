@@ -28,6 +28,19 @@ class QEqTorch:
         self.eps0 = eps0
         data_path = os.path.join(os.path.dirname(__file__), data_file)
         self.params = self._load_params(data_path)
+        # Pre-index parameters by atomic number for O(1) tensor gathering
+        from ase.data import atomic_numbers as _ASE_Z
+        max_z = 119
+        chi_t = torch.full((max_z,), float("nan"), dtype=torch.float64, device=self.device)
+        j_t = torch.full((max_z,), float("nan"), dtype=torch.float64, device=self.device)
+        s_t = torch.full((max_z,), float("nan"), dtype=torch.float64, device=self.device)
+        for elt, vals in self.params.items():
+            z = _ASE_Z.get(elt)
+            if z is not None and z < max_z:
+                chi_t[z] = vals["chi"]
+                j_t[z] = vals["J"]
+                s_t[z] = vals["sigma"]
+        self._chi_lut, self._j_lut, self._sigma_lut = chi_t, j_t, s_t
 
     def _load_params(self, path):
         """Read QEq params: Element, electronegativity(eV/e), hardness(eV/e²), radius(Å)."""
@@ -90,18 +103,20 @@ class QEqTorch:
             torch.Tensor: Atomic charges (N,)
         """
         coords = torch.tensor(atoms.get_positions(), dtype=torch.float64, device=self.device)
-        symbols = atoms.get_chemical_symbols()
         total_charge = self._infer_total_charge(atoms) if total_charge is None else float(total_charge)
-
-        N = len(symbols)
-        chi, J, sigma = self._get_param_tensor(symbols, dtype=coords.dtype)
+        numbers = atoms.get_atomic_numbers()
+        N = len(numbers)
+        z_t = torch.as_tensor(numbers, dtype=torch.long, device=self.device)
+        if int(z_t.max()) < len(self._chi_lut) and int(z_t.min()) >= 0:
+            chi, J, sigma = self._chi_lut[z_t], self._j_lut[z_t], self._sigma_lut[z_t]
+            if torch.isnan(chi).any():
+                chi, J, sigma = self._get_param_tensor(atoms.get_chemical_symbols(), dtype=coords.dtype)
+        else:
+            chi, J, sigma = self._get_param_tensor(atoms.get_chemical_symbols(), dtype=coords.dtype)
 
         # Build hardness matrix and RHS vector
         H = torch.zeros((N + 1, N + 1), dtype=coords.dtype, device=self.device)
         V = torch.zeros(N + 1, dtype=coords.dtype, device=self.device)
-
-        # Diagonal: atomic hardness
-        H[:N, :N] = torch.diag(J)
 
         # Off-diagonal: Gaussian-screened Coulomb interaction
         rij = torch.cdist(coords, coords, p=2) + 1e-6
@@ -109,10 +124,9 @@ class QEqTorch:
         b = sigma.view(1, -1)
         p = torch.sqrt(a * b / (a**2 + b**2))
         coulomb = torch.erf(p * rij) / rij
-
-        H[:N, :N] += (COULOMB_EV_ANGSTROM / self.eps0) * (
-            coulomb - torch.diag(torch.diag(coulomb))
-        )
+        coulomb.fill_diagonal_(0.0)
+        H[:N, :N] = (COULOMB_EV_ANGSTROM / self.eps0) * coulomb
+        H[:N, :N].diagonal().copy_(J)
 
         # Charge conservation constraint
         H[N, :N] = 1.0

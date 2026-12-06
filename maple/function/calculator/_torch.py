@@ -216,18 +216,71 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
         values = native_virial if native_virial is not None else _numpy(-strain_gradient)
         results["virial"] = values[0] if single else values
     if "hessian" in properties:
+        from ._batch import _oom
+
         indices = list(_coordinate_indices(positions, members))
-        entries = [gradient.flatten().index_select(0, index) for index in indices]
+        gflat = gradient.reshape(-1)
+        entries = [gflat.index_select(0, index) for index in indices]
+        max_rows = max(entry.numel() for entry in entries)
         rows = [[] for _ in members]
-        # Native members are independent: one reverse pass supplies their matching rows.
-        for row in range(max(entry.numel() for entry in entries)):
+        # Native members are independent: one vmapped reverse pass supplies a block
+        # of matching rows across all members. Falls back to row-by-row if an op
+        # lacks a vmap rule (e.g. scripted MACE custom ops) or halves on OOM.
+        vmapped = positions.is_cuda and max_rows > 1
+        block = min(64, max_rows) if vmapped else 1
+        row = 0
+        while row < max_rows:
+            size = min(block, max_rows - row) if vmapped else 1
+            if vmapped and size > 1:
+                basis = torch.zeros((size, gflat.numel()), dtype=gflat.dtype, device=gflat.device)
+                active_by_slot = []
+                for slot in range(size):
+                    r = row + slot
+                    active = [i for i, entry in enumerate(entries) if r < entry.numel()]
+                    active_by_slot.append(active)
+                    for i in active:
+                        basis[slot, indices[i][r]] = 1.0
+                oom_hit, vmap_err = False, False
+                try:
+                    if not gradient.requires_grad:
+                        derivs = torch.zeros((size, gflat.numel()), dtype=positions.dtype, device=positions.device)
+                    else:
+                        (raw,) = torch.autograd.grad(
+                            gflat, positions, grad_outputs=basis,
+                            retain_graph=(row + size < max_rows), is_grads_batched=True,
+                            allow_unused=True,
+                        )
+                        derivs = (torch.zeros((size, gflat.numel()), dtype=positions.dtype, device=positions.device)
+                                  if raw is None else raw.reshape(size, -1))
+                except Exception as error:
+                    if _oom(error) and size > 1:
+                        oom_hit = True
+                    elif isinstance(error, RuntimeError):
+                        vmap_err = True
+                    else:
+                        raise
+                if oom_hit:
+                    if positions.is_cuda:
+                        torch.cuda.empty_cache()
+                    block = max(1, size // 2)
+                    continue
+                if vmap_err:
+                    vmapped, block = False, 1
+                    continue
+                for slot, active in enumerate(active_by_slot):
+                    d_row = derivs[slot]
+                    for i in active:
+                        rows[i].append(d_row.index_select(0, indices[i]))
+                row += size
+                continue
             active = [i for i, entry in enumerate(entries) if row < entry.numel()]
             value = entries[active[0]][row]
             for i in active[1:]:
                 value = value + entries[i][row]
-            derivative = _grad(value, (positions,), retain_graph=True)[0].flatten()
+            derivative = _grad(value, (positions,), retain_graph=(row + 1 < max_rows))[0].flatten()
             for i in active:
                 rows[i].append(derivative.index_select(0, indices[i]))
+            row += 1
         matrices = [_numpy(torch.stack(member)) for member in rows]
         results["hessian"] = matrices[0] if single else matrices
     if "hvp" in properties:

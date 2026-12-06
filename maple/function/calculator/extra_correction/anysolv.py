@@ -284,6 +284,11 @@ class AnySolvCorrection:
         self.tf32 = tf32
         self._rmsd = self._model.norm["energy"]["rmsd"]
         self._mean = self._model.norm["energy"]["mean"]
+        self._default_build_data = self._build_data
+        self._atomic_data_cls = getattr(
+            sys.modules.get("anysolv.data"), "AtomicData", dict
+        )
+        self._batch_cap = 64
 
     @property
     def provenance(self) -> dict:
@@ -332,48 +337,211 @@ class AnySolvCorrection:
             device=self.device,
         )
 
+    def _build_batch_data(self, atoms_list, cutoff: float = 6.0, max_neighbors: int = 300):
+        """Assemble one batched AtomicData without per-atom CUDA synchronizations."""
+        device = self.device
+        dtype = torch.float32
+        pos_list, z_list, batch_list, natoms_list, chg_list, spin_list = [], [], [], [], [], []
+        src_list, dst_list, nedges_list = [], [], []
+        offset = 0
+        cut2 = cutoff * cutoff
+        for idx, atoms in enumerate(atoms_list):
+            if np.any(atoms.pbc):
+                raise NotImplementedError("AnySolv is non-periodic; remove #pbc.")
+            numbers = np.asarray(atoms.get_atomic_numbers(), dtype=np.int64)
+            n = numbers.size
+            if n == 0 or numbers.min() < 1 or numbers.max() > 99:
+                raise ValueError("AnySolv atomic numbers must lie in 1..99.")
+            charge, mult = self._state(atoms)
+            pos_np = np.asarray(atoms.get_positions(), dtype=np.float32)
+            pos_list.append(pos_np)
+            z_list.append(numbers)
+            batch_list.append(np.full(n, idx, dtype=np.int64))
+            natoms_list.append(n)
+            chg_list.append(charge)
+            spin_list.append(mult)
+            if n >= 2:
+                if n > 2000:
+                    data_mod = sys.modules.get("anysolv.data")
+                    pos_t = torch.from_numpy(pos_np).to(device=device, dtype=dtype)
+                    ei = data_mod.radius_graph_cell_list(pos_t, cutoff).cpu().numpy()
+                    src_i, dst_i = ei[0], ei[1]
+                else:
+                    diff = pos_np[:, None, :] - pos_np[None, :, :]
+                    d2 = (diff * diff).sum(axis=-1)
+                    np.fill_diagonal(d2, np.inf)
+                    dst_i, src_i = np.nonzero(d2 <= cut2)
+                    if n - 1 > max_neighbors and src_i.size:
+                        counts = np.bincount(dst_i, minlength=n)
+                        if counts.max() > max_neighbors:
+                            d = np.sqrt(d2)
+                            keep_s, keep_d = [], []
+                            for a in range(n):
+                                nbr = np.flatnonzero(d[a] <= cutoff)
+                                if nbr.size > max_neighbors:
+                                    dd = d[a, nbr]
+                                    order = np.argsort(dd)
+                                    nbr, dd = nbr[order], dd[order]
+                                    nbr = nbr[dd <= dd[max_neighbors] + 0.01]
+                                if nbr.size:
+                                    keep_s.append(nbr)
+                                    keep_d.append(np.full(nbr.size, a, dtype=np.int64))
+                            src_i = np.concatenate(keep_s) if keep_s else np.empty(0, dtype=np.int64)
+                            dst_i = np.concatenate(keep_d) if keep_d else np.empty(0, dtype=np.int64)
+                if src_i.size:
+                    src_list.append(src_i + offset)
+                    dst_list.append(dst_i + offset)
+                nedges_list.append(int(src_i.size))
+            else:
+                nedges_list.append(0)
+            offset += n
+        B = len(atoms_list)
+        total_edges = sum(nedges_list)
+        if total_edges > 0:
+            edge_index = torch.from_numpy(
+                np.vstack([np.concatenate(src_list), np.concatenate(dst_list)])
+            ).to(device=device, dtype=torch.long)
+        else:
+            edge_index = torch.zeros(2, 0, dtype=torch.long, device=device)
+        return self._atomic_data_cls(
+            pos=torch.from_numpy(np.concatenate(pos_list, axis=0)).to(device=device, dtype=dtype),
+            atomic_numbers=torch.from_numpy(np.concatenate(z_list, axis=0)).to(device=device, dtype=torch.long),
+            batch=torch.from_numpy(np.concatenate(batch_list, axis=0)).to(device=device, dtype=torch.long),
+            natoms=torch.tensor(natoms_list, dtype=torch.long, device=device),
+            charge=torch.tensor(chg_list, dtype=torch.long, device=device),
+            spin=torch.tensor(spin_list, dtype=torch.long, device=device),
+            dataset=["omol"] * B,
+            edge_index=edge_index,
+            cell=torch.zeros(B, 3, 3, dtype=dtype, device=device),
+            cell_offsets=torch.zeros(total_edges, 3, dtype=dtype, device=device),
+            nedges=torch.tensor(nedges_list, dtype=torch.long, device=device),
+            solvent=self._solvent_vector.to(dtype=dtype, device=device).expand(B, -1).contiguous(),
+        )
+
     @staticmethod
     def _unwrap(value, key):
         return value[key] if isinstance(value, dict) else value
 
-    # ------------------------------------------------------------- evaluation
-    def evaluate(self, atoms, need_forces: bool = True):
-        """(energy in Hartree, forces in Hartree/Angstrom or None), float64.
+    @contextmanager
+    def _energy_only_heads(self):
+        """Temporarily disable force/hessian regression on backbone and EFS head."""
+        from dataclasses import replace
 
-        Batching several molecules per pass gave at most 1.2x on an 8 GB GPU for
-        74 atoms and spilled VRAM from 8 members on, so molecules go one by one.
-        """
-        with _matmul_precision(self.tf32):
-            out = self._model(self._data(atoms))
-        raw_e = self._unwrap(out["energy"], "energy").reshape(-1)[0]
-        energy_ev = float((raw_e * self._rmsd + self._mean).detach().cpu().double())
-        forces = None
-        if need_forces:
-            raw_f = self._unwrap(out["forces"], "forces")
-            forces = (raw_f * self._rmsd).detach().cpu().numpy().astype(np.float64) / EV_PER_HARTREE
-        return energy_ev / EV_PER_HARTREE, forces
-
-    def evaluate_hessian(self, atoms) -> np.ndarray:
-        """Analytic correction Hessian (Hartree/Angstrom^2) by double autograd."""
         model = self._model
         heads = [model.backbone, model.output_heads["efs"]]
         saved = [head.regress_config for head in heads]
-        from dataclasses import replace
-
         no_forces = replace(saved[0], forces=False, hessian=False)
         for head in heads:
             head.regress_config = no_forces
         try:
-            with _matmul_precision(self.tf32), torch.enable_grad():
-                # Graph built under the same precision settings as evaluate().
-                data = self._data(atoms)
-                data["pos"].requires_grad_(True)
-                out = model(data)
-                energy = self._unwrap(out["energy"], "energy").reshape(-1)[0] * self._rmsd + self._mean
-                (gradient,) = torch.autograd.grad(energy, data["pos"], create_graph=True)
-                rows = hessian_rows(gradient.reshape(-1), data["pos"], self.hessian_chunk)
-                hessian_ev = rows.detach().cpu().numpy().astype(np.float64)
+            yield
         finally:
             for head, config in zip(heads, saved):
                 head.regress_config = config
+
+    # ------------------------------------------------------------- evaluation
+    def evaluate(self, atoms, need_forces: bool = True):
+        """(energy in Hartree, forces in Hartree/Angstrom or None), float64."""
+        use_fast = self._build_data is self._default_build_data
+        data = self._build_batch_data([atoms]) if use_fast else self._data(atoms)
+        if need_forces:
+            with _matmul_precision(self.tf32):
+                out = self._model(data)
+            raw_e = self._unwrap(out["energy"], "energy").reshape(-1)[0]
+            energy_ev = float((raw_e * self._rmsd + self._mean).detach().cpu().double())
+            raw_f = self._unwrap(out["forces"], "forces")
+            forces = (raw_f * self._rmsd).detach().cpu().numpy().astype(np.float64) / EV_PER_HARTREE
+            return energy_ev / EV_PER_HARTREE, forces
+        with self._energy_only_heads(), _matmul_precision(self.tf32), torch.inference_mode():
+            out = self._model(data)
+        raw_e = self._unwrap(out["energy"], "energy").reshape(-1)[0]
+        energy_ev = float((raw_e * self._rmsd + self._mean).detach().cpu().double())
+        return energy_ev / EV_PER_HARTREE, None
+
+    def evaluate_batch(self, atoms_list, need_forces: bool = True):
+        """Batched AnySolv evaluation with memory-bounded chunking and OOM halving."""
+        from .._batch import _oom
+
+        members = list(atoms_list)
+        if not members:
+            return [], []
+        if len(members) == 1 or self._build_data is not self._default_build_data:
+            es, fs = [], []
+            for atoms in members:
+                e, f = self.evaluate(atoms, need_forces=need_forces)
+                es.append(e)
+                fs.append(f)
+            return es, fs
+
+        # Cap batch by approximate atom-edge workload so large molecules (>=60 atoms)
+        # do not spill VRAM on 8 GB GPUs, while small/medium molecules saturate GPU.
+        edge_budget = 16000 if need_forces else 40000
+        energies, forces = [None] * len(members), [None] * len(members)
+        start = 0
+        cap = min(self._batch_cap, len(members))
+        while start < len(members):
+            # Estimate batch size from atom counts (conservative upper bound on edges)
+            size, used = 0, 0
+            for idx in range(start, min(start + cap, len(members))):
+                n = len(members[idx])
+                cost = max(n, n * min(n, 40))
+                if size and used + cost > edge_budget:
+                    break
+                size += 1
+                used += cost
+            size = max(1, size)
+            chunk = members[start:start + size]
+            oom_hit = False
+            try:
+                data = self._build_batch_data(chunk)
+                if need_forces:
+                    with _matmul_precision(self.tf32):
+                        out = self._model(data)
+                    raw_e = self._unwrap(out["energy"], "energy").reshape(-1)
+                    e_arr = (raw_e * self._rmsd + self._mean).detach().cpu().double().numpy() / EV_PER_HARTREE
+                    raw_f = self._unwrap(out["forces"], "forces")
+                    f_all = (raw_f * self._rmsd).detach().cpu().numpy().astype(np.float64) / EV_PER_HARTREE
+                    offsets = np.cumsum([0] + [len(a) for a in chunk])
+                    chunk_f = [f_all[offsets[i]:offsets[i + 1]].copy() for i in range(len(chunk))]
+                else:
+                    with self._energy_only_heads(), _matmul_precision(self.tf32), torch.inference_mode():
+                        out = self._model(data)
+                    raw_e = self._unwrap(out["energy"], "energy").reshape(-1)
+                    e_arr = (raw_e * self._rmsd + self._mean).detach().cpu().double().numpy() / EV_PER_HARTREE
+                    chunk_f = [None] * len(chunk)
+            except Exception as error:
+                if not _oom(error) or size == 1:
+                    raise
+                oom_hit = True
+            if oom_hit:
+                if str(self.device).startswith("cuda"):
+                    torch.cuda.empty_cache()
+                cap = max(1, size // 2)
+                self._batch_cap = min(self._batch_cap, cap)
+                continue
+            for slot, val_e in enumerate(e_arr):
+                energies[start + slot] = float(val_e)
+                forces[start + slot] = chunk_f[slot]
+            start += size
+        return energies, forces
+
+    def evaluate_hessian(self, atoms) -> np.ndarray:
+        """Analytic correction Hessian (Hartree/Angstrom^2) by double autograd."""
+        use_fast = self._build_data is self._default_build_data
+        with self._energy_only_heads(), _matmul_precision(self.tf32), torch.enable_grad():
+            # Graph built under the same precision settings as evaluate().
+            data = self._build_batch_data([atoms]) if use_fast else self._data(atoms)
+            data["pos"].requires_grad_(True)
+            out = self._model(data)
+            energy = self._unwrap(out["energy"], "energy").reshape(-1)[0] * self._rmsd + self._mean
+            (gradient,) = torch.autograd.grad(energy, data["pos"], create_graph=True)
+            chunk = self.hessian_chunk
+            if chunk is None and data["pos"].is_cuda:
+                # Auto-vmap small/medium graphs where CUDA launch overhead dominates;
+                # large graphs (>1600 units, e.g. 74-atom glycosides) keep row-by-row.
+                units = int(data["pos"].shape[0]) + int(data["edge_index"].shape[1])
+                if units <= 1600:
+                    chunk = min(36, gradient.numel())
+            rows = hessian_rows(gradient.reshape(-1), data["pos"], chunk)
+            hessian_ev = rows.detach().cpu().numpy().astype(np.float64)
         return 0.5 * (hessian_ev + hessian_ev.T) / EV_PER_HARTREE

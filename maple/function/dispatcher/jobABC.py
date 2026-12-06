@@ -78,5 +78,4 @@ class JobABC(ABC):
             info_message: The info message to log.
         """
         with open(self.output, 'a') as file:
-            for info in info_message:   
-                file.write(f"{info}")
+            file.write("".join(f"{info}" for info in info_message))

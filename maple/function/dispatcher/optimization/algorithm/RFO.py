@@ -84,14 +84,21 @@ class RFO(JobABC):
                         'iterations': 0, 'converged': False}
 
         # main loop
+        cached_H = None
+        cached_X = None
         while iteration < self.params.max_iter:
             X = atoms.get_positions().reshape(-1, 3)
             E_old = float(E)
             F_cart = to_numpy_f64(F)
             g_cart = vec1d(-F_cart)  # gradient = -forces (flattened)
 
-            # Hessian (Cartesian) -> to numpy
-            H_cart = self._calculate_hessian(atoms)
+            # Reuse Hessian across rejected trust-region steps at the exact same geometry.
+            if cached_H is not None and cached_X is not None and np.array_equal(X, cached_X):
+                H_cart = cached_H
+            else:
+                H_cart = self._calculate_hessian(atoms)
+                cached_H = H_cart
+                cached_X = X.copy()
             n3 = H_cart.shape[0]
             if g_cart.size != n3:
                 raise ValueError(f"Gradient size {g_cart.size} != Hessian dim {n3}")

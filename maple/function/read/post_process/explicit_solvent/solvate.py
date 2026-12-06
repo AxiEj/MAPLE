@@ -144,6 +144,9 @@ def _orthorhombic_period_from_cryst1(
     return np.asarray([a, b, c], dtype=np.float64)
 
 
+_TEMPLATE_CACHE: dict[tuple[str, int, int], SolventTemplate] = {}
+
+
 def parse_pdb_template(pdbfile: str | os.PathLike[str]) -> SolventTemplate:
     """Parse a pure-solvent PDB template, grouping one molecule per residue.
 
@@ -151,6 +154,13 @@ def parse_pdb_template(pdbfile: str | os.PathLike[str]) -> SolventTemplate:
     single, correct residue identity per solvent molecule rather than relabelling
     atoms by element.
     """
+    path_str = str(Path(pdbfile).resolve())
+    st = os.stat(path_str)
+    cache_key = (path_str, st.st_mtime_ns, st.st_size)
+    cached = _TEMPLATE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     coords: list[list[float]] = []
     symbols: list[str] = []
     atom_names: list[str] = []
@@ -161,7 +171,7 @@ def parse_pdb_template(pdbfile: str | os.PathLike[str]) -> SolventTemplate:
     cryst1_cellpar = None
     ter_index = 0
 
-    with open(pdbfile, encoding="utf-8") as handle:
+    with open(path_str, encoding="utf-8") as handle:
         for line in handle:
             if line.startswith("CRYST1"):
                 cryst1_cellpar = _parse_cryst1(line)
@@ -188,7 +198,7 @@ def parse_pdb_template(pdbfile: str | os.PathLike[str]) -> SolventTemplate:
     if not coords:
         raise ValueError(f"No ATOM/HETATM records found in solvent template: {pdbfile}")
 
-    return SolventTemplate(
+    result = SolventTemplate(
         coords=np.asarray(coords, dtype=np.float64),
         symbols=np.asarray(symbols, dtype=object),
         atom_names=np.asarray(atom_names, dtype=object),
@@ -197,6 +207,8 @@ def parse_pdb_template(pdbfile: str | os.PathLike[str]) -> SolventTemplate:
         groups=groups,
         cryst1_cellpar=cryst1_cellpar,
     )
+    _TEMPLATE_CACHE[cache_key] = result
+    return result
 
 
 def _unwrap_template_molecules(template: SolventTemplate) -> SolventTemplate:
@@ -379,27 +391,26 @@ def _self_clash_atom_pairs(
     method: str,
     tolerance: float,
 ) -> list[tuple[int, int]]:
-    """Atom index pairs (i < j) closer than the clash threshold within one set.
-
-    Uses a KD-tree so seam overlaps in a tiled solvent network are found in
-    near-linear time instead of an O(N^2) distance matrix.
-    """
+    """Atom index pairs (i < j) closer than the clash threshold within one set."""
     if len(coords) < 2:
         return []
     tree = cKDTree(coords)
     if method == "distance":
-        return [
-            (i, j)
-            for i, j in tree.query_pairs(r=tolerance)
-            if np.linalg.norm(coords[i] - coords[j]) < tolerance
-        ]
+        cand = tree.query_pairs(r=tolerance, output_type="ndarray")
+        if len(cand) == 0:
+            return []
+        diff = coords[cand[:, 0]] - coords[cand[:, 1]]
+        keep = np.einsum("ij,ij->i", diff, diff) < tolerance * tolerance
+        return [(int(i), int(j)) for i, j in cand[keep]]
     rmax = float(radii.max())
-    candidate_pairs = tree.query_pairs(r=2.0 * rmax * scale)
-    pairs: list[tuple[int, int]] = []
-    for i, j in candidate_pairs:
-        if np.linalg.norm(coords[i] - coords[j]) < (radii[i] + radii[j]) * scale:
-            pairs.append((i, j))
-    return pairs
+    cand = tree.query_pairs(r=2.0 * rmax * scale, output_type="ndarray")
+    if len(cand) == 0:
+        return []
+    i_idx, j_idx = cand[:, 0], cand[:, 1]
+    diff = coords[i_idx] - coords[j_idx]
+    thresh = (radii[i_idx] + radii[j_idx]) * scale
+    keep = np.einsum("ij,ij->i", diff, diff) < thresh * thresh
+    return [(int(i), int(j)) for i, j in cand[keep]]
 
 
 def _cross_clash_atoms(
@@ -414,73 +425,84 @@ def _cross_clash_atoms(
     """Indices into ``probe_coords`` whose atom clashes with any ``ref`` atom."""
     if len(probe_coords) == 0 or len(ref_coords) == 0:
         return set()
-    tree = cKDTree(ref_coords)
+    ref_tree = cKDTree(ref_coords)
+    probe_tree = cKDTree(probe_coords)
     if method == "distance":
-        neighbor_lists = tree.query_ball_point(probe_coords, r=tolerance)
-        clashing: set[int] = set()
-        for k, neighbors in enumerate(neighbor_lists):
-            for c in neighbors:
-                if np.linalg.norm(probe_coords[k] - ref_coords[c]) < tolerance:
-                    clashing.add(k)
-                    break
-        return clashing
-    rmax = float(ref_radii.max())
-    clashing: set[int] = set()
-    for k in range(len(probe_coords)):
-        point = probe_coords[k]
-        radius = probe_radii[k]
-        for c in tree.query_ball_point(point, r=(radius + rmax) * scale):
-            if np.linalg.norm(point - ref_coords[c]) < (radius + ref_radii[c]) * scale:
-                clashing.add(k)
-                break
-    return clashing
+        pairs = probe_tree.query_ball_tree(ref_tree, r=tolerance)
+        rows, cols = [], []
+        for k, nbrs in enumerate(pairs):
+            if nbrs:
+                rows.extend([k] * len(nbrs))
+                cols.extend(nbrs)
+        if not rows:
+            return set()
+        r_idx = np.asarray(rows, dtype=np.intp)
+        c_idx = np.asarray(cols, dtype=np.intp)
+        diff = probe_coords[r_idx] - ref_coords[c_idx]
+        keep = np.einsum("ij,ij->i", diff, diff) < tolerance * tolerance
+        return set(r_idx[keep].tolist())
+    max_r = (float(probe_radii.max()) + float(ref_radii.max())) * scale
+    pairs = probe_tree.query_ball_tree(ref_tree, r=max_r)
+    rows, cols = [], []
+    for k, nbrs in enumerate(pairs):
+        if nbrs:
+            rows.extend([k] * len(nbrs))
+            cols.extend(nbrs)
+    if not rows:
+        return set()
+    r_idx = np.asarray(rows, dtype=np.intp)
+    c_idx = np.asarray(cols, dtype=np.intp)
+    diff = probe_coords[r_idx] - ref_coords[c_idx]
+    thresh = (probe_radii[r_idx] + ref_radii[c_idx]) * scale
+    keep = np.einsum("ij,ij->i", diff, diff) < thresh * thresh
+    return set(r_idx[keep].tolist())
 
 
 def _write_xyz(path: Path, atoms: Atoms, comment: str) -> None:
-    with path.open("w", encoding="utf-8") as handle:
-        handle.write(f"{len(atoms)}\n")
-        handle.write(f"{comment}\n")
-        for symbol, (x, y, z) in zip(atoms.get_chemical_symbols(), atoms.get_positions()):
-            handle.write(f"{symbol:2s} {x:14.8f} {y:14.8f} {z:14.8f}\n")
+    lines = [f"{len(atoms)}\n", f"{comment}\n"]
+    lines.extend(
+        f"{symbol:2s} {x:14.8f} {y:14.8f} {z:14.8f}\n"
+        for symbol, (x, y, z) in zip(atoms.get_chemical_symbols(), atoms.get_positions())
+    )
+    path.write_text("".join(lines), encoding="utf-8")
 
 
 def _write_pdb(path: Path, atoms: Atoms) -> None:
-    """Write a visualization PDB, one residue per molecule.
-
-    Residue and atom names are taken from the ``maple_resname``/``maple_atom_name``
-    arrays (carried from the solvent template) so a molecule is never split across
-    residue names by element. Solute atoms (molecule id < 0) form residue 1.
-    """
+    """Write a visualization PDB, one residue per molecule."""
     natoms = len(atoms)
-    molecule_ids = atoms.arrays.get("maple_molecule_id", np.full(natoms, -1, dtype=np.int64))
+    molecule_ids = atoms.arrays.get("maple_molecule_id", np.full(natoms, -1, dtype=np.int64)).tolist()
     resnames = atoms.arrays.get("maple_resname")
+    resnames_list = resnames.tolist() if resnames is not None else None
     atom_names = atoms.arrays.get("maple_atom_name")
+    atom_names_list = atom_names.tolist() if atom_names is not None else None
     symbols = atoms.get_chemical_symbols()
-    positions = atoms.get_positions()
+    positions = atoms.get_positions().tolist()
 
     residue_numbers: dict[int, int] = {}
     next_residue = 2
-    with path.open("w", encoding="utf-8") as handle:
-        for idx in range(natoms):
-            symbol = symbols[idx]
-            mid = int(molecule_ids[idx])
-            if mid < 0:
-                resseq = 1
-            else:
-                if mid not in residue_numbers:
-                    residue_numbers[mid] = next_residue
-                    next_residue += 1
-                resseq = residue_numbers[mid]
-            resname = (str(resnames[idx]) if resnames is not None else "") or (
-                "MOL" if mid < 0 else "SLV"
-            )
-            atom_name = (str(atom_names[idx]) if atom_names is not None else "") or symbol
-            x, y, z = positions[idx]
-            handle.write(
-                f"HETATM{idx + 1:5d} {atom_name:<4.4s} {resname:>3.3s} A{resseq:4d}    "
-                f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {symbol:>2s}\n"
-            )
-        handle.write("END\n")
+    lines: list[str] = []
+    for idx in range(natoms):
+        symbol = symbols[idx]
+        mid = molecule_ids[idx]
+        if mid < 0:
+            resseq = 1
+        else:
+            resseq = residue_numbers.get(mid)
+            if resseq is None:
+                resseq = next_residue
+                residue_numbers[mid] = resseq
+                next_residue += 1
+        resname = (str(resnames_list[idx]) if resnames_list is not None else "") or (
+            "MOL" if mid < 0 else "SLV"
+        )
+        atom_name = (str(atom_names_list[idx]) if atom_names_list is not None else "") or symbol
+        x, y, z = positions[idx]
+        lines.append(
+            f"HETATM{idx + 1:5d} {atom_name:<4.4s} {resname:>3.3s} A{resseq:4d}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {symbol:>2s}\n"
+        )
+    lines.append("END\n")
+    path.write_text("".join(lines), encoding="utf-8")
 
 
 def _solvent_pdb_template_from_arrays(
@@ -814,10 +836,13 @@ class ExplicitSolv():
 
     @staticmethod
     def _groups_from_tags(tags: np.ndarray) -> dict[int, np.ndarray]:
-        groups: dict[int, list[int]] = {}
-        for idx, tag in enumerate(tags.tolist()):
-            groups.setdefault(int(tag), []).append(idx)
-        return {tag: np.asarray(indices, dtype=np.int64) for tag, indices in groups.items()}
+        if len(tags) == 0:
+            return {}
+        order = np.argsort(tags, kind="stable")
+        sorted_tags = tags[order]
+        uniq, idx = np.unique(sorted_tags, return_index=True)
+        splits = np.split(order, idx[1:])
+        return {int(tag): arr for tag, arr in zip(uniq.tolist(), splits)}
 
     def _template_molar_mass(self) -> float:
         first_group_symbols = [self.template.symbols[i] for i in self.template.groups[0]]
@@ -1005,53 +1030,36 @@ class ExplicitSolv():
             phase = np.zeros(3, dtype=np.float64)
             rotation = np.eye(3, dtype=np.float64)
 
-        coords_all = []
-        symbols_all: list[str] = []
-        atom_names_all: list[str] = []
-        residue_names_all: list[str] = []
-        tags_all = []
+        grid_1d = np.arange(-tile_radius, tile_radius + 1, dtype=np.float64)
+        gx, gy, gz = np.meshgrid(grid_1d, grid_1d, grid_1d, indexing="ij")
+        shifts = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel())) * period - phase
+        n_tiles = shifts.shape[0]
         base_count = len(self.template.groups)
-        tile_index = 0
-        for i in range(-tile_radius, tile_radius + 1):
-            for j in range(-tile_radius, tile_radius + 1):
-                for k in range(-tile_radius, tile_radius + 1):
-                    tile_shift = np.array([i, j, k], dtype=np.float64) * period
-                    block = centered + tile_shift - phase
-                    block = block @ rotation.T
-                    coords_all.append(block)
-                    symbols_all.extend(symbols.tolist())
-                    atom_names_all.extend(atom_names.tolist())
-                    residue_names_all.extend(residue_names.tolist())
-                    tags_all.append(tags + base_count * tile_index)
-                    tile_index += 1
 
-        return (
-            np.vstack(coords_all),
-            np.asarray(symbols_all, dtype=object),
-            np.asarray(atom_names_all, dtype=object),
-            np.asarray(residue_names_all, dtype=object),
-            np.concatenate(tags_all).astype(np.int64),
-        )
+        # Broadcast shift + rotate all tiles in one contiguous BLAS call.
+        rot_centered = centered @ rotation.T
+        rot_shifts = shifts @ rotation.T
+        coords_all = (rot_centered[None, :, :] + rot_shifts[:, None, :]).reshape(-1, 3)
+        symbols_all = np.tile(symbols, n_tiles)
+        atom_names_all = np.tile(atom_names, n_tiles)
+        residue_names_all = np.tile(residue_names, n_tiles)
+        tag_offsets = (np.arange(n_tiles, dtype=np.int64) * base_count)[:, None]
+        tags_all = (tags[None, :] + tag_offsets).reshape(-1).astype(np.int64)
+        return coords_all, symbols_all, atom_names_all, residue_names_all, tags_all
 
     def _crop_tags(self, coords: np.ndarray, tags: np.ndarray) -> list[int]:
-        groups = self._groups_from_tags(tags)
-        centers = self._molecule_centers(coords, groups)
-        keep: list[int] = []
-        # Keep a whole molecule when its centre lies within the requested
-        # geometry. Cropping by centre keeps molecules intact (atoms may extend
-        # at most one molecular radius past the boundary) and guarantees the
-        # cluster never reports a density inflated by out-of-bounds molecules.
+        if len(tags) == 0:
+            return []
+        uniq, inv, counts = np.unique(tags, return_inverse=True, return_counts=True)
+        sums = np.zeros((len(uniq), 3), dtype=np.float64)
+        np.add.at(sums, inv, coords)
+        centers = sums / counts[:, None]
         extent = self._extent()
         if self.shape == "sphere":
-            radius2 = extent ** 2
-            for tag, center in centers.items():
-                if float(center @ center) <= radius2:
-                    keep.append(tag)
+            keep_mask = np.einsum("ij,ij->i", centers, centers) <= extent * extent
         else:
-            for tag, center in centers.items():
-                if bool((np.abs(center) <= extent).all()):
-                    keep.append(tag)
-        return keep
+            keep_mask = np.all(np.abs(centers) <= extent, axis=1)
+        return uniq[keep_mask].tolist()
 
     def _selected_atom_indices(
         self, tags: np.ndarray, molecule_tags: Sequence[int]
@@ -1159,13 +1167,14 @@ class ExplicitSolv():
     ) -> tuple[np.ndarray, list[str], list[str], list[str], np.ndarray]:
         if not molecule_tags:
             return np.empty((0, 3), dtype=np.float64), [], [], [], np.empty(0, dtype=np.int64)
-        order = {tag: i for i, tag in enumerate(molecule_tags)}
-        keep = np.isin(tags, molecule_tags)
-        indices = np.where(keep)[0]
-        indices = sorted(indices.tolist(), key=lambda idx: (order[int(tags[idx])], idx))
-        final_indices = np.asarray(indices, dtype=np.int64)
-        remap = {tag: i for i, tag in enumerate(molecule_tags)}
-        final_tags = np.asarray([remap[int(tags[idx])] for idx in final_indices], dtype=np.int64)
+        max_tag = int(max(int(tags.max()), max(molecule_tags))) + 1
+        lut = np.full(max_tag, -1, dtype=np.int64)
+        lut[np.asarray(molecule_tags, dtype=np.int64)] = np.arange(len(molecule_tags), dtype=np.int64)
+        mapped = lut[tags]
+        indices = np.flatnonzero(mapped >= 0)
+        order = np.argsort(mapped[indices], kind="stable")
+        final_indices = indices[order].astype(np.int64)
+        final_tags = mapped[final_indices].astype(np.int64)
         return (
             coords[final_indices],
             symbols[final_indices].tolist(),
@@ -1222,17 +1231,14 @@ class ExplicitSolv():
         if len(solvent_indices) == 0:
             return solute_indices
         solute_positions = self.atoms.positions[solute_indices]
-        keep_molecules: set[int] = set()
-        for molecule_id in sorted(set(molecule_ids[solvent_indices].tolist())):
-            mol_indices = solvent_indices[molecule_ids[solvent_indices] == molecule_id]
-            distances = np.linalg.norm(
-                self.atoms.positions[mol_indices][:, None, :] - solute_positions[None, :, :],
-                axis=-1,
-            )
-            if float(distances.min()) <= float(self.shell_cutoff):
-                keep_molecules.add(int(molecule_id))
-        keep_solvent = [idx for idx in solvent_indices if int(molecule_ids[idx]) in keep_molecules]
-        return np.asarray(solute_indices.tolist() + keep_solvent, dtype=np.int64)
+        solvent_positions = self.atoms.positions[solvent_indices]
+        tree = cKDTree(solute_positions)
+        dists, _ = tree.query(solvent_positions, k=1)
+        hit_ids = np.unique(molecule_ids[solvent_indices[dists <= float(self.shell_cutoff)]])
+        if len(hit_ids) == 0:
+            return solute_indices
+        keep_mask = np.isin(molecule_ids[solvent_indices], hit_ids)
+        return np.concatenate((solute_indices, solvent_indices[keep_mask])).astype(np.int64)
 
     def _write_shell_outputs(self) -> Optional[tuple[Path, Path, int]]:
         if not self.write_shell:
@@ -1273,13 +1279,12 @@ class ExplicitSolv():
             _, counts = np.unique(solvent_ids, return_counts=True)
             k = min(len(solvent), int(counts.max()) + 8)
             distances, neighbors = tree.query(solvent, k=k)
-            best = math.inf
-            for a in range(len(solvent)):
-                for col in range(1, k):
-                    b = neighbors[a, col]
-                    if solvent_ids[a] != solvent_ids[b]:
-                        best = min(best, float(distances[a, col]))
-                        break
+            if k > 1:
+                inter = solvent_ids[:, None] != solvent_ids[neighbors[:, 1:]]
+                masked = np.where(inter, distances[:, 1:], np.inf)
+                best = float(masked.min())
+            else:
+                best = math.inf
             min_solvent = best if math.isfinite(best) else math.nan
         return min_solute, min_solvent
 

@@ -195,11 +195,10 @@ class IDPPParams:
 
 def _pair_indices(n_atoms: int) -> np.ndarray:
     """Return upper-triangular (i<j) index pairs as (M,2)."""
-    idx = []
-    for i in range(n_atoms):
-        for j in range(i + 1, n_atoms):
-            idx.append((i, j))
-    return np.asarray(idx, dtype=np.int32)
+    if n_atoms < 2:
+        return np.empty((0, 2), dtype=np.int32)
+    i, j = np.triu_indices(n_atoms, k=1)
+    return np.column_stack((i, j)).astype(np.int32)
 
 def _idpp_targets(P0: np.ndarray, P1: np.ndarray, n_inner: int) -> List[np.ndarray]:
     """

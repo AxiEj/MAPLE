@@ -602,9 +602,10 @@ class UMACalculator(FAIRChemCalculator):
         backbone = self._predictor_unit.model.module.backbone
         cutoff = float(getattr(backbone, "cutoff", 6.0))
         if not np.any(atoms.pbc) and len(atoms) <= 1000:
-            positions = atoms.positions
-            distances = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=-1)
-            neighbours = ((distances < cutoff).sum(axis=1) - 1).astype(int)
+            positions = np.asarray(atoms.positions, dtype=np.float64)
+            r2 = np.einsum("ij,ij->i", positions, positions)
+            d2 = np.maximum(0.0, r2[:, None] + r2[None, :] - 2.0 * (positions @ positions.T))
+            neighbours = ((d2 < cutoff * cutoff).sum(axis=1) - 1).astype(int)
         else:
             from ase.neighborlist import neighbor_list
 
@@ -638,37 +639,50 @@ class UMACalculator(FAIRChemCalculator):
             return NotImplemented
         members = [self._member_atoms(atoms) for atoms in atoms_list]
         units = [self._graph_units(member) for member in members]
+        need_forces = "forces" in requested
         energies, forces = [None] * len(members), [None] * len(members)
         start, cap = 0, len(members)
-        while start < len(members):
-            size = self._members_per_pass(members, units, start, cap)
-            out_of_memory = False
-            try:
-                chunk_energies, chunk_forces = self._predict_members(
-                    members[start:start + size], units[start:start + size])
-            except Exception as error:
-                if not _oom(error) or size == 1:
-                    raise
-                out_of_memory = True
-            if out_of_memory:
-                # Released only after the handler, when the traceback no longer
-                # pins the failed pass's activations.
-                self._release_memory()
-                if self.device.type == "cuda":
-                    failed = sum(units[start:start + size])
-                    self._bytes_per_unit = max(self._bytes_per_unit or 0.0, self._gpu_budget() / failed)
-                cap = max(1, size // 2)
-                continue
-            energies[start:start + size] = chunk_energies
-            forces[start:start + size] = chunk_forces
-            start += size
+        prev_need_forces = getattr(self, "_batch_need_forces", True)
+        self._batch_need_forces = need_forces
+        try:
+            while start < len(members):
+                size = self._members_per_pass(members, units, start, cap)
+                out_of_memory = False
+                try:
+                    chunk_energies, chunk_forces = self._predict_members(
+                        members[start:start + size], units[start:start + size])
+                except Exception as error:
+                    if not _oom(error) or size == 1:
+                        raise
+                    out_of_memory = True
+                if out_of_memory:
+                    # Released only after the handler, when the traceback no longer
+                    # pins the failed pass's activations.
+                    self._release_memory()
+                    if self.device.type == "cuda":
+                        failed = sum(units[start:start + size])
+                        self._bytes_per_unit = max(self._bytes_per_unit or 0.0, self._gpu_budget() / failed)
+                    cap = max(1, size // 2)
+                    continue
+                energies[start:start + size] = chunk_energies
+                forces[start:start + size] = chunk_forces
+                start += size
+        finally:
+            self._batch_need_forces = prev_need_forces
         if self.additive_correction is not None:
-            # Member by member: a batched correction pass gave <= 1.2x on an 8 GB
-            # GPU for 74 atoms and spilled VRAM at 8+ members.
-            for index, atoms in enumerate(atoms_list):
-                delta_e, delta_f = self.additive_correction.evaluate(atoms, need_forces=True)
-                energies[index] = float(energies[index]) + delta_e
-                forces[index] = np.asarray(forces[index], dtype=np.float64) + delta_f
+            corr = self.additive_correction
+            if hasattr(corr, "evaluate_batch"):
+                delta_es, delta_fs = corr.evaluate_batch(atoms_list, need_forces=need_forces)
+                for index, (delta_e, delta_f) in enumerate(zip(delta_es, delta_fs)):
+                    energies[index] = float(energies[index]) + delta_e
+                    if need_forces:
+                        forces[index] = np.asarray(forces[index], dtype=np.float64) + delta_f
+            else:
+                for index, atoms in enumerate(atoms_list):
+                    delta_e, delta_f = corr.evaluate(atoms, need_forces=need_forces)
+                    energies[index] = float(energies[index]) + delta_e
+                    if need_forces:
+                        forces[index] = np.asarray(forces[index], dtype=np.float64) + delta_f
         result = {}
         if "energy" in requested:
             result["energy"] = energies
@@ -702,13 +716,42 @@ class UMACalculator(FAIRChemCalculator):
 
     def _predict_members(self, members, units):
         """One FAIR-Chem predict() over a batch; returns Hartree energies and forces."""
+        need_forces = getattr(self, "_batch_need_forces", True)
         batch = atomicdata_list_to_batch([self.a2g(member) for member in members])
+        unit = self._predictor_unit
         # FAIR-Chem moves the weights to the device on its first prediction; a
         # peak measured across that call is not activation memory.
-        cuda = self.device.type == "cuda" and self._predictor_unit.lazy_model_intialized
+        cuda = self.device.type == "cuda" and unit.lazy_model_intialized
         if cuda:
             torch.cuda.reset_peak_memory_stats(self._cuda_index)
             baseline = torch.cuda.memory_allocated(self._cuda_index)
+        if not need_forces and unit.lazy_model_intialized and not unit.direct_forces:
+            # Skip conservative force autograd on energy-only SP batches.
+            dd = batch.to(unit.device)
+            dtype = unit.inference_settings.base_precision_dtype
+            for key, value in dd:
+                if torch.is_tensor(value) and value.is_floating_point():
+                    dd[key] = value.to(dtype)
+            unit.model.module.on_predict_check(dd)
+            cfg = unit.model.module.backbone.regress_config
+            saved = (cfg.forces, cfg.stress, cfg.hessian)
+            cfg.forces = cfg.stress = cfg.hessian = False
+            try:
+                with torch.inference_mode():
+                    output = unit.model(dd)
+                    task = next(t for t in unit.dataset_to_tasks[self.task_name] if t.property == "energy")
+                    energy_t = task.normalizer.denorm(output[task.name][task.property])
+                    if task.element_references is not None:
+                        energy_t = task.element_references.undo_refs(dd, energy_t)
+                    energies = energy_t.detach().cpu().numpy().astype(np.float64) * EV2HARTREE
+            finally:
+                cfg.forces, cfg.stress, cfg.hessian = saved
+            del dd, output, energy_t
+            if cuda:
+                peak = torch.cuda.max_memory_allocated(self._cuda_index) - baseline
+                self._bytes_per_unit = max(self._bytes_per_unit or 0.0, peak / sum(units))
+                self._max_units_seen = max(self._max_units_seen, max(units))
+            return [float(energy) for energy in energies], [None] * len(members)
         prediction = self.predictor.predict(batch)
         energies = prediction["energy"].detach().cpu().numpy().astype(np.float64) * EV2HARTREE
         forces = prediction["forces"].detach().cpu().numpy().astype(np.float64) * EV2HARTREE

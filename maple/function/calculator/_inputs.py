@@ -21,28 +21,59 @@ def lattice_shifts(cell: Tensor, cutoff: float) -> Tensor:
 def make_neighbors(coord: Tensor, cell: Tensor, periodic: bool, cutoff: float) -> Tuple[Tensor, Tensor]:
     import torch
     n = coord.shape[0]
-    displacement = coord.unsqueeze(0) - coord.unsqueeze(1)
-    if periodic:
-        # Work with unwrapped input positions; each pair's lattice origin is
-        # shifted into the central image before enumerating all replicas.
-        center_shift = -torch.round(displacement @ torch.linalg.inv(cell))
-        shifts = lattice_shifts(cell, cutoff)
-        image_shifts = center_shift.unsqueeze(2) + shifts.reshape(1, 1, -1, 3)
-    else:
-        image_shifts = coord.new_zeros((n, n, 1, 3))
-    r = displacement.unsqueeze(2) + image_shifts @ cell
-    # Selection is discrete setup; exclude the zero self replica only.
-    squared = r.detach().pow(2).sum(-1)
-    valid = (squared > 1.e-14) & (squared <= cutoff * cutoff)
-    counts = valid.flatten(1).sum(-1)
-    width = max(1, int(counts.max()))
-    neighbors = torch.full((n + 1, width), n, dtype=torch.long, device=coord.device)
+    device = coord.device
+    if n == 0:
+        return torch.zeros((1, 1), dtype=torch.long, device=device), coord.new_zeros((1, 1, 3))
+    pos_d = coord.detach()
+    cut2 = cutoff * cutoff
+    if not periodic:
+        d2 = torch.cdist(pos_d, pos_d).pow(2)
+        src, dst = torch.nonzero((d2 > 1.e-14) & (d2 <= cut2), as_tuple=True)
+        if src.numel() == 0:
+            return torch.full((n + 1, 1), n, dtype=torch.long, device=device), coord.new_zeros((n + 1, 1, 3))
+        counts = torch.bincount(src, minlength=n)
+        width = max(1, int(counts.max().item()))
+        offsets = torch.cumsum(counts, 0) - counts
+        rank = torch.arange(src.numel(), device=device) - offsets[src]
+        neighbors = torch.full((n + 1, width), n, dtype=torch.long, device=device)
+        neighbors[src, rank] = dst
+        return neighbors, coord.new_zeros((n + 1, width, 3))
+
+    cell_d = cell.detach()
+    disp = pos_d.unsqueeze(0) - pos_d.unsqueeze(1)
+    # Work with unwrapped input positions; each pair's lattice origin is
+    # shifted into the central image before enumerating all replicas.
+    center_shift = -torch.round(disp @ torch.linalg.inv(cell_d))
+    base_disp = disp + center_shift @ cell_d
+    shifts = lattice_shifts(cell_d, cutoff)
+    shift_cart = shifts @ cell_d
+    s_total = shifts.shape[0]
+    chunk_s = max(1, min(s_total, 8_000_000 // max(1, n * n * 3)))
+    src_parts, dst_parts, sh_parts = [], [], []
+    for s0 in range(0, s_total, chunk_s):
+        sc = shift_cart[s0:s0 + chunk_s]
+        r = base_disp.unsqueeze(2) + sc.view(1, 1, -1, 3)
+        sq = (r * r).sum(-1)
+        idx = torch.nonzero((sq > 1.e-14) & (sq <= cut2), as_tuple=False)
+        if idx.numel():
+            src_parts.append(idx[:, 0])
+            dst_parts.append(idx[:, 1])
+            sh_parts.append(center_shift[idx[:, 0], idx[:, 1]] + shifts[s0 + idx[:, 2]])
+    if not src_parts:
+        return torch.full((n + 1, 1), n, dtype=torch.long, device=device), coord.new_zeros((n + 1, 1, 3))
+    src = torch.cat(src_parts)
+    dst = torch.cat(dst_parts)
+    sh = torch.cat(sh_parts, dim=0)
+    order = torch.argsort(src, stable=True)
+    src, dst, sh = src[order], dst[order], sh[order]
+    counts = torch.bincount(src, minlength=n)
+    width = max(1, int(counts.max().item()))
+    offsets = torch.cumsum(counts, 0) - counts
+    rank = torch.arange(src.numel(), device=device) - offsets[src]
+    neighbors = torch.full((n + 1, width), n, dtype=torch.long, device=device)
     packed_shifts = coord.new_zeros((n + 1, width, 3))
-    for i in range(n):
-        found = torch.nonzero(valid[i])
-        amount = found.shape[0]
-        neighbors[i, :amount] = found[:, 0]
-        packed_shifts[i, :amount] = image_shifts[i, found[:, 0], found[:, 1]]
+    neighbors[src, rank] = dst
+    packed_shifts[src, rank] = sh
     return neighbors, packed_shifts
 
 def prepare_graphs(systems, atomic_numbers, cutoff, *, device="cpu", dtype=None,

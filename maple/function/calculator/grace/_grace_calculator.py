@@ -166,7 +166,7 @@ class GRACECalculator(CalcABC):
         return _convert_properties({'hessian': matrix}, source_unit=self.MODEL_ENERGY_UNIT)['hessian']
 
     def get_hvp(self, atoms, n):
-        if getattr(self, 'solvent_correction', None) is not None:
+        if self._native_hvp_is_gas_only():
             return super().get_hvp(atoms, n)
         data = self._build_inputs([atoms])
         vector = n.detach().cpu().numpy() if hasattr(n, 'detach') else np.asarray(n)

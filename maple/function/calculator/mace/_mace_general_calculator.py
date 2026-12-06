@@ -100,6 +100,6 @@ class MACEModelCalculator(CalcABC):
 
     def get_hvp(self, atoms, n):
         self._reject_unsupported_pbc(atoms)
-        if getattr(self, 'solvent_correction', None) is not None:
+        if self._native_hvp_is_gas_only():
             return super().get_hvp(atoms, n)
         return self._calculate([atoms], ['hvp'], vector=n)['hvp']

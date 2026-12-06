@@ -480,13 +480,27 @@ class CalcABC(ase.calculators.calculator.Calculator):
         differs per backend, so a single implementation would silently misread
         non-matching models. Backends that can autodiff their forward override
         this; everyone else fails loudly here instead of returning garbage.
+        Overrides must defer here when _native_hvp_is_gas_only() is true.
         """
         if getattr(self, 'solvent_correction', None) is not None:
             raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
+        if getattr(self, 'additive_correction', None) is not None:
+            # The backend graph gives only the gas-phase (Hn, F, E); the bound dE/dF/dH
+            # would be missing. hvp_single() takes central differences of the composed
+            # forces instead.
+            raise NotImplementedError(
+                f"{type(self).__name__}.get_hvp would omit the bound additive correction "
+                "(AnySolv); use calculator._batch.hvp_single, which differentiates the "
+                "composed forces.")
         raise NotImplementedError(
             f"{type(self).__name__} does not implement get_hvp; Dimer-mode TS "
             "requires a backend-specific Hessian-vector product."
         )
+
+    def _native_hvp_is_gas_only(self) -> bool:
+        """True when a bound solvent correction lies outside the backend's HVP graph."""
+        return (getattr(self, 'solvent_correction', None) is not None
+                or getattr(self, 'additive_correction', None) is not None)
 
     def implicit_solv_init(self, implicit: str, solvent: str):
         init_implicit_solvent(self, implicit, solvent, self.device)

@@ -10,7 +10,7 @@ except Exception:
         from importlib.metadata import version as _pkg_version
         _VERSION = _pkg_version('maple')
     except Exception:
-        _VERSION = '0.1.4'
+        _VERSION = '0.1.676767'
 
 
 def _default_output_path(input_file: str) -> str:

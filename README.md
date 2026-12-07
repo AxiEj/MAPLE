@@ -262,6 +262,6 @@ https://github.com/ClickFF/MAPLE
 - [AIMNet2](https://github.com/isayevlab/AIMNet2)
 - [FAIR-Chem](https://github.com/FAIR-Chem/fairchem)
 
-**Version**: 0.1.4<br>
+**Version**: 0.1.676767<br>
 **Status**: Active Development<br>
 **Updated**: May 2026<br>

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import gc
 import importlib
 import inspect
 import os
 import shutil
+import threading
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -48,6 +51,90 @@ _BUILTIN_GROUPS = (
 _BUILTIN_NAME_TO_MODULE = {n: f"maple.function.calculator.{mod}" for mod, names in _BUILTIN_GROUPS for n in names}
 _plugins_loaded_from_env = False
 
+_CACHE_LOCK = threading.Lock()
+_CALCULATOR_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_CACHE_MAX_SIZE = 4
+_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def _env_cache_enabled() -> bool:
+    return os.environ.get("MAPLE_CACHE_CALCULATOR", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _freeze_value(value):
+    if isinstance(value, dict):
+        return tuple((str(k), _freeze_value(v)) for k, v in sorted(value.items(), key=lambda kv: str(kv[0])))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(v) for v in value)
+    if isinstance(value, set):
+        return tuple(sorted(_freeze_value(v) for v in value))
+    if isinstance(value, Path):
+        return str(value.expanduser().resolve())
+    return value
+
+
+def _cached_file_sha256(path: Path) -> str:
+    from .extra_correction.anysolv import _sha256
+
+    resolved = path.expanduser().resolve()
+    st = resolved.stat()
+    key = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
+    with _CACHE_LOCK:
+        digest = _FILE_SHA256_CACHE.get(key)
+    if digest is None:
+        digest = _sha256(resolved)
+        with _CACHE_LOCK:
+            _FILE_SHA256_CACHE[key] = digest
+    return digest
+
+
+def _reset_cached_calculator(calc) -> None:
+    """Clear mutable per-job ASE/calculator state before reusing a cached model."""
+    calc.results = {}
+    calc.atoms = None
+    if hasattr(calc, "hessian_fallbacks"):
+        calc.hessian_fallbacks = 0
+    if hasattr(calc, "_static_cache"):
+        calc._static_cache = None
+    if hasattr(calc, "_last_lr_cfg"):
+        calc._last_lr_cfg = None
+
+
+def set_calculator_cache_size(max_size: int) -> None:
+    global _CACHE_MAX_SIZE
+    max_size = max(1, int(max_size))
+    with _CACHE_LOCK:
+        _CACHE_MAX_SIZE = max_size
+        while len(_CALCULATOR_CACHE) > _CACHE_MAX_SIZE:
+            _CALCULATOR_CACHE.popitem(last=False)
+
+
+def clear_calculator_cache() -> None:
+    """Drop all cached calculators and release GPU memory."""
+    with _CACHE_LOCK:
+        _CALCULATOR_CACHE.clear()
+        _CACHE_STATS["hits"] = 0
+        _CACHE_STATS["misses"] = 0
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def get_calculator_cache_stats() -> dict:
+    with _CACHE_LOCK:
+        return {
+            "size": len(_CALCULATOR_CACHE),
+            "max_size": _CACHE_MAX_SIZE,
+            "hits": _CACHE_STATS["hits"],
+            "misses": _CACHE_STATS["misses"],
+        }
+
 
 def _compact_model_name(name: str) -> str:
     return str(name).strip().lower().translate(str.maketrans("", "", "-_ ()"))
@@ -87,11 +174,12 @@ def _normalize_model_options(model_options: Optional[dict]) -> dict:
 class SetCalculator:
     def __init__(self, device, model: str, output: str, atoms: Optional[Atoms] = None, d4: bool = False,
                  implicit: str = "None", solvent: str = "None", model_options: Optional[dict] = None,
-                 solvation_options: Optional[dict] = None) -> None:
+                 solvation_options: Optional[dict] = None, reuse_cache: Optional[bool] = None) -> None:
         self.output, self.model, self.d4, self.device, self.atoms = output, str(model).strip().lower(), d4, device, atoms
         self.implicit, self.solvent = normalize_none_option(implicit), normalize_none_option(solvent)
         self.model_options = _normalize_model_options(model_options)
         self.solvation_options = solvation_options or {}
+        self.reuse_cache = _env_cache_enabled() if reuse_cache is None else bool(reuse_cache)
         self._model_error_logged = False
 
     def set_calculator(self) -> ase.calculators.calculator.Calculator:
@@ -135,33 +223,99 @@ class SetCalculator:
         rstr = str(resolved) if resolved is not None else None
         kwargs = cls.build_kwargs_from_options(name, options, resolved_model_path=rstr)
         anysolv = self.implicit == "anysolv"
+        gas_path = options.get("checkpoint_path") or rstr
+
+        cache_key = self._make_cache_key(cls, name, options, kwargs, anysolv) if self.reuse_cache else None
+        if cache_key is not None:
+            with _CACHE_LOCK:
+                entry = _CALCULATOR_CACHE.get(cache_key)
+                if entry is not None:
+                    _CALCULATOR_CACHE.move_to_end(cache_key)
+                    _CACHE_STATS["hits"] += 1
+            if entry is not None:
+                calc, cached_corr = entry
+                _reset_cached_calculator(calc)
+                self._apply_hessian_mode(calc)
+                if anysolv and cached_corr is not None:
+                    self._log_anysolv_provenance(cached_corr, gas_path)
+                return calc
+
         calc = cls(device=self.device, model=name, implicit="none" if anysolv else self.implicit,
                    solvent="none" if anysolv else self.solvent, **kwargs)
         self._apply_hessian_mode(calc)
+        corr = None
         if anysolv:
-            self._bind_anysolv(calc, options.get("checkpoint_path") or rstr)
+            corr = self._bind_anysolv(calc, gas_path)
+
+        if cache_key is not None:
+            with _CACHE_LOCK:
+                _CACHE_STATS["misses"] += 1
+                _CALCULATOR_CACHE[cache_key] = (calc, corr)
+                _CALCULATOR_CACHE.move_to_end(cache_key)
+                while len(_CALCULATOR_CACHE) > _CACHE_MAX_SIZE:
+                    _CALCULATOR_CACHE.popitem(last=False)
         return calc
 
-    def _bind_anysolv(self, calculator, gas_path: Optional[str]) -> None:
-        bind = getattr(calculator, "bind_additive_correction", None)
-        if bind is None:
-            raise ValueError(f"Model '{self.model}' cannot carry an additive solvation correction; method=anysolv needs a CalcABC backend or UMA.")
-        if (check := getattr(calculator, "check_additive_correction_support", None)) is not None:
-            check()
-        from .extra_correction.anysolv import ANYSOLV_SOURCE_SHA256, AnySolvCorrection, _sha256
-        try:
-            corr = AnySolvCorrection(
-                solvent=self.solvent, source_root=self.solvation_options["source_root"],
-                model_path=self.solvation_options.get("model_path"),
-                device=str(getattr(calculator, "device", self.device)),
-                hessian_chunk=self.solvation_options.get("hessian_chunk"),
-                tf32=self.solvation_options.get("tf32", False),
+    def _make_cache_key(self, cls, name: str, options: dict, kwargs: dict, anysolv: bool):
+        """Return a collision-free cache key, or None if the model cannot be safely reused."""
+        # Composition-locked (merged MoLE / MoE) inference modes cannot be shared across different molecules.
+        uma_inf = str(options.get("inference") or "").lower()
+        anysolv_mode = str(self.solvation_options.get("execution_mode") or "").lower()
+        comp_locked = (
+            (cls.__name__ == "UMACalculator" and uma_inf in {"turbo", "fp32_turbo", "fp32_gpu"})
+            or (anysolv and (anysolv_mode in {"umas_fast_gpu", "umas_fast_pytorch", "fast_gpu_fp32", "fast_pt_fp32"}
+                             or bool(self.solvation_options.get("merge_mole", False))))
+        )
+        comp_sig = None
+        if comp_locked:
+            if self.atoms is None:
+                return None
+            from ._inputs import _state
+            charge, mult = _state(self.atoms)
+            comp_sig = (self.atoms.numbers.tobytes(), float(charge), int(mult))
+
+        # Normalize device string so "cuda" and "cuda:0" share safely when identical.
+        dev_str = str(self.device).strip().lower()
+        if dev_str == "cuda":
+            dev_str = "cuda:0"
+        anysolv_sig = None
+        if anysolv:
+            sr = str(Path(self.solvation_options["source_root"]).expanduser().resolve())
+            mp = self.solvation_options.get("model_path")
+            mp_s = str(Path(mp).expanduser().resolve()) if mp else None
+            anysolv_sig = (
+                self.solvent,
+                sr,
+                mp_s,
+                self.solvation_options.get("hessian_chunk"),
+                bool(self.solvation_options.get("tf32", False)),
+                anysolv_mode,
+                bool(self.solvation_options.get("merge_mole", False)),
+                bool(self.solvation_options.get("compile", False)),
             )
-        except Exception as exc:
-            raise RuntimeError(f"AnySolv correction for solvent {self.solvent!r} could not be loaded: {type(exc).__name__}: {exc}") from exc
-        bind(corr)
+        return (
+            cls.__module__,
+            cls.__name__,
+            name,
+            dev_str,
+            bool(self.d4),
+            self.implicit,
+            self.solvent,
+            _freeze_value(kwargs),
+            _freeze_value(options.get("hessian")),
+            anysolv_sig,
+            comp_sig,
+        )
+
+    def _log_anysolv_provenance(self, corr, gas_path: Optional[str]) -> None:
+        from .extra_correction.anysolv import ANYSOLV_SOURCE_SHA256
+
         gf = Path(gas_path) if gas_path else None
-        gid = f"{gf} (SHA256 {_sha256(gf)})" if (gf and gf.is_file()) else f"{gas_path or 'resolved by the backend'}; model options {self.model_options or {}}"
+        gid = (
+            f"{gf} (SHA256 {_cached_file_sha256(gf)})"
+            if (gf and gf.is_file())
+            else f"{gas_path or 'resolved by the backend'}; model options {self.model_options or {}}"
+        )
         info = corr.provenance
         self.log_info([
             "\n [EXPERIMENTAL] Implicit solvation: gas model + AnySolv (additive)\n",
@@ -173,6 +327,27 @@ class SetCalculator:
             f'   AnySolv Hessian    : {info["hessian_rows"]} (analytic Hessian mode only)\n',
             "   Status             : not validated by MAPLE for this gas model; energies are on the gas + AnySolv surface\n",
         ])
+
+    def _bind_anysolv(self, calculator, gas_path: Optional[str]):
+        bind = getattr(calculator, "bind_additive_correction", None)
+        if bind is None:
+            raise ValueError(f"Model '{self.model}' cannot carry an additive solvation correction; method=anysolv needs a CalcABC backend or UMA.")
+        if (check := getattr(calculator, "check_additive_correction_support", None)) is not None:
+            check()
+        from .extra_correction.anysolv import AnySolvCorrection
+        try:
+            corr = AnySolvCorrection(
+                solvent=self.solvent, source_root=self.solvation_options["source_root"],
+                model_path=self.solvation_options.get("model_path"),
+                device=str(getattr(calculator, "device", self.device)),
+                hessian_chunk=self.solvation_options.get("hessian_chunk"),
+                tf32=self.solvation_options.get("tf32", False),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"AnySolv correction for solvent {self.solvent!r} could not be loaded: {type(exc).__name__}: {exc}") from exc
+        bind(corr)
+        self._log_anysolv_provenance(corr, gas_path)
+        return corr
 
     def _discover_calculator_class(self, name: str):
         global _plugins_loaded_from_env

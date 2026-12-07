@@ -57,14 +57,17 @@ class engine():
             # Error logging must never mask the original calculation failure.
             return
 
-    def __call__(self, input_file_name:str,output_file_name:str=None):
+    def __call__(self, input_file_name:str,output_file_name:str=None, *, reuse_calculator:bool=None):
         """
             This is the engine of the program.
             Args:
                 input_file_name: The path to the input file.
                 output_file_name: The path to the output file. (Default: None)
+                reuse_calculator: Optional override to reuse cached in-process calculators
+                    (used by `maple batch` / `maple worker` to eliminate cold-start reloads).
         """
         
+        timer.reset()
         timer.start_total()
 
         fallback_output = None
@@ -74,7 +77,7 @@ class engine():
         try:
             self._input_reader(input_file_name, output_file_name)
 
-            self._mlp_initiator(self.model, self.device)
+            self._mlp_initiator(self.model, self.device, reuse_calculator=reuse_calculator)
 
             if isinstance(self.atoms, Atoms):
                 self.atoms.calc = self.calulator
@@ -158,7 +161,7 @@ class engine():
                         device=self.device, output=self.output,
                         base_dir=os.path.dirname(reader.input))
 
-    def _mlp_initiator(self, model:str, device: torch.device):
+    def _mlp_initiator(self, model:str, device: torch.device, *, reuse_calculator:bool=None):
         """
             This function initializes the model.
 
@@ -185,7 +188,8 @@ class engine():
             setcalculator = SetClaculator(device, model, self.output, atoms=atoms_for_check,
                             d4=self.d4, implicit=implicit_method, solvent=solvent,
                             model_options=self.model_options,
-                            solvation_options=self.commandcontrol.get('solv', {}))
+                            solvation_options=self.commandcontrol.get('solv', {}),
+                            reuse_cache=reuse_calculator)
             self.calulator = setcalculator.set_calculator()
     
     def _jobtype_dispatcher(self, commandcontrol, jobtype:int, atoms:Union[Atoms, Molecules, List[Atoms]], output:str, extra:dict=None) -> None:

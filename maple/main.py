@@ -31,8 +31,56 @@ def _log_error_to_output(output_file: str, message: str, exc: Exception | None =
 def main():
     """Command-line interface for MAPLE"""
 
-    # Pre-parse to check if 'md' subcommand is used
+    # Pre-parse to check subcommands ('md', 'batch', 'worker')
     # This allows backward compatibility with: maple input.inp
+    if len(sys.argv) > 1 and sys.argv[1] == 'batch':
+        parser = argparse.ArgumentParser(
+            prog='maple batch',
+            description='Run multiple MAPLE input files in one persistent process (reuses loaded GPU models)',
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog="""
+Examples:
+  maple batch mol1.inp mol2.inp mol3.inp
+  maple batch --list jobs.txt
+  maple batch --list jobs.txt --fail-fast
+            """)
+        parser.add_argument('batch', help='Batch subcommand')
+        parser.add_argument('inputs', nargs='*', help='Input .inp files to run sequentially in one process')
+        parser.add_argument('-l', '--list', dest='list_file', metavar='FILE',
+                            help='Text file with one "input.inp [output.out]" job per line')
+        parser.add_argument('--fail-fast', action='store_true',
+                            help='Stop immediately after the first failed job')
+        parser.add_argument('--no-cache', action='store_true',
+                            help='Disable calculator caching across jobs (still avoids Python restart)')
+        parser.add_argument('--max-cache', type=int, default=4,
+                            help='Maximum cached calculators in memory (default: 4)')
+        args = parser.parse_args()
+        from maple.function.worker import MapleWorker, load_job_list
+        jobs = list(args.inputs)
+        if args.list_file:
+            jobs.extend(load_job_list(args.list_file))
+        if not jobs:
+            parser.print_help()
+            sys.exit(1)
+        worker = MapleWorker(cache_calculators=not args.no_cache, max_cached_calculators=args.max_cache)
+        results = worker.run_batch(jobs, fail_fast=args.fail_fast)
+        sys.exit(0 if all(r.ok for r in results) else 1)
+
+    if len(sys.argv) > 1 and sys.argv[1] == 'worker':
+        parser = argparse.ArgumentParser(
+            prog='maple worker',
+            description='Start a persistent MAPLE worker reading "input.inp [output.out]" jobs from stdin',
+        )
+        parser.add_argument('worker', help='Persistent worker subcommand')
+        parser.add_argument('--no-cache', action='store_true',
+                            help='Disable calculator caching across jobs')
+        parser.add_argument('--max-cache', type=int, default=4,
+                            help='Maximum cached calculators in memory (default: 4)')
+        args = parser.parse_args()
+        from maple.function.worker import MapleWorker
+        worker = MapleWorker(cache_calculators=not args.no_cache, max_cached_calculators=args.max_cache)
+        sys.exit(worker.serve_stream())
+
     if len(sys.argv) > 1 and sys.argv[1] == 'md':
         # MD template generator mode
         parser = argparse.ArgumentParser(

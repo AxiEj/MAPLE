@@ -381,7 +381,8 @@ class UMACalculator(FAIRChemCalculator):
             total = torch.cuda.get_device_properties(self._cuda_index).total_memory
             if max_gpu_memory is None:
                 free, _total = torch.cuda.mem_get_info(self._cuda_index)
-                cap = UMA_GPU_DEFAULT_CAP_FRACTION * free
+                own_reserved = torch.cuda.memory_reserved(self._cuda_index)
+                cap = self._resolve_default_gpu_cap_bytes(free, total, own_reserved)
             else:
                 cap = min(float(max_gpu_memory) * 2**30, float(total))
             # Hard per-process cap (process-wide; excludes the CUDA context):
@@ -396,6 +397,13 @@ class UMACalculator(FAIRChemCalculator):
         # Shared helper sets self.solvent_correction (and self.chargecalc when
         # applicable); identical contract to CalcABC.implicit_solv_init.
         init_implicit_solvent(self, implicit, solvent, self.device)
+
+    @staticmethod
+    def _resolve_default_gpu_cap_bytes(free_bytes: int, total_bytes: int, own_reserved_bytes: int = 0) -> float:
+        """Compute default per-process CUDA cap without shrinking below this process's own reservations."""
+        own = max(0, int(own_reserved_bytes))
+        free = max(0, int(free_bytes))
+        return min(float(total_bytes), float(own) + UMA_GPU_DEFAULT_CAP_FRACTION * float(free))
 
     @staticmethod
     def _default_hessian_mode(settings, direct_forces: bool, task) -> str:

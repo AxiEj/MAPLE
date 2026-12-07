@@ -135,9 +135,8 @@ class NPT(MDEnsembleBase):
                 v = self.thermostat.apply(v)
                 v, forces = integrator.lfmiddle_post_thermostat(v)
             else:
-                v_half = integrator.split_step(v, forces)
-                v, _ = self.thermostat.apply(v_half)
-                v, forces = integrator.complete_split_step(v)
+                v, forces = integrator.step(v, forces)
+                v, _ = self.thermostat.apply(v)
             self.barostat.apply(v)
             v, _ = apply_runtime_motion_projection(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
             forces = self.atoms.get_forces() * HA_PER_ANG_TO_AU

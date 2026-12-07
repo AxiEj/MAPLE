@@ -31,5 +31,7 @@ class CRescaleBarostat:
         dv_det = self._det_prefactor * (pressure - self.pressure_target)
         dv_stoch = self._noise_prefactor / np.sqrt(volume) * self.rng.standard_normal()
         mu3 = float(np.clip(1.0 + dv_det + dv_stoch, 0.5 ** 3, 2.0 ** 3))
-        self.atoms.set_cell(self.atoms.get_cell() * (mu3 ** (1.0 / 3.0)), scale_atoms=True)
+        mu = mu3 ** (1.0 / 3.0)
+        self.atoms.set_cell(self.atoms.get_cell() * mu, scale_atoms=True)
+        velocities /= mu
         return pressure

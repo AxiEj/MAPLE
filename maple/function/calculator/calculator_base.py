@@ -288,12 +288,14 @@ class CalcABC(ase.calculators.calculator.Calculator):
             corr = getattr(self, "additive_correction", None)
             if corr is not None:
                 hess = hess.astype(np.float64) + corr.evaluate_hessian(atoms)
+            if atoms.constraints:
                 from ase.constraints import FixAtoms
-                for c in atoms.constraints:
-                    if isinstance(c, FixAtoms):
-                        for idx in c.get_indices():
-                            hess[3 * idx:3 * idx + 3] = 0.0
-                            hess[:, 3 * idx:3 * idx + 3] = 0.0
+                fixed = [idx for c in atoms.constraints if isinstance(c, FixAtoms) for idx in c.get_indices()]
+                if fixed:
+                    hess = np.array(hess, copy=True)
+                    for idx in fixed:
+                        hess[3 * idx:3 * idx + 3] = 0.0
+                        hess[:, 3 * idx:3 * idx + 3] = 0.0
             return hess
         if mode == "numerical":
             if getattr(self, "solvent_correction", None) is not None:

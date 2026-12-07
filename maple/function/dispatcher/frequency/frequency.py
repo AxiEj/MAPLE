@@ -135,6 +135,7 @@ class FrequencyBase(JobABC):
         super().__init__(output)
         self.atoms, self.temperature, self.pressure_kpa = atoms, temperature, pressure_kpa
         self.symmetry_number, self.ilowfreq, self.omega0_cm1 = symmetry_number, ilowfreq, omega0_cm1
+        self.Bav_amuA2: float = GRIMME_BAV_AMU_A2
         self.nu_floor_cm1 = max(float(nu_floor_cm1), 1e-6)
         self.device = self._parse_device(device)
         self.batch_size = batch_size
@@ -222,8 +223,8 @@ class FrequencyBase(JobABC):
 
         zero_tol = 5.0
         zero_idx = np.where(np.abs(freqs_cm1) < zero_tol)[0]
-        imag_idx = np.where(freqs_cm1 < -zero_tol)[0]
-        real_idx = np.where(freqs_cm1 > zero_tol)[0]
+        imag_idx = np.where(freqs_cm1 <= -zero_tol)[0]
+        real_idx = np.where(freqs_cm1 >= zero_tol)[0]
         zero_idx = zero_idx[np.argsort(np.abs(freqs_cm1[zero_idx]))]
         imag_idx = imag_idx[np.argsort(freqs_cm1[imag_idx])]
         real_idx = real_idx[np.argsort(freqs_cm1[real_idx])]
@@ -276,7 +277,7 @@ class FrequencyBase(JobABC):
 
     def compute_thermo(self, frequencies_cm1: np.ndarray) -> ThermoResults:
         T = self.temperature
-        vib_freqs = frequencies_cm1[frequencies_cm1 > 5.0]
+        vib_freqs = frequencies_cm1[frequencies_cm1 >= 5.0]
         zpe_kjmol = 0.5 * H * C * NA * np.sum(vib_freqs) / CM_TO_M * 1e-3
         nu_eff = np.maximum(vib_freqs, self.nu_floor_cm1)
         theta_v = (H * C * (nu_eff / CM_TO_M)) / K_B
@@ -294,13 +295,13 @@ class FrequencyBase(JobABC):
                 s_m, u_m = self._grimme_entropy(nu_e, T, s_ho), u_ho
             elif self.ilowfreq == 3:
                 w = self._headgordon_weight(nu_e, getattr(self, "omega0_cm1", 100.0), getattr(self, "alpha", 4))
-                s_m = w * s_ho + (1.0 - w) * self._free_rotor_entropy(nu_e, T, getattr(self, "Bav_amuA2", None))
-                u_m = w * u_ho + (1.0 - w) * (0.5 * 8.314462618 * T)
+                s_m = w * s_ho + (1.0 - w) * self._free_rotor_entropy(nu_e, T, getattr(self, "Bav_amuA2", GRIMME_BAV_AMU_A2))
+                u_m = w * u_ho + (1.0 - w) * (0.5 * R_GAS * T)
             s_vib_total += s_m
             u_vib_total_J += u_m
 
         h_trans = 2.5 * R_GAS * T * 1e-3
-        h_rot = (1.0 if self._is_linear_molecule() else 1.5) * R_GAS * T * 1e-3
+        h_rot = 0.0 if len(self.atoms) <= 1 else (1.0 if self._is_linear_molecule() else 1.5) * R_GAS * T * 1e-3
         s_trans, s_rot = self._trans_rot_entropy()
         thermo = ThermoResults(zpe_kjmol=zpe_kjmol, h_trans_kjmol=h_trans, h_rot_kjmol=h_rot,
                                h_vib_thermal_kjmol=u_vib_total_J * 1e-3, s_trans_jmolK=s_trans,
@@ -326,12 +327,10 @@ class FrequencyBase(JobABC):
     def _free_rotor_entropy(self, nu_cm1, T, Bav_amuA2=None):
         nu_hz = np.asarray(nu_cm1, dtype=float) * (C / CM_TO_M)
         mu = H / (8.0 * np.pi ** 2 * np.where(nu_hz <= 0.0, 1e-12, nu_hz))
-        if Bav_amuA2 is not None:
-            Bav = Bav_amuA2 * AMU * ANG2_TO_M2
-            mu_eff = (mu * Bav) / (mu + Bav)
-        else:
-            mu_eff = mu
-        return 8.314462618 * (0.5 + np.log(((8.0 * np.pi ** 3 * mu_eff * K_B * T) / (H * H)) ** 0.5))
+        bav_val = GRIMME_BAV_AMU_A2 if Bav_amuA2 is None else Bav_amuA2
+        Bav = bav_val * AMU * ANG2_TO_M2
+        mu_eff = (mu * Bav) / (mu + Bav)
+        return R_GAS * (0.5 + np.log(((8.0 * np.pi ** 3 * mu_eff * K_B * T) / (H * H)) ** 0.5))
 
     def _trans_rot_entropy(self) -> Tuple[float, float]:
         T, P = self.temperature, self.pressure_kpa * 1000.0
@@ -339,6 +338,8 @@ class FrequencyBase(JobABC):
         sigma = max(self.symmetry_number, 1)
         q_trans = ((2 * np.pi * m_tot * K_B * T) / (H ** 2)) ** 1.5 * (K_B * T / P)
         s_trans = R_GAS * (np.log(q_trans) + 2.5)
+        if len(self.atoms) <= 1:
+            return s_trans, 0.0
         if self._is_linear_molecule():
             q_rot = (8 * np.pi ** 2 * np.max(I_SI) * K_B * T) / (sigma * H ** 2)
             s_rot = R_GAS * (np.log(q_rot) + 1)
@@ -351,10 +352,15 @@ class FrequencyBase(JobABC):
         I_SI = np.asarray(self.atoms.get_moments_of_inertia(vectors=False)) * AMU * ANG2_TO_M2
         return I_SI, float(np.sum(self.atoms.get_masses()) * AMU)
 
-    def _is_linear_molecule(self, tol: float = 1e-2) -> bool:
+    def _is_linear_molecule(self, tol: float = 1e-6) -> bool:
+        if len(self.atoms) <= 1:
+            return False
+        if len(self.atoms) == 2:
+            return True
         try:
-            I = np.sort(np.asarray(self.atoms.get_moments_of_inertia(vectors=False)))
-            return I[0] / max(I[-1], 1e-12) < tol
+            I = np.sort(np.asarray(self.atoms.get_moments_of_inertia(vectors=False), dtype=float))
+            total_mass = float(np.sum(self.atoms.get_masses()))
+            return bool(I[0] / max(I[-1], 1e-12) < tol and I[0] / max(total_mass, 1e-12) < 1e-4)
         except Exception:
             return len(self.atoms) == 2
 
@@ -415,7 +421,7 @@ class FrequencyBase(JobABC):
                  "Scaling factor for frequencies = 1.000000000 (already applied!)\n\n"]
         for i in range(n_to_print):
             fv = freqs[i]
-            val, tag = (0.0, "") if abs(fv) < zero_tol else ((fv, "  ***imaginary mode***") if fv < -zero_tol else (fv, ""))
+            val, tag = (0.0, "") if abs(fv) < zero_tol else ((fv, "  ***imaginary mode***") if fv <= -zero_tol else (fv, ""))
             lines.append(f"{i:6d}:  {val:10.2f} cm**-1{tag}\n")
         lines.append("\n\n")
         self.log_info(lines)
@@ -470,7 +476,7 @@ class FrequencyBase(JobABC):
             "=" * 70 + "\nVIBRATIONAL FREQUENCIES (cm^-1)\n" + "=" * 70 + "\n\n",
             f"{'Mode':>6}  {'Frequency':>12}  {'Type':<15}\n" + "-" * 40 + "\n",
         ])
-        out.extend(f"{i+1:>6}  {fr:>12.2f}  {'imaginary' if fr < -zero_tol else 'real':<15}\n" for i, fr in enumerate(nz_f))
+        out.extend(f"{i+1:>6}  {fr:>12.2f}  {'imaginary' if fr <= -zero_tol else 'real':<15}\n" for i, fr in enumerate(nz_f))
         out.extend(["\n" + "=" * 70 + "\nNORMAL MODES (XYZ Trajectory Format)\n" + "=" * 70 + "\n",
                     "# Each frame represents one vibrational mode\n# Coordinates show equilibrium position + displacement (scaled for visualization)\n\n"])
         for mi, (fr, mv) in enumerate(zip(nz_f, nz_m)):
@@ -528,6 +534,8 @@ class Frequency:
             low = _lower_keys(user)
             if "mode" in low and "method" not in low:
                 self.params.method = str(low["mode"]).lower()
+            if "verbosity" in low and "verbose" not in low:
+                self.params.verbose = int(low["verbosity"])
             if "pressure_pa" in low and "pressure_kpa" not in low:
                 try:
                     self.params.pressure_kpa = float(low["pressure_pa"]) / 1000.0
@@ -605,10 +613,10 @@ class Frequency:
         for idx, (energy, result, out) in enumerate(zip(energies, self.results, outputs), start=1):
             ana = result.get("mw", result)
             freqs = np.asarray(ana["freqs_cm1"], dtype=float)
-            real = freqs[freqs > 5.0]
+            real = freqs[freqs >= 5.0]
             gcorr = ana["thermo"].g_correction_kjmol / HARTREE_TO_KJ_PER_MOL if have_g else None
             rows.append({"member": idx, "energy": energy, "gcorr": gcorr, "G": energy + gcorr if have_g else None,
-                         "dE": None, "dG": None, "wE": None, "wG": None, "n_imag": int(np.sum(freqs < -5.0)),
+                         "dE": None, "dG": None, "wE": None, "wG": None, "n_imag": int(np.sum(freqs <= -5.0)),
                          "lowest": float(real.min()) if real.size else float("nan"), "output": out})
         T = float(self.params.temperature)
         rt_kcal = R_GAS * T / 4184.0
@@ -656,5 +664,5 @@ class Frequency:
 
 __all__ = [
     "FrequencyBase", "MWFrequency", "NonMWFrequency", "BothFrequency", "ThermoResults",
-    "FrequencyParams", "PrintParams", "FrequencyDriver",
+    "FrequencyParams", "PrintParams", "Frequency",
 ]

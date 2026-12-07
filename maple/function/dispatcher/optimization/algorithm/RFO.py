@@ -118,21 +118,45 @@ class RFO(JobABC):
         p = self.params
         w, V = np.linalg.eigh(H_mw)
         g_proj = V.T @ g_mw
-        tiny = np.abs(w) < p.evals_eps
-        w = np.where(tiny, np.where(w == 0.0, 1.0, np.sign(w)) * p.evals_eps, w)
-        s_unc = V @ (-g_proj / w)
         R2 = trust_radius * trust_radius
-        if float(np.dot(s_unc, s_unc)) <= R2:
-            return s_unc, False, float(g_mw.dot(s_unc) + 0.5 * s_unc.dot(H_mw @ s_unc))
+        w_min = float(w[0])
 
-        b = float(np.min(w)) - p.mu_margin
-
-        def _denom(mu):
-            d = w - mu
-            return np.where(np.abs(d) < p.evals_eps, np.sign(d) * p.evals_eps, d)
+        if w_min >= -p.evals_eps:
+            # Positive (semi-)definite up to rigid-body nullspace: operate on positive eigenspace
+            pos = w > p.evals_eps
+            if not np.any(pos):
+                gn = float(np.linalg.norm(g_mw))
+                s = (-trust_radius / gn) * g_mw if gn > 0.0 else np.zeros_like(g_mw)
+                return s, gn > 0.0, float(g_mw.dot(s) + 0.5 * s.dot(H_mw @ s))
+            w_act, V_act, g_act = w[pos], V[:, pos], g_proj[pos]
+            s_unc = V_act @ (-g_act / w_act)
+            if float(np.dot(s_unc, s_unc)) <= R2:
+                return s_unc, False, float(g_mw.dot(s_unc) + 0.5 * s_unc.dot(H_mw @ s_unc))
+            mu_upper = 0.0
+        else:
+            w_act, V_act, g_act = w, V, g_proj
+            mu_upper = w_min
 
         def F(mu):
-            return float(np.sum((g_proj / _denom(mu)) ** 2) - R2)
+            return float(np.sum((g_act / (w_act - mu)) ** 2) - R2)
+
+        min_margin = max(1e-14, 1e-12 * max(1.0, abs(mu_upper)))
+        margin = max(p.mu_margin, min_margin)
+        b = mu_upper - margin
+        while F(b) <= 0.0 and margin > min_margin:
+            margin = max(margin * 0.1, min_margin)
+            b = mu_upper - margin
+
+        if F(b) <= 0.0:
+            # Hard case (genuinely indefinite Hessian with gradient orthogonal to minimum eigenspace)
+            keep = (w - w_min) > p.evals_eps
+            coeffs = np.zeros_like(g_proj)
+            coeffs[keep] = -g_proj[keep] / (w[keep] - w_min)
+            s_par = V @ coeffs
+            rem = max(R2 - float(np.dot(s_par, s_par)), 0.0)
+            sign = -1.0 if g_proj[0] >= 0.0 else 1.0
+            s = s_par + sign * np.sqrt(rem) * V[:, 0]
+            return s, True, float(g_mw.dot(s) + 0.5 * s.dot(H_mw @ s))
 
         a = b - 1.0
         for _ in range(p.max_bisect_it):
@@ -148,7 +172,7 @@ class RFO(JobABC):
                 lo = mid
             if abs(hi - lo) < 1e-12:
                 break
-        s = V @ (-g_proj / _denom(0.5 * (lo + hi)))
+        s = V_act @ (-g_act / (w_act - 0.5 * (lo + hi)))
         nrm = float(np.linalg.norm(s))
         if nrm > 0.0:
             s *= trust_radius / nrm

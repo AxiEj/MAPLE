@@ -1,11 +1,11 @@
-"""Formal invariant verification for MAPLE: SymPy symbolic proofs & runnable counterexamples.
+"""Formal invariant verification for MAPLE: SymPy symbolic proofs & fixed-invariant regression tests.
 
 Part A (Tests 1-10): Machine-checked symbolic proofs (SymPy) of implicit mathematical
 and physical invariants that HOLD across MAPLE's algorithms.
 
-Part B (Tests 11-22): Concrete, executable counterexamples to 12 implicit invariants
-that are VIOLATED in MAPLE's mainline codebase. Each test executes the real MAPLE code
-and asserts the exact violation so every counterexample is reproducible and auditable.
+Part B (Tests 11-22): Regression tests verifying all 12 implicit invariants whose
+counterexamples (CE-1..CE-12) were discovered on mainline (29afeaff) and subsequently
+fixed on this branch.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ from maple.function.dispatcher.frequency.frequency import (
     C,
     CM_TO_M,
     Frequency,
+    GRIMME_BAV_AMU_A2,
     HA_AMU_A2_TO_CM1,
     HARTREE_J,
     HARTREE_TO_KCAL_PER_MOL,
@@ -295,63 +296,68 @@ def test_proof_10_additive_solvation_gradient_hessian_and_fixatoms_commutation()
 
 
 # =============================================================================
-# PART B: RUNNABLE COUNTEREXAMPLES TO VIOLATED IMPLICIT INVARIANTS (12 REAL BUGS)
+# PART B: REGRESSION TESTS FOR THE 12 MAINLINE INVARIANT VIOLATIONS (CE-1..CE-12)
 # =============================================================================
 
-def test_counterexample_01_frequency_mode_vanishes_at_exact_5_cm1(tmp_path):
-    """CE-1 (frequency.py:_compute_mw): Violates mode conservation len(freqs) == 3N.
-    Because masks are |nu|<5.0, nu<-5.0, nu>5.0, a mode with nu == 5.0 cm^-1 vanishes!"""
+def test_invariant_01_frequency_preserves_all_3N_modes_at_exact_boundary(tmp_path):
+    """CE-1 fixed (frequency.py:_compute_mw): Mode conservation len(freqs) == 3N holds
+    even at exact IEEE-754 boundary |nu| == 5.0 cm^-1 (positive and negative)."""
     at = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     at.set_masses([1.0, 1.0])
     mw = MWFrequency(str(tmp_path / "ce1.out"), at)
     mw.verbosity = 0
     lam_5 = (5.0 / HA_AMU_A2_TO_CM1) ** 2
-    # Sweep +-4 ULPs around lam_5 to find the exact float64 Hessian whose eigenvalue yields nu == 5.0 bit-for-bit
     cands = [lam_5]
     lo = hi = lam_5
     for _ in range(4):
         lo = float(np.nextafter(lo, 0.0))
         hi = float(np.nextafter(hi, np.inf))
         cands.extend([lo, hi])
-    dropped = None
-    for lam in cands:
-        k = 0.5 * lam
-        H = np.zeros((6, 6), dtype=np.float64)
-        H[0, 0] = H[3, 3] = k
-        H[0, 3] = H[3, 0] = -k
-        freqs, modes = mw.compute_frequencies(H)
-        if len(freqs) < 3 * len(at):
-            dropped = (freqs, modes)
-            break
-    # COUNTEREXAMPLE: 3N = 6 modes expected, but only 5 survive!
-    assert dropped is not None
-    assert len(dropped[0]) == 5 != 3 * len(at)
-    assert dropped[1].shape[0] == 5
+    hit_exact_pos = hit_exact_neg = False
+    for sign in (1.0, -1.0):
+        for lam in cands:
+            k = 0.5 * sign * lam
+            H = np.zeros((6, 6), dtype=np.float64)
+            H[0, 0] = H[3, 3] = k
+            H[0, 3] = H[3, 0] = -k
+            freqs, modes = mw.compute_frequencies(H)
+            assert len(freqs) == 3 * len(at)
+            assert modes.shape == (3 * len(at), 3 * len(at))
+            if any(f == 5.0 for f in freqs):
+                hit_exact_pos = True
+            if any(f == -5.0 for f in freqs):
+                hit_exact_neg = True
+    assert hit_exact_pos and hit_exact_neg
 
 
-def test_counterexample_02_frequency_all_exports_nonexistent_symbol():
-    """CE-2 (frequency.py:__all__): Violates invariant that all names in __all__ exist."""
-    assert "FrequencyDriver" in freq_mod.__all__
-    assert not hasattr(freq_mod, "FrequencyDriver")
-    with pytest.raises(AttributeError):
-        exec("from maple.function.dispatcher.frequency.frequency import *", {})
+def test_invariant_02_frequency_all_exports_only_valid_symbols():
+    """CE-2 fixed (frequency.py:__all__): Every symbol in __all__ exists and wildcard import succeeds."""
+    assert "Frequency" in freq_mod.__all__
+    assert "FrequencyDriver" not in freq_mod.__all__
+    for name in freq_mod.__all__:
+        assert hasattr(freq_mod, name), f"Missing exported symbol: {name}"
+    ns = {}
+    exec("from maple.function.dispatcher.frequency.frequency import *", ns)
+    assert ns["Frequency"] is Frequency
 
 
-def test_counterexample_03_monatomic_thermo_produces_inf_gibbs(tmp_path):
-    """CE-3 (frequency.py:compute_thermo): Monatomic ideal gas yields S_rot = -inf, G_corr = +inf."""
+def test_invariant_03_monatomic_thermo_is_finite_with_zero_rotation(tmp_path):
+    """CE-3 fixed (frequency.py:compute_thermo): Monatomic ideal gas has zero rotation and finite G_corr."""
     ar = Atoms("Ar", positions=[[0.0, 0.0, 0.0]])
     mw = MWFrequency(str(tmp_path / "ce3.out"), ar)
     mw.verbosity = 0
-    thermo = mw.compute_thermo(np.zeros(3))
-    # COUNTEREXAMPLE: monatomic atom misclassified as linear -> q_rot=0 -> S_rot=-inf, G=+inf
-    assert bool(mw._is_linear_molecule()) is True
-    assert math.isinf(thermo.s_rot_jmolK) and thermo.s_rot_jmolK < 0
-    assert math.isinf(thermo.g_correction_kjmol) and thermo.g_correction_kjmol > 0
+    freqs, modes = mw.compute_frequencies(np.zeros((3, 3)))
+    assert len(freqs) == 3 and modes.shape == (3, 3)
+    thermo = mw.compute_thermo(freqs)
+    assert mw._is_linear_molecule() is False
+    assert thermo.h_rot_kjmol == 0.0
+    assert thermo.s_rot_jmolK == 0.0
+    assert math.isfinite(thermo.s_trans_jmolK) and thermo.s_trans_jmolK > 0.0
+    assert math.isfinite(thermo.g_correction_kjmol)
 
 
-def test_counterexample_04_long_alkane_misclassified_as_linear(tmp_path):
-    """CE-4 (frequency.py:_is_linear_molecule): tol=1e-2 misclassifies 3D nonlinear C26H54 as linear."""
-    # Construct realistic zigzag all-trans polyethylene/alkane chain C26H54 (3D non-collinear!)
+def test_invariant_04_long_alkane_classified_nonlinear_and_linear_molecules_linear(tmp_path):
+    """CE-4 fixed (frequency.py:_is_linear_molecule): 3D C26H54 is nonlinear while true linear species are linear."""
     coords, syms = [], []
     for i in range(26):
         x = i * 1.26
@@ -364,43 +370,53 @@ def test_counterexample_04_long_alkane_misclassified_as_linear(tmp_path):
     coords.append([25 * 1.26 + 0.89, 0.44, 0.0]); syms.append("H")
     alkane = Atoms(symbols=syms, positions=coords)
 
-    mw = MWFrequency(str(tmp_path / "ce4.out"), alkane)
-    I = np.sort(alkane.get_moments_of_inertia(vectors=False))
-    # Physically strictly 3D nonlinear (I_min > 100 amu*A^2, MD module correctly says False),
-    # yet frequency._is_linear_molecule(tol=1e-2) returns True and drops 1 rotational DOF!
-    assert I[0] > 100.0
+    mw_alk = MWFrequency(str(tmp_path / "ce4_alk.out"), alkane)
     assert md_is_linear(alkane) is False
-    assert bool(mw._is_linear_molecule()) is True
+    assert mw_alk._is_linear_molecule() is False
+
+    h2o = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+    assert MWFrequency(str(tmp_path / "ce4_h2o.out"), h2o)._is_linear_molecule() is False
+
+    co2_noisy = Atoms("CO2", positions=[[0.0, 0.0, 0.0], [1.16, 1e-5, 0.0], [-1.16, -1e-5, 0.0]])
+    assert MWFrequency(str(tmp_path / "ce4_co2.out"), co2_noisy)._is_linear_molecule() is True
+
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+    assert MWFrequency(str(tmp_path / "ce4_h2.out"), h2)._is_linear_molecule() is True
 
 
-def test_counterexample_05_ilowfreq3_diverges_unboundedly_as_nu_to_zero(tmp_path):
-    """CE-5 (frequency.py:compute_thermo): ilowfreq=3 defaults Bav_amuA2=None, so S_vib -> +inf as nu -> 0+."""
+def test_invariant_05_ilowfreq3_bounded_as_nu_to_zero(tmp_path):
+    """CE-5 fixed (frequency.py:compute_thermo): ilowfreq=3 defaults Bav_amuA2=GRIMME_BAV_AMU_A2 so S_vib saturates."""
     h2o = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
     mw2 = MWFrequency(str(tmp_path / "ce5_2.out"), h2o, ilowfreq=2, nu_floor_cm1=1e-6)
     mw3 = MWFrequency(str(tmp_path / "ce5_3.out"), h2o, ilowfreq=3, nu_floor_cm1=1e-6)
+    assert mw3.Bav_amuA2 == GRIMME_BAV_AMU_A2
 
     s2_vals = [mw2._grimme_entropy(nu, 298.15, 0.0) for nu in (1e-4, 1e-6, 1e-8)]
     s3_vals = [mw3._free_rotor_entropy(nu, 298.15, getattr(mw3, "Bav_amuA2", None)) for nu in (1e-4, 1e-6, 1e-8)]
-    # Grimme (ilowfreq=2) saturates cleanly (< 0.05 J/mol/K change across 4 decades);
-    # Minenkov (ilowfreq=3, Bav=None) diverges logarithmically by > 35 J/mol/K across the same 4 decades!
     assert abs(s2_vals[-1] - s2_vals[0]) < 0.05
-    assert (s3_vals[-1] - s3_vals[0]) > 35.0
+    assert abs(s3_vals[-1] - s3_vals[0]) < 0.05
+    # Even explicit None falls back to GRIMME_BAV_AMU_A2 rather than diverging
+    assert abs(mw3._free_rotor_entropy(1e-8, 298.15, None) - mw3._free_rotor_entropy(1e-4, 298.15, None)) < 0.05
 
 
-def test_counterexample_06_freq_verbosity_key_silently_dropped(tmp_path):
-    """CE-6 (command_control.py vs frequency.py): CommandControl.DEFAULTS['freq'] defines 'verbosity',
-    but FrequencyParams expects 'verbose', silently dropping #freq(verbosity=10)!"""
-    cc = CommandControl.from_settings(["#model=ani2x", "#freq(verbosity=10)"])
-    assert cc.params["verbosity"] == 10
+def test_invariant_06_freq_verbosity_and_verbose_both_propagate(tmp_path):
+    """CE-6 fixed (command_control.py vs frequency.py): Both #freq(verbosity=10) and #freq(verbose=10) set verbose=10."""
     at = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-    job = Frequency(str(tmp_path / "ce6.out"), at, paras=cc.as_dict())
-    # COUNTEREXAMPLE: user requested verbosity=10, Frequency silently stays at verbose=1!
-    assert job.params.verbose == 1
+
+    cc_vty = CommandControl.from_settings(["#model=ani2x", "#freq(verbosity=10)"])
+    assert Frequency(str(tmp_path / "ce6_1.out"), at, paras=cc_vty.as_dict()).params.verbose == 10
+
+    cc_v = CommandControl.from_settings(["#model=ani2x", "#freq(verbose=10)"])
+    assert Frequency(str(tmp_path / "ce6_2.out"), at, paras=cc_v.as_dict()).params.verbose == 10
+
+    cc_def = CommandControl.from_settings(["#model=ani2x", "#freq"])
+    assert Frequency(str(tmp_path / "ce6_3.out"), at, paras=cc_def.as_dict()).params.verbose == 1
 
 
-def test_counterexample_07_calcabc_analytic_hessian_ignores_fixatoms_without_correction():
-    """CE-7 (calculator_base.py:get_hessian): Analytic Hessian omits FixAtoms zeroing when
-    additive_correction is None, violating parity with numerical mode & composed mode."""
+def test_invariant_07_calcabc_analytic_hessian_masks_fixatoms_without_correction():
+    """CE-7 fixed (calculator_base.py:get_hessian): Analytic Hessian zeroes FixAtoms rows/cols even without additive_correction."""
+    raw_eye = np.eye(6)
+
     class _QuadCalc(CalcABC):
         MODEL_NAMES = ("_ce7_quad",)
         MODEL_ENERGY_UNIT = "hartree"
@@ -423,7 +439,7 @@ def test_counterexample_07_calcabc_analytic_hessian_ignores_fixatoms_without_cor
             return out
 
         def _analytic_hessian(self, atoms):
-            return np.eye(3 * len(atoms))
+            return raw_eye
 
     at = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
     at.set_constraint(FixAtoms(indices=[0]))
@@ -431,38 +447,62 @@ def test_counterexample_07_calcabc_analytic_hessian_ignores_fixatoms_without_cor
 
     calc.hessian = "numerical"
     H_num = calc.get_hessian(at)
-    assert np.allclose(H_num[:3, :], 0.0) and np.allclose(H_num[:, :3], 0.0)
-
     calc.hessian = "analytic"
     H_ana = calc.get_hessian(at)
-    # COUNTEREXAMPLE: analytic mode without additive_correction leaves fixed atom block = I_3!
-    assert np.allclose(np.diag(H_ana)[:3], 1.0)
+
+    assert np.allclose(H_ana[:3, :], 0.0) and np.allclose(H_ana[:, :3], 0.0)
+    assert np.allclose(H_ana, H_num, atol=1e-10)
+    # Must not mutate caller-owned cached matrix in-place
+    assert np.allclose(np.diag(raw_eye), 1.0)
 
 
-def test_counterexample_08_rfo_moves_uphill_on_indefinite_hessian(tmp_path):
-    """CE-8 (RFO.py:_rfo_step_mw): When H_mw is indefinite (w_min < 0) and ||s_unc|| <= R,
-    RFO skips the level shift mu < w_min and takes an UPHILL step (g^T s > 0)."""
+def test_invariant_08_rfo_strictly_descends_on_indefinite_and_hard_case_hessians(tmp_path):
+    """CE-8 fixed (RFO.py:_rfo_step_mw): Always shifts below min(0, w_min) on indefinite Hessians (incl. hard case)."""
     at = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
     rfo = RFO(at, str(tmp_path / "ce8.out"), paras={"trust_radius_init": 0.2, "verbose": 0})
-    H_mw = np.diag([-2.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-    g_mw = np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0])  # ||-H^-1 g|| = 0.05 <= R = 0.2
-    s_mw, on_boundary, model_change = rfo._rfo_step_mw(H_mw, g_mw, trust_radius=0.2)
-    # COUNTEREXAMPLE: step climbs UPHILL along negative curvature (g^T s > 0 and model_change > 0)!
-    assert on_boundary is False
-    assert float(np.dot(g_mw, s_mw)) > 0.0
-    assert model_change > 0.0
+    H_indef = np.diag([-2.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+
+    # Case 1: Indefinite Hessian with ||s_unc|| <= R -> must level-shift to boundary and descend!
+    g_mw = np.array([0.1, 0.0, 0.0, 0.0, 0.0, 0.0])
+    s_mw, on_boundary, model_change = rfo._rfo_step_mw(H_indef, g_mw, trust_radius=0.2)
+    assert on_boundary is True
+    assert np.isclose(np.linalg.norm(s_mw), 0.2, rtol=1e-6)
+    assert float(np.dot(g_mw, s_mw)) < 0.0
+    assert model_change < 0.0
+
+    # Case 2: Moré-Sorensen hard case (gradient orthogonal to negative-curvature eigenvector)
+    g_hard = np.array([0.0, 0.1, 0.0, 0.0, 0.0, 0.0])
+    s_hard, on_b_hard, mc_hard = rfo._rfo_step_mw(H_indef, g_hard, trust_radius=0.2)
+    assert on_b_hard is True
+    assert np.isclose(np.linalg.norm(s_hard), 0.2, rtol=1e-6)
+    assert float(np.dot(g_hard, s_hard)) <= 0.0
+    assert mc_hard < 0.0
+
+    # Case 3: Strictly PD Hessian with small Newton step stays interior
+    H_pd = np.diag([2.0, 2.0, 2.0, 2.0, 2.0, 2.0])
+    s_pd, on_b_pd, mc_pd = rfo._rfo_step_mw(H_pd, g_mw, trust_radius=0.2)
+    assert on_b_pd is False
+    assert np.allclose(s_pd, -g_mw / 2.0)
+    assert mc_pd < 0.0
+
+    # Case 4: PSD Hessian with rigid-body zero modes avoids drift and stays interior
+    H_psd = np.diag([-1e-15, 0.0, 1e-15, 2.0, 2.0, 2.0])
+    g_vib = np.array([0.0, 0.0, 0.0, 0.1, 0.0, 0.0])
+    s_psd, on_b_psd, mc_psd = rfo._rfo_step_mw(H_psd, g_vib, trust_radius=0.2)
+    assert on_b_psd is False
+    assert np.allclose(s_psd, np.array([0.0, 0.0, 0.0, -0.05, 0.0, 0.0]))
+    assert mc_psd < 0.0
 
 
-def test_counterexample_09_npt_vrescale_applies_thermostat_to_half_step_velocity(tmp_path):
-    """CE-9 (npt.py:_run_simulation): NPT with thermostat='v-rescale' passes half-step velocity
-    v(t+dt/2) into VRescaleThermostat.apply instead of full-step velocity (Bussi Eq. A7 bug)."""
+def test_invariant_09_npt_vrescale_applies_thermostat_to_full_step_velocity(tmp_path):
+    """CE-9 fixed (npt.py:_run_simulation): NPT(thermostat='v-rescale') passes full-step velocity to VRescaleThermostat."""
     class _ConstForceCalc(Calculator):
         implemented_properties = ["energy", "forces", "stress"]
 
         def calculate(self, atoms=None, properties=None, system_changes=None):
             n = len(atoms)
             f = np.zeros((n, 3))
-            f[0, 0] = 0.5  # strong non-zero force so v_half != v_full!
+            f[0, 0] = 0.5
             f[1, 0] = -0.5
             self.results = {"energy": 0.0, "forces": f, "stress": np.zeros(6)}
 
@@ -484,20 +524,15 @@ def test_counterexample_09_npt_vrescale_applies_thermostat_to_half_step_velocity
 
     npt.thermostat.apply = _spy_apply
     npt._run_simulation(v_init, velocity_representation="standard", n_steps=1)
-    # With v_init = 0 and constant force F, v_half = 0.5 * F * dt / m != v_full = F * dt / m!
     from maple.function.dispatcher.md.utils import AMU_TO_AU, FS_TO_AU
     f_au = np.array([[0.5, 0, 0], [-0.5, 0, 0]]) * HA_PER_ANG_TO_AU
     m_au = at.get_masses()[:, None] * AMU_TO_AU
-    v_half_expected = 0.5 * f_au / m_au * (0.5 * FS_TO_AU)
     v_full_expected = 1.0 * f_au / m_au * (0.5 * FS_TO_AU)
-    # COUNTEREXAMPLE: thermostat received v_half, NOT v_full!
-    assert np.allclose(seen["v_arg"], v_half_expected, rtol=1e-12)
-    assert not np.allclose(seen["v_arg"], v_full_expected, rtol=1e-2)
+    assert np.allclose(seen["v_arg"], v_full_expected, rtol=1e-12)
 
 
-def test_counterexample_10_crescale_barostat_does_not_rescale_velocities():
-    """CE-10 (crescale.py:apply): Cell scales by mu != 1, but velocities are NOT scaled by 1/mu
-    (violating Bernetti & Bussi 2020 Eq. 8 phase-space volume preservation)."""
+def test_invariant_10_crescale_barostat_rescales_velocities_inversely():
+    """CE-10 fixed (crescale.py:apply): Cell/positions scale by mu and velocities scale by 1/mu (Bernetti & Bussi Eq. 8)."""
     class _HighStressCalc(Calculator):
         implemented_properties = ["energy", "forces", "stress"]
 
@@ -513,44 +548,60 @@ def test_counterexample_10_crescale_barostat_does_not_rescale_velocities():
     vol_before = at.get_volume()
     ret = baro.apply(v)
     vol_after = at.get_volume()
-    # COUNTEREXAMPLE: volume changed dramatically (> 10%), yet v is untouched and not returned!
+    mu = (vol_after / vol_before) ** (1.0 / 3.0)
     assert abs(vol_after - vol_before) / vol_before > 0.1
     assert isinstance(ret, float)
-    assert np.array_equal(v, v_before)
+    assert np.allclose(v, v_before / mu, rtol=1e-12)
 
 
-def test_counterexample_11_dcd_writer_corrupts_header_magic_nset_and_timestep(tmp_path):
-    """CE-11 (dcd_writer.py): Truncates sub-ps timestep to 0, writes int 84 instead of b'CORD',
-    writes NSET into word 2 (NSAVC), and flips is_periodic to True on open_for_append."""
-    dcd_path = tmp_path / "traj.dcd"
-    at = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
-    with DCDWriter(dcd_path, natoms=2, timestep=1.0, is_periodic=False) as w:
-        w.write_frame(at)
-        w.write_frame(at)
+def test_invariant_11_dcd_writer_writes_valid_charmm_header_and_appends_cleanly(tmp_path):
+    """CE-11 fixed (dcd_writer.py): Valid b'CORD' magic, NSET at word 1, AKMA float32 DELTA, and preserved periodicity."""
+    for is_periodic in (False, True):
+        dcd_path = tmp_path / f"traj_{is_periodic}.dcd"
+        at = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]],
+                   cell=[10, 10, 10] if is_periodic else None, pbc=is_periodic)
+        with DCDWriter(dcd_path, natoms=2, timestep=1.0, is_periodic=is_periodic, first_step=5) as w:
+            w.write_frame(at, step=6)
+            w.write_frame(at, step=7)
 
-    raw = dcd_path.read_bytes()
-    hdr_words = struct.unpack("<21i", raw[4:88])
-    # COUNTEREXAMPLE 1: word 0 is integer 84 (b'T\x00\x00\x00'), NOT CHARMM magic b'CORD'!
-    assert raw[4:8] != b"CORD" and hdr_words[0] == 84
-    # COUNTEREXAMPLE 2: word 1 (NSET) is 0; nframes=2 was written into word 2 (NSAVC)!
-    assert hdr_words[1] == 0 and hdr_words[2] == 2
-    # COUNTEREXAMPLE 3: open_for_append loses timestep=1.0 fs -> 0.0 AND flips is_periodic -> True!
-    with DCDWriter.open_for_append(dcd_path) as app:
-        assert app.timestep == 0.0  # lost 1.0 fs!
-        assert app.is_periodic is True  # was False!
+        raw = dcd_path.read_bytes()
+        assert raw[4:8] == b"CORD"
+        nset, istart, nsavc, nstep = struct.unpack_from("<4i", raw, 8)
+        qcrystal = struct.unpack_from("<i", raw, 4 + 40)[0]
+        assert nset == 2 and istart == 5 and nsavc == 1 and nstep == 7
+        assert qcrystal == (1 if is_periodic else 0)
+
+        with DCDWriter.open_for_append(dcd_path) as app:
+            assert np.isclose(app.timestep, 1.0, rtol=1e-6)
+            assert app.is_periodic is is_periodic
+            assert app.first_step == 5
+            assert app._nframes == 2
+            app.write_frame(at, step=8)
+
+        raw2 = dcd_path.read_bytes()
+        nset2, _, _, nstep2 = struct.unpack_from("<4i", raw2, 8)
+        assert nset2 == 3 and nstep2 == 8
 
 
-def test_counterexample_12_uma_default_gpu_cap_below_own_process_reservation():
-    """CE-12 (_uma_calculator.py:383): Default cap = 0.9 * mem_get_info().free / total ignores
-    this process's own PyTorch reservations, yielding a cap BELOW active process memory!"""
-    from maple.function.calculator.uma._uma_calculator import UMA_GPU_DEFAULT_CAP_FRACTION
+def test_invariant_12_uma_default_gpu_cap_respects_own_process_reservation():
+    """CE-12 fixed (_uma_calculator.py): Default CUDA cap preserves this process's own reservations."""
+    from maple.function.calculator.uma._uma_calculator import UMACalculator, UMA_GPU_DEFAULT_CAP_FRACTION
 
-    total_bytes = 8 * (1024 ** 3)     # 8 GiB GPU
-    own_reserved = 5 * (1024 ** 3)    # 5 GiB already reserved by this process
-    free_bytes = total_bytes - own_reserved  # 3 GiB reported by torch.cuda.mem_get_info()
-    # Exact formula in UMACalculator.__init__ lines 383-391:
-    computed_cap = UMA_GPU_DEFAULT_CAP_FRACTION * free_bytes
-    computed_fraction = computed_cap / total_bytes
-    # COUNTEREXAMPLE: computed cap (2.7 GiB, 33.75%) < own_reserved (5.0 GiB, 62.5%)!
-    assert computed_cap < own_reserved
-    assert computed_fraction < (own_reserved / total_bytes)
+    gib = 1024 ** 3
+    total = 8 * gib
+
+    # Fresh process (0 reserved, 8 GiB free) -> 0.9 * 8 = 7.2 GiB
+    assert np.isclose(UMACalculator._resolve_default_gpu_cap_bytes(total, total, 0), UMA_GPU_DEFAULT_CAP_FRACTION * total)
+
+    # Another job uses 4 GiB (0 own reserved, 4 GiB free) -> 0.9 * 4 = 3.6 GiB
+    assert np.isclose(UMACalculator._resolve_default_gpu_cap_bytes(4 * gib, total, 0), UMA_GPU_DEFAULT_CAP_FRACTION * 4 * gib)
+
+    # This process already reserved 5 GiB (3 GiB free) -> cap = 5 + 0.9*3 = 7.7 GiB >= 5.0 GiB!
+    cap = UMACalculator._resolve_default_gpu_cap_bytes(3 * gib, total, 5 * gib)
+    assert cap >= 5 * gib
+    assert np.isclose(cap, 5 * gib + UMA_GPU_DEFAULT_CAP_FRACTION * 3 * gib)
+    assert cap <= total
+
+    # Mixed: this process reserved 5 GiB, another job uses 2 GiB (1 GiB free) -> cap = 5.9 GiB
+    cap_mix = UMACalculator._resolve_default_gpu_cap_bytes(1 * gib, total, 5 * gib)
+    assert 5 * gib <= cap_mix < 6 * gib

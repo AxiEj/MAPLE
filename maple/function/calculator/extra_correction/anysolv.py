@@ -92,7 +92,10 @@ ANYSOLV_SOURCE_SHA256 = {
 }
 
 _MODELS: dict = {}
+_VALIDATED_SOURCES: set = set()
+_VALIDATED_CHECKPOINTS: set = set()
 _LOCK = threading.Lock()
+SUPPORTED_ANYSOLV_EXECUTION_MODES = ("general", "fast_pt_fp32", "fast_gpu_fp32")
 
 
 def _sha256(path: Path) -> str:
@@ -236,13 +239,20 @@ class AnySolvCorrection:
     supports_pbc = False
 
     def __init__(self, solvent: str, source_root, model_path=None, device="cpu",
-                 hessian_chunk=None, tf32: bool = False):
+                 hessian_chunk=None, tf32: bool = False, execution_mode: str = "general"):
+        import warnings
+
         if hessian_chunk is not None and (
                 isinstance(hessian_chunk, bool) or not isinstance(hessian_chunk, int)
                 or hessian_chunk < 1):
             raise ValueError("AnySolv hessian_chunk must be a positive integer (rows per pass).")
         if not isinstance(tf32, bool):
             raise ValueError("AnySolv tf32 must be true or false.")
+        exec_mode = str(execution_mode or "general").strip().lower()
+        if exec_mode not in SUPPORTED_ANYSOLV_EXECUTION_MODES:
+            raise ValueError(
+                f"AnySolv execution_mode must be one of {SUPPORTED_ANYSOLV_EXECUTION_MODES}; got {execution_mode!r}."
+            )
         root = Path(source_root).expanduser().resolve()
         default = Path(__file__).resolve().parents[1] / "model" / "anysolv" / "model_moe.pt"
         checkpoint = Path(model_path).expanduser().resolve() if model_path else default
@@ -252,27 +262,60 @@ class AnySolvCorrection:
             )
         device = str(device)
         device = "cuda:0" if device == "cuda" else device
+        if exec_mode == "fast_gpu_fp32" and not device.startswith("cuda"):
+            warnings.warn(
+                "AnySolv execution_mode='fast_gpu_fp32' requires CUDA; falling back to 'general' on CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            exec_mode = "general"
+
         key = (str(root), str(checkpoint), device)
         with _LOCK:
-            if key not in _MODELS:
+            if str(root) not in _VALIDATED_SOURCES:
                 _validate_source(root)
+                _VALIDATED_SOURCES.add(str(root))
+            if str(checkpoint) not in _VALIDATED_CHECKPOINTS:
                 actual = _sha256(checkpoint)
                 if actual != ANYSOLV_CHECKPOINT_SHA256:
                     raise ValueError(
                         f"AnySolv checkpoint SHA256 {actual} does not match "
                         f"{ANYSOLV_CHECKPOINT_SHA256}."
                     )
-                package = _import_source(root)
-                data_module = importlib.import_module("anysolv.data")
-                solvent_module = importlib.import_module("anysolv.solvent")
-                model = package.load_model(
+                _VALIDATED_CHECKPOINTS.add(str(checkpoint))
+            package = _import_source(root)
+            data_module = importlib.import_module("anysolv.data")
+            solvent_module = importlib.import_module("anysolv.solvent")
+            if exec_mode == "general":
+                if key not in _MODELS:
+                    model = package.load_model(
+                        checkpoint,
+                        device=device,
+                        dtype=torch.float32,
+                        inference_settings=package.InferenceSettings(),
+                    )
+                    _MODELS[key] = (model, data_module.build_atomic_data, solvent_module.get_solvent_vector)
+                self._model, self._build_data, get_vector = _MODELS[key]
+            else:
+                # Composition/solvent-locked strict-FP32 accelerated MoE-merged instance (never shared across compositions)
+                inf_settings = package.InferenceSettings(
+                    execution_mode="umas_fast_gpu" if exec_mode == "fast_gpu_fp32" else "umas_fast_pytorch",
+                    tf32=bool(tf32),
+                    merge_mole=True,
+                    compile=(exec_mode == "fast_gpu_fp32"),
+                    use_quaternion_wigner=True,
+                )
+                self._model = package.load_model(
                     checkpoint,
                     device=device,
                     dtype=torch.float32,
-                    inference_settings=package.InferenceSettings(),
+                    inference_settings=inf_settings,
                 )
-                _MODELS[key] = (model, data_module.build_atomic_data, solvent_module.get_solvent_vector)
-        self._model, self._build_data, get_vector = _MODELS[key]
+                self._build_data = data_module.build_atomic_data
+                get_vector = solvent_module.get_solvent_vector
+
+        self._general_cache_key = key
+        self.execution_mode = exec_mode
         self.solvent = str(solvent).strip().lower()
         self._solvent_vector = get_vector(
             self.solvent, eps_transform=getattr(self._model, "eps_transform", None)
@@ -300,6 +343,7 @@ class AnySolvCorrection:
             "anysolv_source_root": str(self.source_root),
             "anysolv_source_revision": ANYSOLV_SOURCE_REVISION,
             "device": self.device,
+            "execution_mode": self.execution_mode,
             "model_dtype": ("float32, TF32 matmuls (tf32=true, opt-in)" if self.tf32
                             else "float32 (TF32 off)"),
             "hessian_rows": (f"vmapped blocks of {self.hessian_chunk} rows"
@@ -465,7 +509,7 @@ class AnySolvCorrection:
         members = list(atoms_list)
         if not members:
             return [], []
-        if len(members) == 1 or self._build_data is not self._default_build_data:
+        if len(members) == 1 or self._build_data is not self._default_build_data or self.execution_mode != "general":
             es, fs = [], []
             for atoms in members:
                 e, f = self.evaluate(atoms, need_forces=need_forces)
@@ -525,23 +569,47 @@ class AnySolvCorrection:
             start += size
         return energies, forces
 
+    def _general_model_for_hessian(self):
+        """Return the unmerged FP32 model for exact double-autograd analytic Hessians."""
+        if self.execution_mode == "general":
+            return self._model
+        key = self._general_cache_key
+        with _LOCK:
+            if key not in _MODELS:
+                package = _import_source(self.source_root)
+                data_module = importlib.import_module("anysolv.data")
+                solvent_module = importlib.import_module("anysolv.solvent")
+                model = package.load_model(
+                    self.checkpoint,
+                    device=self.device,
+                    dtype=torch.float32,
+                    inference_settings=package.InferenceSettings(),
+                )
+                _MODELS[key] = (model, data_module.build_atomic_data, solvent_module.get_solvent_vector)
+            return _MODELS[key][0]
+
     def evaluate_hessian(self, atoms) -> np.ndarray:
         """Analytic correction Hessian (Hartree/Angstrom^2) by double autograd."""
         use_fast = self._build_data is self._default_build_data
-        with self._energy_only_heads(), _matmul_precision(self.tf32), torch.enable_grad():
-            # Graph built under the same precision settings as evaluate().
-            data = self._build_batch_data([atoms]) if use_fast else self._data(atoms)
-            data["pos"].requires_grad_(True)
-            out = self._model(data)
-            energy = self._unwrap(out["energy"], "energy").reshape(-1)[0] * self._rmsd + self._mean
-            (gradient,) = torch.autograd.grad(energy, data["pos"], create_graph=True)
-            chunk = self.hessian_chunk
-            if chunk is None and data["pos"].is_cuda:
-                # Auto-vmap small/medium graphs where CUDA launch overhead dominates;
-                # large graphs (>1600 units, e.g. 74-atom glycosides) keep row-by-row.
-                units = int(data["pos"].shape[0]) + int(data["edge_index"].shape[1])
-                if units <= 1600:
-                    chunk = min(36, gradient.numel())
-            rows = hessian_rows(gradient.reshape(-1), data["pos"], chunk)
-            hessian_ev = rows.detach().cpu().numpy().astype(np.float64)
-        return 0.5 * (hessian_ev + hessian_ev.T) / EV_PER_HARTREE
+        saved_model = self._model
+        self._model = self._general_model_for_hessian()
+        try:
+            with self._energy_only_heads(), _matmul_precision(self.tf32), torch.enable_grad():
+                # Graph built under the same precision settings as evaluate().
+                data = self._build_batch_data([atoms]) if use_fast else self._data(atoms)
+                data["pos"].requires_grad_(True)
+                out = self._model(data)
+                energy = self._unwrap(out["energy"], "energy").reshape(-1)[0] * self._rmsd + self._mean
+                (gradient,) = torch.autograd.grad(energy, data["pos"], create_graph=True)
+                chunk = self.hessian_chunk
+                if chunk is None and data["pos"].is_cuda:
+                    # Auto-vmap small/medium graphs where CUDA launch overhead dominates;
+                    # large graphs (>1600 units, e.g. 74-atom glycosides) keep row-by-row.
+                    units = int(data["pos"].shape[0]) + int(data["edge_index"].shape[1])
+                    if units <= 1600:
+                        chunk = min(36, gradient.numel())
+                rows = hessian_rows(gradient.reshape(-1), data["pos"], chunk)
+                hessian_ev = rows.detach().cpu().numpy().astype(np.float64)
+            return 0.5 * (hessian_ev + hessian_ev.T) / EV_PER_HARTREE
+        finally:
+            self._model = saved_model

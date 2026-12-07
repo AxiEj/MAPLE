@@ -21,7 +21,8 @@ class CommandControl:
     SUPPORTED_TASKS = {"sp", "opt", "ts", "scan", "freq", "irc", "md", "parmfit"}
     SUPPORTED_UMA_TASKS = {"omol", "omat", "oc20", "odac", "omc", "oc22", "oc25"}
     SUPPORTED_UMA_SIZES = {"uma-s-1p1", "uma-s-1p2", "uma-m-1p1"}
-    SUPPORTED_UMA_INFERENCE = {"default", "turbo"}
+    SUPPORTED_UMA_INFERENCE = {"default", "turbo", "fp32_fast", "fp32_gpu", "fp32_turbo"}
+    SUPPORTED_ANYSOLV_EXECUTION_MODES = {"general", "fast_pt_fp32", "fast_gpu_fp32"}
     UMA_DEFAULT_SIZE = "uma-s-1p1"
     SUPPORTED_HESSIAN_MODES = {"analytic", "numerical"}
 
@@ -83,7 +84,7 @@ class CommandControl:
     }
     SOLV_PARAMS = _EXPLICIT_ONLY_SOLV | {
         "method", "implicit", "explicit", "solvent", "experimental",
-        "source_root", "model_path", "hessian_chunk", "tf32",
+        "source_root", "model_path", "hessian_chunk", "tf32", "execution_mode",
     }
     SOLV_REMOVED_PARAMS = {
         "fix_dis": (
@@ -269,7 +270,7 @@ class CommandControl:
                     params["model_options"][k] = params["model_options"][k].lower()
         if isinstance(params.get("solv"), dict):
             sv = params["solv"]
-            for k in ("shape", "explicit", "method", "implicit", "solvent", "clash_method"):
+            for k in ("shape", "explicit", "method", "implicit", "solvent", "clash_method", "execution_mode"):
                 if isinstance(sv.get(k), str):
                     sv[k] = sv[k].lower()
             if sv.get("shape") == "box":
@@ -352,7 +353,7 @@ class CommandControl:
             sv["method"] = method
             if method not in {"gbsa", "anysolv"}:
                 cls._fail(output_path, "Implicit solvation method must be 'gbsa' or 'anysolv'.")
-        anysolv_keys = sorted(k for k in ("source_root", "model_path", "hessian_chunk", "tf32") if k in sv)
+        anysolv_keys = sorted(k for k in ("source_root", "model_path", "hessian_chunk", "tf32", "execution_mode") if k in sv)
         if anysolv_keys and method != "anysolv":
             cls._fail(output_path, f"{', '.join(anysolv_keys)} is only valid with method=anysolv.")
         if explicit is not None and implicit is not None:
@@ -374,6 +375,12 @@ class CommandControl:
                     cls._fail(output_path, "hessian_chunk must be a positive integer (Hessian rows per pass).")
                 if "tf32" in sv and not isinstance(sv["tf32"], bool):
                     cls._fail(output_path, "Solvation tf32 must be 'true' or 'false'.")
+                em = sv.get("execution_mode")
+                if em is not None and str(em).lower() not in cls.SUPPORTED_ANYSOLV_EXECUTION_MODES:
+                    cls._fail(
+                        output_path,
+                        f"Unsupported AnySolv execution_mode: '{em}'. Supported: {sorted(cls.SUPPORTED_ANYSOLV_EXECUTION_MODES)}",
+                    )
                 if "pbc" in params:
                     cls._fail(output_path, "AnySolv implicit solvation is non-periodic; remove #pbc.")
                 if conflicts:

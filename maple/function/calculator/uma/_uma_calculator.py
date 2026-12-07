@@ -23,6 +23,7 @@ try:
     from fairchem.core.calculate.ase_calculator import AtomicData, FAIRChemCalculator, UMATask
     from fairchem.core.datasets.atomic_data import atomicdata_list_to_batch
     from fairchem.core.units.mlip_unit import load_predict_unit
+    from fairchem.core.units.mlip_unit.api.inference import InferenceSettings as FairChemInferenceSettings
     from huggingface_hub import hf_hub_download
     from omegaconf import OmegaConf
 except ImportError:
@@ -49,7 +50,8 @@ UMA_MODELS_MAP = {
 UMA_FALLBACK_HF_MODELS = {"uma-s-1p1", "uma-s-1p2", "uma-m-1p1"}
 SUPPORTED_UMA_TASKS = {"omol", "omat", "oc20", "odac", "omc", "oc22", "oc25"}
 PERIODIC_UMA_TASKS = SUPPORTED_UMA_TASKS - {"omol"}
-SUPPORTED_UMA_INFERENCE = {"default", "turbo"}
+SUPPORTED_UMA_INFERENCE = {"default", "turbo", "fp32_fast", "fp32_gpu", "fp32_turbo"}
+CUDA_ONLY_UMA_INFERENCE = {"turbo", "fp32_gpu", "fp32_turbo"}
 
 # GPU default and CPU fallback for FAIR Chemistry's inference path. "default"
 # is the general-purpose backend; "turbo" speeds up fixed-composition workloads
@@ -152,6 +154,53 @@ class UMACalculator(FAIRChemCalculator):
         return "cpu"
 
     @staticmethod
+    def _resolve_inference_settings(inference_settings, device: str):
+        """Translate MAPLE inference mode names into FAIR-Chem presets or strict-FP32 InferenceSettings."""
+        if device == "cpu":
+            if inference_settings in CUDA_ONLY_UMA_INFERENCE:
+                warnings.warn(
+                    f"UMA '{inference_settings}' inference requires CUDA; falling back to 'default' on CPU.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                return UMA_CPU_INFERENCE_SETTINGS
+            if inference_settings is None:
+                return UMA_CPU_INFERENCE_SETTINGS
+        elif inference_settings is None:
+            return UMA_INFERENCE_SETTINGS
+
+        if inference_settings == "fp32_fast":
+            return FairChemInferenceSettings(
+                tf32=False,
+                activation_checkpointing=False,
+                merge_mole=False,
+                compile=False,
+                use_quaternion_wigner=True,
+                base_precision_dtype=torch.float32,
+            )
+        if inference_settings == "fp32_gpu":
+            return FairChemInferenceSettings(
+                tf32=False,
+                activation_checkpointing=False,
+                merge_mole=True,
+                compile=False,
+                execution_mode="umas_fast_gpu",
+                use_quaternion_wigner=True,
+                base_precision_dtype=torch.float32,
+            )
+        if inference_settings == "fp32_turbo":
+            return FairChemInferenceSettings(
+                tf32=False,
+                activation_checkpointing=False,
+                merge_mole=True,
+                compile=True,
+                execution_mode="umas_fast_gpu",
+                use_quaternion_wigner=True,
+                base_precision_dtype=torch.float32,
+            )
+        return inference_settings
+
+    @staticmethod
     def _build_predictor(
         checkpoint: str,
         overrides,
@@ -160,18 +209,7 @@ class UMACalculator(FAIRChemCalculator):
         inference_settings=None,
     ):
         device = UMACalculator._normalize_device(device)
-        # Turbo selects FAIR Chemistry's fast GPU execution path; CPU uses the
-        # general-purpose backend to avoid Triton GPU kernels on CPU tensors.
-        if device == "cpu":
-            if inference_settings == "turbo":
-                warnings.warn(
-                    "UMA 'turbo' inference requires CUDA; falling back to 'default' on CPU.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            inference_settings = UMA_CPU_INFERENCE_SETTINGS
-        elif inference_settings is None:
-            inference_settings = UMA_INFERENCE_SETTINGS
+        inference_settings = UMACalculator._resolve_inference_settings(inference_settings, device)
 
         if checkpoint_path and os.path.isfile(checkpoint_path):
             return UMACalculator._load_checkpoint_file(

@@ -260,7 +260,7 @@ class SetCalculator:
         """Return a collision-free cache key, or None if the model cannot be safely reused."""
         # Composition-locked (merged MoLE / MoE) inference modes cannot be shared across different molecules.
         uma_inf = str(options.get("inference") or "").lower()
-        anysolv_mode = str(self.solvation_options.get("execution_mode") or "").lower()
+        anysolv_mode = str(self.solvation_options.get("execution_mode") or "general").lower()
         comp_locked = (
             (cls.__name__ == "UMACalculator" and uma_inf in {"turbo", "fp32_turbo", "fp32_gpu"})
             or (anysolv and (anysolv_mode in {"umas_fast_gpu", "umas_fast_pytorch", "fast_gpu_fp32", "fast_pt_fp32"}
@@ -317,13 +317,15 @@ class SetCalculator:
             else f"{gas_path or 'resolved by the backend'}; model options {self.model_options or {}}"
         )
         info = corr.provenance
+        exec_mode = info.get("execution_mode", "general")
+        mode_note = f", mode={exec_mode}" if exec_mode != "general" else ""
         self.log_info([
             "\n [EXPERIMENTAL] Implicit solvation: gas model + AnySolv (additive)\n",
             f'   E/F/H = gas({self.model}) + AnySolv({info["solvent"]}); sum in float64\n',
             f"   Gas checkpoint     : {gid}\n",
             f'   AnySolv checkpoint : {info["anysolv_checkpoint"]} (SHA256 {info["anysolv_checkpoint_sha256"]})\n',
             f'   AnySolv source     : {info["anysolv_source_root"]} (revision {info["anysolv_source_revision"]}, {len(ANYSOLV_SOURCE_SHA256)} files SHA256-checked)\n',
-            f'   AnySolv device     : {info["device"]}, {info["model_dtype"]}\n',
+            f'   AnySolv device     : {info["device"]}, {info["model_dtype"]}{mode_note}\n',
             f'   AnySolv Hessian    : {info["hessian_rows"]} (analytic Hessian mode only)\n',
             "   Status             : not validated by MAPLE for this gas model; energies are on the gas + AnySolv surface\n",
         ])
@@ -336,13 +338,16 @@ class SetCalculator:
             check()
         from .extra_correction.anysolv import AnySolvCorrection
         try:
-            corr = AnySolvCorrection(
+            corr_kwargs = dict(
                 solvent=self.solvent, source_root=self.solvation_options["source_root"],
                 model_path=self.solvation_options.get("model_path"),
                 device=str(getattr(calculator, "device", self.device)),
                 hessian_chunk=self.solvation_options.get("hessian_chunk"),
                 tf32=self.solvation_options.get("tf32", False),
             )
+            if "execution_mode" in self.solvation_options:
+                corr_kwargs["execution_mode"] = self.solvation_options["execution_mode"]
+            corr = AnySolvCorrection(**corr_kwargs)
         except Exception as exc:
             raise RuntimeError(f"AnySolv correction for solvent {self.solvent!r} could not be loaded: {type(exc).__name__}: {exc}") from exc
         bind(corr)
@@ -433,8 +438,8 @@ class SetCalculator:
         calculator.hessian = mode
 
     def _coerce_uma_inference_for_device(self, inference, device_name: str):
-        if inference == "turbo" and device_name == "cpu":
-            self.log_info(["\n [WARNING] UMA inference='turbo' requires CUDA; falling back to 'default' on CPU.\n"])
+        if inference in {"turbo", "fp32_gpu", "fp32_turbo"} and device_name == "cpu":
+            self.log_info([f"\n [WARNING] UMA inference='{inference}' requires CUDA; falling back to 'default' on CPU.\n"])
             return "default"
         return inference
 

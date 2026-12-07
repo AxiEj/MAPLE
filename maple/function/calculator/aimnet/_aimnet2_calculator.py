@@ -128,7 +128,9 @@ class AIMNet2Calculator(CalcABC):
 
     def _calculate(self, atoms_list, properties, vector=None):
         data = self._build_data(None, atoms_list)
-        # Keep the validated executor for forward and all derivative orders.
+        # Keep the validated executor for forward and all derivative orders:
+        # enabling torch.jit.optimized_execution(True) mutates the cached
+        # ScriptModule plan and breaks subsequent 2nd-order autograd Hessians.
         with torch.set_grad_enabled(_torch.derivative_order(properties) > 0), torch.jit.optimized_execution(False):
             positions, live, cells, strain, volume = _torch.prepare_derivatives(
                 data['coord'], atoms_list, properties)

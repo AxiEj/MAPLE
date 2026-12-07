@@ -250,9 +250,11 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
                     if not gradient.requires_grad:
                         derivs = torch.zeros((size, gflat.numel()), dtype=positions.dtype, device=positions.device)
                     else:
+                        # Always retain_graph=True in the vmapped attempt so OOM halving
+                        # or vmap-error fallback on the final/only block never sees a freed graph.
                         (raw,) = torch.autograd.grad(
                             gflat, positions, grad_outputs=basis,
-                            retain_graph=(row + size < max_rows), is_grads_batched=True,
+                            retain_graph=True, is_grads_batched=True,
                             allow_unused=True,
                         )
                         derivs = (torch.zeros((size, gflat.numel()), dtype=positions.dtype, device=positions.device)

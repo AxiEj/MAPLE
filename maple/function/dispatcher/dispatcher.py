@@ -104,6 +104,12 @@ class Dispatcher():
                 raise ValueError(f"Unknown MD ensemble: '{ensemble}'")
             md.run()
             
+        elif jobtype == 'screen':
+            from .conformer_screen import ConformerScreen
+
+            screen = ConformerScreen(output=output, atoms=atoms, params=commandcontrol.params)
+            return screen.run()
+
         elif jobtype == 'parmfit':
             from .parmfit import Parmfit
 

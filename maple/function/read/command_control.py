@@ -18,7 +18,7 @@ class CommandControl:
         "allegro-fm-256", "allegro-fm-512", "nequip-t3-cosmo", "nequip-t123-cosmo", "nequip-t3-gas",
         "uma",
     }
-    SUPPORTED_TASKS = {"sp", "opt", "ts", "scan", "freq", "irc", "md", "parmfit"}
+    SUPPORTED_TASKS = {"sp", "opt", "ts", "scan", "freq", "irc", "md", "screen", "parmfit"}
     SUPPORTED_UMA_TASKS = {"omol", "omat", "oc20", "odac", "omc", "oc22", "oc25"}
     SUPPORTED_UMA_SIZES = {"uma-s-1p1", "uma-s-1p2", "uma-m-1p1"}
     SUPPORTED_UMA_INFERENCE = {"default", "turbo", "fp32_fast", "fp32_gpu", "fp32_turbo"}
@@ -28,7 +28,7 @@ class CommandControl:
 
     DEFAULTS = {
         "model": None, "device": None, "d4": False,
-        "sp": {}, "opt": {}, "ts": {}, "irc": {"method": "gs"}, "scan": {}, "parmfit": {},
+        "sp": {}, "opt": {}, "ts": {}, "irc": {"method": "gs"}, "scan": {}, "screen": {}, "parmfit": {},
         "freq": {
             "method": "mw", "temperature": 298.15, "pressure_kpa": 101.325,
             "ilowfreq": 2, "verbosity": 1, "treat_imag_as_real": False, "device": "cpu",
@@ -51,6 +51,7 @@ class CommandControl:
         "sp": set(),
         "irc": {"gs", "hpc", "eulerpc", "lqa"},
         "md": {"nve", "nvt", "npt"},
+        "screen": {"lbfgs", "tric", "dlc", ""},
         "parmfit": {"refinement", "ncaa", "metalaa"},
     }
     GLOBAL_PARAMS = {"model", "model_options", "device", "gpuid", "d4", "pbc", "solv", "level"}
@@ -77,6 +78,15 @@ class CommandControl:
         "tric": TRIC_PARAMS, "dlc": TRIC_PARAMS,
     }
     SCAN_PARAMS = {"method", "mode"}
+    SCREEN_PARAMS = {
+        "method", "opt_method", "window", "energy_window_kcal", "rmsd", "rmsd_tol",
+        "energy_tol", "energy_tol_kcal", "heavy_only", "min_keep",
+        "coarse_opt", "coarse_max_iter", "stage1_max_iter", "stage1_f_max_th", "stage1_f_rms_th",
+        "max_iter", "stage3_max_iter", "stage3_f_max_th", "stage3_f_rms_th",
+        "stage3_dp_max_th", "stage3_dp_rms_th",
+        "freq", "run_freq", "freq_window", "freq_window_kcal",
+        "temp", "temperature", "ilowfreq", "batch_size", "verbose",
+    }
     _EXPLICIT_ONLY_SOLV = {
         "radius", "padding", "shape", "box_size", "density", "density_scale", "number",
         "clash_method", "tolerance", "vdw_scale", "vdw_fallback_radius", "seed", "randomize",
@@ -93,7 +103,7 @@ class CommandControl:
             "export a solute-centred shell instead."
         ),
     }
-    VALIDATED_TASK_PARAMS = {"opt", "scan", "md"}
+    VALIDATED_TASK_PARAMS = {"opt", "scan", "md", "screen"}
     TS_REFINE_MAP = {"neb": {"cineb", "nebts"}, "string": {"cistring", "stringts"}, "dmf": {"prfo", "dimer"}}
     SOLVENT_NAME_KEYS = {"implicit", "explicit", "solvent"}
     _LOCANT_END = re.compile(r"(?:^|[-,])(?:\d+|[A-Za-z])$")
@@ -307,6 +317,8 @@ class CommandControl:
         allowed = set(cls.GLOBAL_PARAMS)
         if task == "md":
             return allowed | set(cls.DEFAULTS["md"])
+        if task == "screen":
+            return allowed | cls.SCREEN_PARAMS
         method = str(params.get("method") or "lbfgs").lower()
         mp = cls.OPT_METHOD_PARAMS.get(method) or set().union(*cls.OPT_METHOD_PARAMS.values())
         allowed |= {"method", "batch_size"} | mp

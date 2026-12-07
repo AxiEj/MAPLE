@@ -31,7 +31,10 @@ def load_model(calc, path, device, dtype=None):
 def _numpy(tensor):
     # Match ASE's existing float64 result boundary; unit conversion must not
     # round a native FP32 energy a second time in Hartree.
-    return tensor.detach().cpu().numpy().astype(np.float64, copy=True)
+    arr = tensor.detach().cpu().numpy()
+    if arr.dtype != np.float64:
+        return arr.astype(np.float64, copy=False)
+    return arr if tensor.is_cuda else arr.copy()
 
 
 def _grad(value, variables, *, create_graph=False, retain_graph=False):
@@ -129,11 +132,11 @@ def prepare_derivatives(coordinates, members, properties, *, batch=None):
         return positions, positions, None, None, None
     if not all(atoms.pbc.any() for atoms in members):
         raise ValueError("stress and virial require periodic systems")
-    cells = torch.as_tensor(np.array([a.cell.array for a in members]),
-                            dtype=positions.dtype, device=positions.device)
-    volume = torch.linalg.det(cells).abs()
-    if bool((volume <= 0).any()):
+    cells_np = np.array([a.cell.array for a in members], dtype=np.float64)
+    if np.any(np.abs(np.linalg.det(cells_np)) <= 0):
         raise ValueError("stress requires nonsingular cells")
+    cells = torch.as_tensor(cells_np, dtype=positions.dtype, device=positions.device)
+    volume = torch.linalg.det(cells).abs()
     strain = torch.zeros_like(cells, requires_grad=True)
     transform = torch.eye(3, dtype=positions.dtype, device=positions.device) + .5 * (
         strain + strain.transpose(-1, -2))
@@ -154,7 +157,10 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
     outputs = {} if outputs is None else outputs
     second = derivative_order(properties) == 2
     energy = energy.reshape(-1)
-    if energy.numel() != len(members) or not bool(torch.isfinite(energy).all()):
+    if energy.numel() != len(members):
+        raise ValueError("script energy output must contain one value per system")
+    energy_np = _numpy(energy)
+    if not np.isfinite(energy_np).all():
         raise ValueError("script energy output must contain one value per system")
     native_force, native_stress, native_virial = None, None, None
     force = outputs.get("forces")
@@ -181,8 +187,7 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
             strain_gradient = gradients[1]
     results = {}
     if "energy" in properties or "free_energy" in properties:
-        result = _numpy(energy)
-        result = float(result[0]) if single else result
+        result = float(energy_np[0]) if single else energy_np
         for name in ("energy", "free_energy"):
             if name in properties:
                 results[name] = result

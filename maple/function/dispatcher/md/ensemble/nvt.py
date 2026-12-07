@@ -20,13 +20,6 @@ from ..utils import (
 from ._base import MDEnsembleBase
 
 
-def _apply_projection_with_work(atoms: Atoms, velocities: np.ndarray, *, step: int,
-                                remove_com_every: int = 0, remove_angular_every: int = 0) -> tuple[np.ndarray, str, float]:
-    ke_before = calculate_kinetic_energy(atoms, velocities)
-    proj_v, proj = apply_runtime_motion_projection(atoms, velocities, step=step, remove_com_every=remove_com_every, remove_angular_every=remove_angular_every)
-    return proj_v, proj, calculate_kinetic_energy(atoms, proj_v) - ke_before
-
-
 @dataclass
 class NVTParams:
     timestep: float = 0.1
@@ -73,19 +66,15 @@ class NVT(MDEnsembleBase):
     def _log_parameters(self):
         p = self.params
         t_param = f"Friction (γ):       {p.friction:.4f} 1/fs\n" if p.thermostat == "langevin" else f"τ_T:                {p.tau_t:.1f} fs\n"
-        lines = [
-            "\n" + "=" * 80 + "\n", f"{'NVT MD PARAMETERS':^80}\n", "=" * 80 + "\n",
-            f"Ensemble:           NVT (canonical)\nThermostat:         {p.thermostat}\nTimestep:           {p.timestep:.3f} fs\nTotal steps:        {p.steps}\nTemperature:        {p.temperature:.2f} K\n",
-            t_param,
+        self.log_info([
+            "\n" + "=" * 80 + f"\n{'NVT MD PARAMETERS':^80}\n" + "=" * 80 + "\n",
+            f"Ensemble:           NVT (canonical)\nThermostat:         {p.thermostat}\nTimestep:           {p.timestep:.3f} fs\nTotal steps:        {p.steps}\nTemperature:        {p.temperature:.2f} K\n{t_param}",
             f"\nOutput frequencies:\n  Log every:        {p.log_every} steps\n  Traj every:       {p.traj_every} steps\n",
             f"\nVelocity init:      {p.init_velocities}\nRestart mode:       {p.restart}\nLoad-state mode:    {p.load_state}\nRST every:          {p.rst_every} steps\n",
-            f"Remove COM:         {p.remove_com} (initialization-only)\nRemove angular:     {p.remove_angular} (initialization-only; includes COM+rotation)\n",
+            f"Remove COM:         {p.remove_com} (initialization-only)\nRemove angular:     {p.remove_angular} (initialization-only; includes COM+rotation)\n"
             f"Remove COM every:   {p.remove_com_every} (runtime-only)\nRemove angular ev.: {p.remove_angular_every} (runtime-only; includes COM+rotation)\n",
-        ]
-        if p.random_seed is not None:
-            lines.append(f"Random seed:        {p.random_seed}\n")
-        lines.append("=" * 80 + "\n")
-        self.log_info(lines)
+            *([f"Random seed:        {p.random_seed}\n"] if p.random_seed is not None else []), "=" * 80 + "\n",
+        ])
 
     def _initialize_velocities(self) -> np.ndarray:
         p = self.params
@@ -110,32 +99,41 @@ class NVT(MDEnsembleBase):
                                      write_sync_thermo=write_sync, write_conserved_energy=is_vrescale)
         self.logger.log_main([f"\nStarting NVT simulation ({self.params.thermostat})...\n\n"])
         integrator = VelocityVerlet(self.atoms, self.params.timestep)
+        dt, inv_m, masses_au = integrator.timestep, integrator.inv_masses, integrator.masses
         v = velocities.copy()
-        forces = force_conv if force_conv is not None else self.atoms.get_forces() * HA_PER_ANG_TO_AU
+        if force_conv is not None:
+            forces = force_conv
+        else:
+            _, forces, _ = self._eval_md_state(reuse_cache=True)
         w_bath = 0.0
 
         for step in range(1, n_steps + 1):
             if is_vrescale:
-                v, forces = integrator.step(v, forces)
+                v = v + (0.5 * dt) * forces * inv_m
+                integrator.full_step_r(v)
+                pe, forces, _ = self._eval_md_state()
+                v = v + (0.5 * dt) * forces * inv_m
                 v, dw = self.thermostat.apply(v)
                 w_bath += dw
             else:
                 v = integrator.lfmiddle_full_kick(v, forces)
                 integrator.half_step_r(v)
                 v = self.thermostat.apply(v)
-                v, forces = integrator.lfmiddle_post_thermostat(v)
-            v, _, dw_proj = _apply_projection_with_work(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
-            if is_vrescale:
-                w_bath += dw_proj
+                integrator.half_step_r(v)
+                pe, forces, _ = self._eval_md_state()
+            ke_before = calculate_kinetic_energy(self.atoms, v, masses_au=masses_au) if is_vrescale else 0.0
+            v, proj = apply_runtime_motion_projection(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
+            ke = calculate_kinetic_energy(self.atoms, v, masses_au=masses_au) if (proj != "none" or not is_vrescale) else ke_before
+            if is_vrescale and proj != "none":
+                w_bath += ke - ke_before
 
             abs_step = step_offset + step
-            ke, pe = calculate_kinetic_energy(self.atoms, v), self.atoms.get_potential_energy()
             t_sync = ke_sync = te_sync = None
             if write_sync:
-                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, integrator.timestep, pe)
+                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, dt, pe, masses_au=masses_au)
             self.logger.log_step(
                 step=abs_step, time=abs_step * self.params.timestep,
-                temperature=calculate_temperature(self.atoms, v, n_dof=self._runtime_n_dof),
+                temperature=calculate_temperature(self.atoms, v, n_dof=self._runtime_n_dof, kinetic_energy=ke),
                 kinetic_energy=ke, potential_energy=pe, total_energy=ke + pe,
                 atoms=self.atoms, velocities=v, rng_state=get_rng_state_hex(self._rng),
                 rst_every=self.params.rst_every, conserved_energy=(ke + pe - w_bath) if is_vrescale else None,

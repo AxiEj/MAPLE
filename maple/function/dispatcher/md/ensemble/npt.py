@@ -87,20 +87,17 @@ class NPT(MDEnsembleBase):
     def _log_parameters(self):
         p = self.params
         t_param = f"Friction (γ):          {p.friction:.4f} 1/fs\n" if p.thermostat == "langevin" else f"τ_T:                   {p.tau_t:.1f} fs\n"
-        lines = [
-            "\n" + "=" * 80 + "\n", f"{'NPT MD PARAMETERS':^80}\n", "=" * 80 + "\n",
-            f"Ensemble:              NPT (isothermal-isobaric)\nThermostat:            {p.thermostat}\nBarostat:              {p.barostat}\n",
-            f"Timestep:              {p.timestep:.3f} fs\nTotal steps:           {p.steps}\nTemperature:           {p.temperature:.2f} K\nTarget pressure:       {p.pressure:.2f} bar\n",
-            t_param, f"τ_P:                   {p.tau_p:.1f} fs\nCompressibility:       {p.compressibility:.2e} 1/bar\n",
+        self.log_info([
+            "\n" + "=" * 80 + f"\n{'NPT MD PARAMETERS':^80}\n" + "=" * 80 + "\n",
+            f"Ensemble:              NPT (isothermal-isobaric)\nThermostat:            {p.thermostat}\nBarostat:              {p.barostat}\n"
+            f"Timestep:              {p.timestep:.3f} fs\nTotal steps:           {p.steps}\nTemperature:           {p.temperature:.2f} K\nTarget pressure:       {p.pressure:.2f} bar\n{t_param}"
+            f"τ_P:                   {p.tau_p:.1f} fs\nCompressibility:       {p.compressibility:.2e} 1/bar\n",
             f"\nOutput frequencies:\n  Log every:           {p.log_every} steps\n  Traj every:          {p.traj_every} steps\n",
-            f"\nVelocity init:         {p.init_velocities}\nRestart mode:          {p.restart}\nLoad-state mode:       {p.load_state}\nRST every:             {p.rst_every} steps\n",
-            f"Remove COM:            {p.remove_com} (initialization-only)\nRemove angular:        {p.remove_angular} (initialization-only; ignored under PBC)\n",
+            f"\nVelocity init:         {p.init_velocities}\nRestart mode:          {p.restart}\nLoad-state mode:       {p.load_state}\nRST every:             {p.rst_every} steps\n"
+            f"Remove COM:            {p.remove_com} (initialization-only)\nRemove angular:        {p.remove_angular} (initialization-only; ignored under PBC)\n"
             f"Remove COM every:      {p.remove_com_every} (runtime-only)\nRemove angular ev.:    {p.remove_angular_every} (runtime-only; ignored under PBC)\n",
-        ]
-        if p.random_seed is not None:
-            lines.append(f"Random seed:           {p.random_seed}\n")
-        lines.append("=" * 80 + "\n")
-        self.log_info(lines)
+            *([f"Random seed:           {p.random_seed}\n"] if p.random_seed is not None else []), "=" * 80 + "\n",
+        ])
 
     def _initialize_velocities(self) -> np.ndarray:
         p = self.params
@@ -124,8 +121,11 @@ class NPT(MDEnsembleBase):
                                      dof_description=self._runtime_dof_description, write_sync_thermo=write_sync)
         self.logger.log_main([f"\nStarting NPT simulation ({self.params.thermostat} + {self.params.barostat})...\n\n"])
         integrator = VelocityVerlet(self.atoms, self.params.timestep)
+        dt, inv_m, masses_au = integrator.timestep, integrator.inv_masses, integrator.masses
+        masses_amu = self.atoms.get_masses()
+        baro_name = type(self.barostat).__name__
         v = velocities.copy()
-        forces = force_conv if force_conv is not None else self.atoms.get_forces() * HA_PER_ANG_TO_AU
+        pe, forces, stress = self._eval_md_state(need_stress=True, reuse_cache=True)
         stress_warned = False
 
         for step in range(1, n_steps + 1):
@@ -133,23 +133,27 @@ class NPT(MDEnsembleBase):
                 v = integrator.lfmiddle_full_kick(v, forces)
                 integrator.half_step_r(v)
                 v = self.thermostat.apply(v)
-                v, forces = integrator.lfmiddle_post_thermostat(v)
+                integrator.half_step_r(v)
+                self.barostat.apply(v, stress=stress)
+                pe, forces, stress = self._eval_md_state(need_stress=True)
             else:
-                v, forces = integrator.step(v, forces)
+                v = v + (0.5 * dt) * forces * inv_m
+                integrator.full_step_r(v)
+                self.barostat.apply(v, stress=stress)
+                pe, forces, stress = self._eval_md_state(need_stress=True)
+                v = v + (0.5 * dt) * forces * inv_m
                 v, _ = self.thermostat.apply(v)
-            self.barostat.apply(v)
             v, _ = apply_runtime_motion_projection(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
-            forces = self.atoms.get_forces() * HA_PER_ANG_TO_AU
-            pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v, stress_warned=stress_warned, class_name=type(self.barostat).__name__)
+            pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v, stress_warned=stress_warned, class_name=baro_name, stress=stress, masses=masses_amu)
 
             abs_step = step_offset + step
-            ke, pe = calculate_kinetic_energy(self.atoms, v), self.atoms.get_potential_energy()
+            ke = calculate_kinetic_energy(self.atoms, v, masses_au=masses_au)
             t_sync = ke_sync = te_sync = None
             if write_sync:
-                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, integrator.timestep, pe)
+                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, dt, pe, masses_au=masses_au)
             self.logger.log_step(
                 step=abs_step, time=abs_step * self.params.timestep,
-                temperature=calculate_temperature(self.atoms, v, n_dof=self._runtime_n_dof),
+                temperature=calculate_temperature(self.atoms, v, n_dof=self._runtime_n_dof, kinetic_energy=ke),
                 kinetic_energy=ke, potential_energy=pe, total_energy=ke + pe,
                 atoms=self.atoms, velocities=v, pressure=pressure, volume=self.atoms.get_volume(),
                 rng_state=get_rng_state_hex(self._rng), rst_every=self.params.rst_every,

@@ -21,17 +21,18 @@ class CRescaleBarostat:
         kT_ev = temperature * KELVIN_TO_HARTREE * HARTREE_TO_EV
         self._noise_prefactor = np.sqrt(2.0 * kT_ev * (compressibility / EV_PER_ANG3_TO_BAR) * (timestep / tau_p))
 
-    def get_pressure(self, velocities: np.ndarray) -> float:
-        p, self._stress_warned = compute_instantaneous_pressure(self.atoms, velocities, self._stress_warned, self.__class__.__name__)
+    def get_pressure(self, velocities: np.ndarray, stress=None) -> float:
+        p, self._stress_warned = compute_instantaneous_pressure(self.atoms, velocities, self._stress_warned, self.__class__.__name__, stress=stress)
         return p
 
-    def apply(self, velocities: np.ndarray) -> float:
-        pressure = self.get_pressure(velocities)
+    def apply(self, velocities: np.ndarray, stress=None) -> float:
+        pressure = self.get_pressure(velocities, stress=stress)
         volume = self.atoms.get_volume()
         dv_det = self._det_prefactor * (pressure - self.pressure_target)
         dv_stoch = self._noise_prefactor / np.sqrt(volume) * self.rng.standard_normal()
         mu3 = float(np.clip(1.0 + dv_det + dv_stoch, 0.5 ** 3, 2.0 ** 3))
         mu = mu3 ** (1.0 / 3.0)
-        self.atoms.set_cell(self.atoms.get_cell() * mu, scale_atoms=True)
-        velocities /= mu
+        if mu != 1.0:
+            self.atoms.set_cell(self.atoms.get_cell() * mu, scale_atoms=True)
+            velocities /= mu
         return pressure

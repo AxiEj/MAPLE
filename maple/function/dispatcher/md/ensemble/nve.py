@@ -63,24 +63,19 @@ class NVE(MDEnsembleBase):
 
     def _log_parameters(self):
         p = self.params
-        if any(self.atoms.pbc):
-            com_s = "disabled (remove_com_every=0)" if p.remove_com_every == 0 else f"every {p.remove_com_every} steps (PBC COM drift removal)"
-            ang_s = "disabled (PBC — rigid-body rotation is not well-defined)"
-        else:
-            com_s = "disabled (remove_com_every=0)" if p.remove_com_every == 0 else f"every {p.remove_com_every} steps"
-            ang_s = "disabled (remove_angular_every=0)" if p.remove_angular_every == 0 else f"every {p.remove_angular_every} steps"
-        lines = [
-            "\n" + "=" * 80 + "\n", f"{'NVE MD PARAMETERS':^80}\n", "=" * 80 + "\n",
+        com_s = "disabled (remove_com_every=0)" if p.remove_com_every == 0 else (
+            f"every {p.remove_com_every} steps" + (" (PBC COM drift removal)" if any(self.atoms.pbc) else ""))
+        ang_s = "disabled (PBC — rigid-body rotation is not well-defined)" if any(self.atoms.pbc) else (
+            "disabled (remove_angular_every=0)" if p.remove_angular_every == 0 else f"every {p.remove_angular_every} steps")
+        self.log_info([
+            "\n" + "=" * 80 + f"\n{'NVE MD PARAMETERS':^80}\n" + "=" * 80 + "\n",
             f"Ensemble:           NVE (microcanonical)\nTimestep:           {p.timestep:.3f} fs\nTotal steps:        {p.steps}\nInitial temp:       {p.temperature:.2f} K\n",
             f"\nOutput frequencies:\n  Log every:        {p.log_every} steps\n  Traj every:       {p.traj_every} steps\n",
-            f"\nVelocity init:      {p.init_velocities}\nRestart mode:       {p.restart}\nLoad-state mode:    {p.load_state}\nRST every:          {p.rst_every} steps\n",
-            f"Remove COM:         {p.remove_com} (initialization-only)\nRemove angular:     {p.remove_angular} (initialization-only; includes COM+rotation)\n",
+            f"\nVelocity init:      {p.init_velocities}\nRestart mode:       {p.restart}\nLoad-state mode:    {p.load_state}\nRST every:          {p.rst_every} steps\n"
+            f"Remove COM:         {p.remove_com} (initialization-only)\nRemove angular:     {p.remove_angular} (initialization-only; includes COM+rotation)\n"
             f"Remove COM every:   {com_s}\nRemove angular ev.: {ang_s}\n",
-        ]
-        if p.random_seed is not None:
-            lines.append(f"Random seed:        {p.random_seed}\n")
-        lines.append("=" * 80 + "\n")
-        self.log_info(lines)
+            *([f"Random seed:        {p.random_seed}\n"] if p.random_seed is not None else []), "=" * 80 + "\n",
+        ])
         if not (p.restart or p.load_state):
             warn = (
                 "\n  ┌─ NVT PRE-EQUILIBRATION ADVISORY ──────────────────────────────────────┐\n"
@@ -123,15 +118,19 @@ class NVE(MDEnsembleBase):
                                      atoms=self.atoms, step_offset=step_offset, n_dof=n_dof, dof_description=describe_dof_policy(policy))
         self.logger.log_main(["\nStarting NVE simulation...\n\n"])
         integrator = VelocityVerlet(self.atoms, self.params.timestep)
+        dt, inv_m, masses_au = integrator.timestep, integrator.inv_masses, integrator.masses
         v = velocities.copy()
-        forces = self.atoms.get_forces() * HA_PER_ANG_TO_AU
+        _, forces, _ = self._eval_md_state(reuse_cache=True)
         for step in range(1, n_steps + 1):
-            v, forces = integrator.step(v, forces)
+            v = v + (0.5 * dt) * forces * inv_m
+            integrator.full_step_r(v)
+            pe, forces, _ = self._eval_md_state()
+            v = v + (0.5 * dt) * forces * inv_m
             v, _ = apply_runtime_motion_projection(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
             abs_step = step_offset + step
-            ke, pe = calculate_kinetic_energy(self.atoms, v), self.atoms.get_potential_energy()
+            ke = calculate_kinetic_energy(self.atoms, v, masses_au=masses_au)
             self.logger.log_step(step=abs_step, time=abs_step * self.params.timestep,
-                                 temperature=calculate_temperature(self.atoms, v, n_dof=n_dof),
+                                 temperature=calculate_temperature(self.atoms, v, n_dof=n_dof, kinetic_energy=ke),
                                  kinetic_energy=ke, potential_energy=pe, total_energy=ke + pe,
                                  atoms=self.atoms, velocities=v, rst_every=self.params.rst_every)
         self.logger.end_simulation(atoms=self.atoms, final_velocities=v)

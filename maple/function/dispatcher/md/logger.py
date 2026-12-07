@@ -63,27 +63,15 @@ class MDLogger:
         self.rst_path = parent / f"{base}_md.rst"
         self.rst_prev_path = parent / f"{base}_md_prev.rst"
 
-        self.thermo_file: Optional[TextIO] = None
-        self.traj_file: Any = None
+        self.thermo_file, self.traj_file = None, None
         self.energies, self.temperatures, self.times, self.pressures = [], [], [], []
-        self.kinetic_energies, self.potential_energies = [], []
+        self.kinetic_energies, self.potential_energies, self.conserved_energies = [], [], []
         self.analysis_energies, self.analysis_temperatures, self.analysis_kinetic_energies = [], [], []
-        self.analysis_label = "raw"
-        self.conserved_energies = []
-        self._n_atoms = 0
-        self._is_pbc = False
-        self._n_dof_override: Optional[int] = None
-        self._dof_description: Optional[str] = None
-        self._n_steps = 0
-        self._timestep = 0.0
-        self._wall_start = self._last_wall = 0.0
-        self._last_step = 0
-        self._time_col_w = 14
-        self._total_ps = 0.0
-        self.resumed_rng_state: Optional[str] = None
-        self.resumed_velocity_representation = VELOCITY_REPR_STANDARD
-        self.resumed_timestep: Optional[float] = None
-        self.velocity_representation = VELOCITY_REPR_STANDARD
+        self.analysis_label, self._n_atoms, self._is_pbc = "raw", 0, False
+        self._n_dof_override, self._dof_description, self._n_steps, self._timestep = None, None, 0, 0.0
+        self._wall_start, self._last_wall, self._last_step, self._time_col_w, self._total_ps = 0.0, 0.0, 0, 14, 0.0
+        self.resumed_rng_state, self.resumed_timestep = None, None
+        self.resumed_velocity_representation = self.velocity_representation = VELOCITY_REPR_STANDARD
         self._protected_restart_inputs: set[Path] = set()
 
     def log_debug_initial_state(self, atoms: Atoms, velocities: np.ndarray, mode: str, effective_step: int,
@@ -96,23 +84,17 @@ class MDLogger:
         ke, pe = calculate_kinetic_energy(atoms, velocities), atoms.get_potential_energy()
         t_inst = calculate_temperature(atoms, velocities)
         p0, v0, f0 = atoms.get_positions()[0], velocities[0], forces[0]
-        lines = ["\n[MD_DEBUG_INIT]\n", f"  mode:             {mode}\n"]
-        if source is not None:
-            lines.append(f"  source:           {source}\n")
-        if rst_step is not None:
-            lines.append(f"  rst_step:         {rst_step}\n")
-        if velocity_representation is not None:
-            lines.append(f"  velocity_repr:    {normalize_velocity_representation(velocity_representation)}\n")
-        lines.extend([
-            f"  effective_step:   {effective_step}\n",
-            f"  atom0_pos(A):     [{p0[0]: .10f}, {p0[1]: .10f}, {p0[2]: .10f}]\n",
-            f"  atom0_vel(au):    [{v0[0]: .10f}, {v0[1]: .10f}, {v0[2]: .10f}]\n",
-            f"  atom0_force(Ha/A):[{f0[0]: .10f}, {f0[1]: .10f}, {f0[2]: .10f}]\n",
-            f"  PE(Ha):           {pe: .12f}\n",
-            f"  KE(Ha):           {ke: .12f}\n",
-            f"  T(K):             {t_inst: .6f}\n",
+        self.log_main([
+            f"\n[MD_DEBUG_INIT]\n  mode:             {mode}\n",
+            *([f"  source:           {source}\n"] if source is not None else []),
+            *([f"  rst_step:         {rst_step}\n"] if rst_step is not None else []),
+            *([f"  velocity_repr:    {normalize_velocity_representation(velocity_representation)}\n"] if velocity_representation is not None else []),
+            f"  effective_step:   {effective_step}\n"
+            f"  atom0_pos(A):     [{p0[0]: .10f}, {p0[1]: .10f}, {p0[2]: .10f}]\n"
+            f"  atom0_vel(au):    [{v0[0]: .10f}, {v0[1]: .10f}, {v0[2]: .10f}]\n"
+            f"  atom0_force(Ha/A):[{f0[0]: .10f}, {f0[1]: .10f}, {f0[2]: .10f}]\n"
+            f"  PE(Ha):           {pe: .12f}\n  KE(Ha):           {ke: .12f}\n  T(K):             {t_inst: .6f}\n",
         ])
-        self.log_main(lines)
 
     def start_simulation(self, ensemble: str, timestep: float, n_steps: int, temperature: float, atoms: Atoms,
                          pressure: float = None, step_offset: int = 0,
@@ -145,24 +127,17 @@ class MDLogger:
             )
 
         total_steps = n_steps + step_offset
-        header_lines = [
-            "\n" + "=" * 80 + "\n", f"{'MD SIMULATION':^80}\n", "=" * 80 + "\n",
-            f"Ensemble:        {ensemble.upper()}\n", f"Timestep:        {timestep:.3f} fs\n",
-            f"Total steps:     {total_steps}\n", f"Simulation time: {total_steps * timestep:.2f} fs\n",
+        self.log_main([
+            "\n" + "=" * 80 + f"\n{'MD SIMULATION':^80}\n" + "=" * 80 + "\n"
+            f"Ensemble:        {ensemble.upper()}\nTimestep:        {timestep:.3f} fs\n"
+            f"Total steps:     {total_steps}\nSimulation time: {total_steps * timestep:.2f} fs\n"
             f"Velocity repr:   {self.velocity_representation}\n",
-        ]
-        if step_offset > 0:
-            header_lines.extend([f"Resuming from:   step {step_offset} ({step_offset * timestep / 1000.0:.3f} ps)\n", f"Steps remaining: {n_steps}\n"])
-        if self._ensemble in ("nvt", "npt"):
-            header_lines.append(f"Target temp:     {temperature:.2f} K\n")
-        if self._ensemble == "npt" and pressure is not None:
-            header_lines.append(f"Target pressure: {pressure:.2f} bar\n")
-        header_lines.extend([
-            "\nSystem:\n", f"  Atoms:         {len(atoms)}\n", f"  Formula:       {atoms.get_chemical_formula()}\n",
-            f"  Charge:        {atoms.info.get('charge', 0)}\n", f"  Multiplicity:  {atoms.info.get('mult', 1)}\n",
-            "\n" + "=" * 80 + "\n",
+            *([f"Resuming from:   step {step_offset} ({step_offset * timestep / 1000.0:.3f} ps)\nSteps remaining: {n_steps}\n"] if step_offset > 0 else []),
+            *([f"Target temp:     {temperature:.2f} K\n"] if self._ensemble in ("nvt", "npt") else []),
+            *([f"Target pressure: {pressure:.2f} bar\n"] if self._ensemble == "npt" and pressure is not None else []),
+            f"\nSystem:\n  Atoms:         {len(atoms)}\n  Formula:       {atoms.get_chemical_formula()}\n"
+            f"  Charge:        {atoms.info.get('charge', 0)}\n  Multiplicity:  {atoms.info.get('mult', 1)}\n\n" + "=" * 80 + "\n",
         ])
-        self.log_main(header_lines)
         if step_offset == 0 and backup_msgs:
             self.log_main(["\nWARNING: Pre-existing output files were backed up:\n"] + backup_msgs + ["\n"])
             for msg in backup_msgs:
@@ -203,8 +178,9 @@ class MDLogger:
                  velocity_representation: Optional[str] = None, temperature_sync: Optional[float] = None,
                  kinetic_energy_sync: Optional[float] = None, total_energy_sync: Optional[float] = None):
         v_repr = normalize_velocity_representation(velocity_representation or self.velocity_representation)
-        self.velocity_representation = v_repr
-        set_atoms_velocity_representation(atoms, v_repr)
+        if v_repr != self.velocity_representation:
+            self.velocity_representation = v_repr
+            set_atoms_velocity_representation(atoms, v_repr)
         ke, pe = kinetic_energy, potential_energy
         te = ke + pe
         has_sync = temperature_sync is not None and kinetic_energy_sync is not None and total_energy_sync is not None
@@ -228,7 +204,8 @@ class MDLogger:
         elif self._write_sync_thermo and has_sync:
             row += f" {temperature_sync:>15.2f} {kinetic_energy_sync:>15.8f} {total_energy_sync:>15.8f}"
         self.thermo_file.write(row + "\n")
-        self.thermo_file.flush()
+        if step % max(1, min(self.log_every, 100)) == 0 or step == self._n_steps:
+            self.thermo_file.flush()
 
         if self.verbose >= 1 and step % 100 == 0:
             now = _time.perf_counter()
@@ -303,6 +280,13 @@ class MDLogger:
             if rs != ins:
                 raise RuntimeError(f"Element mismatch between rst and input at position {idx}")
 
+        def _apply_geom(st):
+            atoms.set_positions(st["positions"])
+            if st["cell"] is not None:
+                atoms.set_cell(Cell.fromcellpar(st["cell"]))
+            if st["pbc"] is not None:
+                atoms.set_pbc(st["pbc"])
+
         if not load_state:
             if state["ensemble"] != ensemble:
                 raise RuntimeError(f"Ensemble mismatch: rst has '{state['ensemble']}', input specifies '{ensemble}'")
@@ -311,11 +295,7 @@ class MDLogger:
             if state["step"] >= n_steps:
                 self.log_main([f"\nRestart checkpoint {used_path.name} already completed the requested run ({state['step']}/{n_steps} steps).\n"])
                 if not self.final_path.exists():
-                    atoms.set_positions(state["positions"])
-                    if state["cell"] is not None:
-                        atoms.set_cell(Cell.fromcellpar(state["cell"]))
-                    if state["pbc"] is not None:
-                        atoms.set_pbc(state["pbc"])
+                    _apply_geom(state)
                     with open(self.final_path, "w") as f:
                         write_xyz_frame(f, atoms=atoms, energy=state["energy"], frame_number=state["step"],
                                         velocity=state["velocities"] if self.debug else None, include_velocities=self.debug,
@@ -330,11 +310,7 @@ class MDLogger:
             msg = f"Loading state from explicit checkpoint: {used_path.name} (start new run from step 0)" if load_state else f"Restarting from explicit checkpoint: {used_path.name} (resume from step {state['step']})"
             self.log_main([f"\n{msg}\n"])
 
-        atoms.set_positions(state["positions"])
-        if state["cell"] is not None:
-            atoms.set_cell(Cell.fromcellpar(state["cell"]))
-        if state["pbc"] is not None:
-            atoms.set_pbc(state["pbc"])
+        _apply_geom(state)
 
         self.resumed_rng_state = state.get("rng_state")
         self.resumed_velocity_representation = normalize_velocity_representation(state.get("velocity_representation"))
@@ -394,52 +370,45 @@ class MDLogger:
         e_label = "vrescale-conserved" if has_cons else ("lfmiddle-sync-corrected" if self.analysis_label == "sync-corrected" else "vv-raw")
 
         if is_nve:
-            sec1 = [f"\n{'── [NVE] Energy Conservation ──':^80}\n", f"  σ(TE)/|⟨TE⟩|:              {rel_fluct:>18.2e}\n",
-                    f"  {d_label}:         {d_val:>+18.6f}  kcal/mol\n", f"  Fit window:           {ps_win:>15.3f}  ps  (full trajectory)\n",
+            sec1 = [f"\n{'── [NVE] Energy Conservation ──':^80}\n  σ(TE)/|⟨TE⟩|:              {rel_fluct:>18.2e}\n"
+                    f"  {d_label}:         {d_val:>+18.6f}  kcal/mol\n  Fit window:           {ps_win:>15.3f}  ps  (full trajectory)\n"
                     f"  r(KE,PE):                  {ke_pe_corr:>18.4f}\n"]
-            sec2 = [f"\n{'── [NVE] Temperature ──':^80}\n", f"  ⟨T⟩:                       {t_mean:>18.2f}  K\n",
-                    f"  σ(T):                      {t_std:>18.2f}  K\n", f"  σ(T)/<T>:                  {obs_ratio:>18.4f}\n",
-                    f"  N_dof = {n_dof}  {dof_desc}\n"]
+            sec2 = [f"\n{'── [NVE] Temperature ──':^80}\n  ⟨T⟩:                       {t_mean:>18.2f}  K\n"
+                    f"  σ(T):                      {t_std:>18.2f}  K\n  σ(T)/<T>:                  {obs_ratio:>18.4f}\n  N_dof = {n_dof}  {dof_desc}\n"]
         else:
-            sec1 = [f"\n{'── [' + ens_up + '] Temperature Control ──':^80}\n", f"  ⟨T⟩:                       {t_mean:>18.2f}  K\n",
-                    f"  σ(T):                      {t_std:>18.2f}  K\n", f"  N_dof = {n_dof}  {dof_desc}\n", f"  r(KE,PE):                  {ke_pe_corr:>18.4f}\n"]
-            sec2 = [f"\n{'── [' + ens_up + '] Energy ──':^80}\n", f"  Mean TE:                   {e_mean:>18.8f}  Ha\n",
-                    f"  σ(TE):                     {e_std:>18.8f}  Ha\n", f"  σ(TE)/|⟨TE⟩|:             {rel_fluct:>18.2e}\n",
-                    f"  {d_label}:         {d_val:>+18.6f}  kcal/mol\n", f"  Fit window:           {ps_win:>15.3f}  ps  (full trajectory)\n"]
+            sec1 = [f"\n{'── [' + ens_up + '] Temperature Control ──':^80}\n  ⟨T⟩:                       {t_mean:>18.2f}  K\n"
+                    f"  σ(T):                      {t_std:>18.2f}  K\n  N_dof = {n_dof}  {dof_desc}\n  r(KE,PE):                  {ke_pe_corr:>18.4f}\n"]
+            sec2 = [f"\n{'── [' + ens_up + '] Energy ──':^80}\n  Mean TE:                   {e_mean:>18.8f}  Ha\n"
+                    f"  σ(TE):                     {e_std:>18.8f}  Ha\n  σ(TE)/|⟨TE⟩|:             {rel_fluct:>18.2e}\n"
+                    f"  {d_label}:         {d_val:>+18.6f}  kcal/mol\n  Fit window:           {ps_win:>15.3f}  ps  (full trajectory)\n"]
 
         total_wall = _time.perf_counter() - self._wall_start
         sim_ns = total_fs * FS_TO_NS
         ns_day_avg = (sim_ns / total_wall * 86400) if total_wall > 0 else float("nan")
         s_per_ns = (total_wall / sim_ns) if (total_wall > 0 and sim_ns > 0) else float("nan")
-        perf = [f"\n{'── Performance ──':^80}\n", f"  Wall time:                  {_fmt_duration(total_wall):>18}\n",
-                f"  Simulation time:            {sim_ns * 1000:>15.3f}  ps\n"]
-        if ns_day_avg == ns_day_avg:
-            perf.extend([f"  Average speed:              {ns_day_avg:>15.4f}  ns/day\n", f"  Time per ns:                {s_per_ns:>15.1f}  s/ns\n"])
+        perf = [f"\n{'── Performance ──':^80}\n  Wall time:                  {_fmt_duration(total_wall):>18}\n"
+                f"  Simulation time:            {sim_ns * 1000:>15.3f}  ps\n",
+                *([f"  Average speed:              {ns_day_avg:>15.4f}  ns/day\n  Time per ns:                {s_per_ns:>15.1f}  s/ns\n"]
+                  if ns_day_avg == ns_day_avg else [])]
 
         self.log_main([
-            "\n" + "=" * 80 + "\n", f"{'MD SIMULATION COMPLETED':^80}\n", "=" * 80 + "\n",
-            f"  Energy reporting basis:    {e_label:>18}\n", f"\n{'── Energy Statistics ──':^80}\n",
-            f"  Mean total energy:         {e_mean:>18.8f}  Ha\n", f"  Std deviation:             {e_std:>18.8f}  Ha\n",
+            "\n" + "=" * 80 + f"\n{'MD SIMULATION COMPLETED':^80}\n" + "=" * 80 + "\n"
+            f"  Energy reporting basis:    {e_label:>18}\n\n{'── Energy Statistics ──':^80}\n"
+            f"  Mean total energy:         {e_mean:>18.8f}  Ha\n  Std deviation:             {e_std:>18.8f}  Ha\n",
         ] + sec1 + sec2 + perf, echo=True)
 
         summary_txt = [
-            "MD Simulation Summary\n", "=" * 60 + "\n\n",
-            f"Ensemble:                   {ens_up}\n", f"Total steps:                {len(self.energies)}\n",
-            f"Total time:                 {self.times[-1]:.2f} fs\n", f"Number of atoms:            {self._n_atoms}\n",
-            f"N_dof:                      {n_dof}  {dof_desc}\n", f"Energy reporting basis:     {e_label}\n\n",
+            "MD Simulation Summary\n" + "=" * 60 + f"\n\nEnsemble:                   {ens_up}\nTotal steps:                {len(self.energies)}\n"
+            f"Total time:                 {self.times[-1]:.2f} fs\nNumber of atoms:            {self._n_atoms}\n"
+            f"N_dof:                      {n_dof}  {dof_desc}\nEnergy reporting basis:     {e_label}\n\n"
             f"Energy Statistics:\n  Mean total energy:        {e_mean:.8f} Ha\n  Std deviation:            {e_std:.8f} Ha\n\n",
+            (f"Energy Conservation Metrics [NVE]:\n  σ(TE)/|⟨TE⟩|:            {rel_fluct:.2e}\n  {d_label}:        {d_val:+.6f} kcal/mol\n"
+             f"  Fit window:          {ps_win:.3f} ps  (full trajectory)\n  r(KE,PE):                 {ke_pe_corr:.4f}\n\n"
+             f"Temperature Statistics:\n  Mean temperature:         {t_mean:.2f} K\n  Std deviation:            {t_std:.2f} K\n  σ(T)/<T>:                 {obs_ratio:.4f}\n"
+             if is_nve else
+             f"Temperature Control Metrics [{ens_up}]:\n  Mean temperature:         {t_mean:.2f} K\n  Std deviation:            {t_std:.2f} K\n  r(KE,PE):                 {ke_pe_corr:.4f}\n\n"
+             f"Energy Metrics [{ens_up}]:\n  σ(TE)/|⟨TE⟩|:            {rel_fluct:.2e}\n  {d_label}:        {d_val:+.6f} kcal/mol\n  Fit window:          {ps_win:.3f} ps  (full trajectory)\n"),
         ]
-        if is_nve:
-            summary_txt.extend([
-                f"Energy Conservation Metrics [NVE]:\n  σ(TE)/|⟨TE⟩|:            {rel_fluct:.2e}\n  {d_label}:        {d_val:+.6f} kcal/mol\n"
-                f"  Fit window:          {ps_win:.3f} ps  (full trajectory)\n  r(KE,PE):                 {ke_pe_corr:.4f}\n\n"
-                f"Temperature Statistics:\n  Mean temperature:         {t_mean:.2f} K\n  Std deviation:            {t_std:.2f} K\n  σ(T)/<T>:                 {obs_ratio:.4f}\n"
-            ])
-        else:
-            summary_txt.extend([
-                f"Temperature Control Metrics [{ens_up}]:\n  Mean temperature:         {t_mean:.2f} K\n  Std deviation:            {t_std:.2f} K\n  r(KE,PE):                 {ke_pe_corr:.4f}\n\n"
-                f"Energy Metrics [{ens_up}]:\n  σ(TE)/|⟨TE⟩|:            {rel_fluct:.2e}\n  {d_label}:        {d_val:+.6f} kcal/mol\n  Fit window:          {ps_win:.3f} ps  (full trajectory)\n"
-            ])
         if self.pressures:
             p_arr = np.array(self.pressures)
             summary_txt.append(f"\nPressure Statistics:\n  Mean pressure:            {np.mean(p_arr):.3f} bar\n  Std deviation:            {np.std(p_arr):.3f} bar\n")
@@ -475,10 +444,8 @@ class MDLogger:
             "=" * 80 + "\n",
         ], echo=True)
 
-        if self.thermo_file:
-            self.thermo_file.close()
-        if self.traj_file:
-            self.traj_file.close()
+        if self.thermo_file: self.thermo_file.close()
+        if self.traj_file: self.traj_file.close()
 
     def log_main(self, messages: list, echo: bool = False):
         text = "".join(messages)

@@ -93,34 +93,43 @@ def describe_dof_policy(policy: Dict[str, object]) -> str:
     return "isolated: 3N - 3 (runtime COM removal)" if policy.get("linear_active", False) else "isolated: 3N"
 
 
-def calculate_kinetic_energy(atoms: Atoms, velocities: np.ndarray) -> float:
-    masses = atoms.get_masses() * AMU_TO_AU
-    return float(0.5 * np.sum(masses[:, None] * velocities ** 2))
+def calculate_kinetic_energy(atoms: Atoms, velocities: np.ndarray, masses_au: Optional[np.ndarray] = None) -> float:
+    masses = atoms.get_masses() * AMU_TO_AU if masses_au is None else masses_au
+    return float(0.5 * np.sum(masses[:, None] * (velocities * velocities)))
 
 
-def calculate_temperature(atoms: Atoms, velocities: np.ndarray, n_dof: Optional[int] = None) -> float:
-    kinetic = calculate_kinetic_energy(atoms, velocities)
+def calculate_temperature(atoms: Atoms, velocities: np.ndarray, n_dof: Optional[int] = None,
+                          masses_au: Optional[np.ndarray] = None, kinetic_energy: Optional[float] = None) -> float:
+    kinetic = calculate_kinetic_energy(atoms, velocities, masses_au=masses_au) if kinetic_energy is None else kinetic_energy
     if n_dof is None:
         n_atoms = len(atoms)
         n_dof = 3 * n_atoms if any(atoms.pbc) else 3 * n_atoms - 3
     return 0.0 if n_dof <= 0 else float(2.0 * kinetic / (n_dof * KELVIN_TO_HARTREE))
 
 
-def compute_instantaneous_pressure(atoms: Atoms, velocities: np.ndarray, stress_warned: bool = False, class_name: str = "Barostat") -> Tuple[float, bool]:
+_V_AU_SQ_TO_EV = 0.5 * (BOHR_TO_ANGSTROM / AU_TO_FS) ** 2 * AMU_ANG2_PER_FS2_TO_EV
+
+
+def compute_instantaneous_pressure(atoms: Atoms, velocities: np.ndarray, stress_warned: bool = False,
+                                   class_name: str = "Barostat", *, stress: Optional[np.ndarray] = None,
+                                   masses: Optional[np.ndarray] = None) -> Tuple[float, bool]:
     volume = atoms.get_volume()
-    v_ang_fs = velocities * BOHR_TO_ANGSTROM / AU_TO_FS
-    ke_ev = 0.5 * np.sum(atoms.get_masses()[:, None] * v_ang_fs ** 2) * AMU_ANG2_PER_FS2_TO_EV
+    m = atoms.get_masses() if masses is None else masses
+    ke_ev = float(np.sum(m[:, None] * (velocities * velocities))) * _V_AU_SQ_TO_EV
     virial_ev, new_warned = 0.0, stress_warned
-    try:
-        stress = atoms.get_stress(voigt=True)
-        virial_ev = -volume * (stress[0] + stress[1] + stress[2])
-    except (PropertyNotImplementedError, RuntimeError):
-        if not stress_warned:
-            warnings.warn(
-                f"{class_name}: calculator does not provide a stress tensor; pressure estimated from kinetic term only (ideal-gas approximation). For accurate NPT simulations, use a calculator that supports stress.",
-                UserWarning, stacklevel=2,
-            )
-            new_warned = True
+    if stress is not None:
+        virial_ev = -volume * float(stress[0] + stress[1] + stress[2])
+    else:
+        try:
+            s = atoms.get_stress(voigt=True)
+            virial_ev = -volume * float(s[0] + s[1] + s[2])
+        except (PropertyNotImplementedError, NotImplementedError, RuntimeError):
+            if not stress_warned:
+                warnings.warn(
+                    f"{class_name}: calculator does not provide a stress tensor; pressure estimated from kinetic term only (ideal-gas approximation). For accurate NPT simulations, use a calculator that supports stress.",
+                    UserWarning, stacklevel=2,
+                )
+                new_warned = True
     return float(((2.0 * ke_ev + virial_ev) / (3.0 * volume)) * EV_PER_ANG3_TO_BAR), new_warned
 
 
@@ -210,16 +219,15 @@ def write_xyz_trajectory(filename: str, atoms_list: list, energies: list, append
 
 
 def apply_runtime_motion_projection(atoms: Atoms, velocities: np.ndarray, step: int, remove_com_every: int = 0, remove_angular_every: int = 0) -> tuple[np.ndarray, str]:
-    out = velocities.copy()
     if any(atoms.pbc):
         if remove_com_every and step % remove_com_every == 0:
-            return remove_center_of_mass_motion(atoms, out), "com"
-        return out, "none"
+            return remove_center_of_mass_motion(atoms, velocities), "com"
+        return velocities, "none"
     if remove_angular_every and step % remove_angular_every == 0:
-        return remove_rigid_body_rotation(atoms, remove_center_of_mass_motion(atoms, out)), "angular"
+        return remove_rigid_body_rotation(atoms, remove_center_of_mass_motion(atoms, velocities)), "angular"
     if remove_com_every and step % remove_com_every == 0:
-        return remove_center_of_mass_motion(atoms, out), "com"
-    return out, "none"
+        return remove_center_of_mass_motion(atoms, velocities), "com"
+    return velocities, "none"
 
 
 def normalize_velocity_representation(representation: Optional[str]) -> str:

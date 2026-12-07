@@ -10,71 +10,80 @@ if TYPE_CHECKING:
 
 LR_METHODS = {"auto": 0, "simple": 1, "dsf": 2, "ewald": 3, "pme": 4}
 
-def lattice_shifts(cell: Tensor, cutoff: float) -> Tensor:
+def lattice_shifts(cell: Tensor, cutoff: float, *, cell_np: np.ndarray | None = None) -> Tensor:
     import torch
-    repeats = torch.ceil(torch.linalg.vector_norm(torch.linalg.inv(cell).mT, dim=-1) * cutoff).to(torch.long)
-    x = torch.arange(-int(repeats[0]), int(repeats[0]) + 1, device=cell.device)
-    y = torch.arange(-int(repeats[1]), int(repeats[1]) + 1, device=cell.device)
-    z = torch.arange(-int(repeats[2]), int(repeats[2]) + 1, device=cell.device)
-    return torch.cartesian_prod(x, y, z).to(cell.dtype)
+    r = (np.ceil(np.linalg.norm(np.linalg.inv(cell_np).T, axis=-1) * cutoff).astype(int).tolist()
+         if cell_np is not None else
+         torch.ceil(torch.linalg.vector_norm(torch.linalg.inv(cell).mT, dim=-1) * cutoff).to(torch.long).tolist())
+    return torch.cartesian_prod(*(torch.arange(-ri, ri + 1, device=cell.device) for ri in r)).to(cell.dtype)
+
+
+def _pack_neighbors(src: Tensor, dst: Tensor, sh: Tensor | None, n: int, coord: Tensor) -> Tuple[Tensor, Tensor]:
+    import torch
+    dev = coord.device
+    if src.numel() == 0:
+        return torch.full((n + 1, 1), n, dtype=torch.long, device=dev), coord.new_zeros((n + 1, 1, 3))
+    counts = torch.bincount(src, minlength=n)
+    width = max(1, int(counts.max().item()))
+    rank = torch.arange(src.numel(), device=dev) - (torch.cumsum(counts, 0) - counts)[src]
+    neighbors = torch.full((n + 1, width), n, dtype=torch.long, device=dev)
+    neighbors[src, rank] = dst
+    packed_shifts = coord.new_zeros((n + 1, width, 3))
+    if sh is not None:
+        packed_shifts[src, rank] = sh
+    return neighbors, packed_shifts
+
+
+def make_neighbors_multi(coord: Tensor, cell: Tensor, radii, *, cell_np: np.ndarray | None = None) -> dict[float, Tuple[Tensor, Tensor]]:
+    import torch
+    unique_r, n, dev = sorted({float(r) for r in radii}), coord.shape[0], coord.device
+    if n == 0:
+        empty = (torch.zeros((1, 1), dtype=torch.long, device=dev), coord.new_zeros((1, 1, 3)))
+        return {r: empty for r in unique_r}
+    max_r, multi = unique_r[-1], len(unique_r) > 1
+    pos_d, cell_d = coord.detach(), cell.detach()
+    disp = pos_d.unsqueeze(0) - pos_d.unsqueeze(1)
+    center_shift = -torch.round(disp @ torch.linalg.inv(cell_d))
+    base_disp = disp + center_shift @ cell_d
+    shifts = lattice_shifts(cell_d, max_r, cell_np=cell_np)
+    shift_cart = shifts @ cell_d
+    s_total, chunk_s = shifts.shape[0], max(1, min(shifts.shape[0], 8_000_000 // max(1, n * n * 3)))
+    src_p, dst_p, sh_p, sq_p = [], [], [], []
+    for s0 in range(0, s_total, chunk_s):
+        r = base_disp.unsqueeze(2) + shift_cart[s0:s0 + chunk_s].view(1, 1, -1, 3)
+        sq = (r * r).sum(-1)
+        idx = torch.nonzero((sq > 1.e-14) & (sq <= max_r * max_r), as_tuple=False)
+        if idx.numel():
+            i0, i1, i2 = idx[:, 0], idx[:, 1], idx[:, 2]
+            src_p.append(i0); dst_p.append(i1); sh_p.append(center_shift[i0, i1] + shifts[s0 + i2])
+            if multi:
+                sq_p.append(sq[i0, i1, i2])
+    if not src_p:
+        empty = (torch.full((n + 1, 1), n, dtype=torch.long, device=dev), coord.new_zeros((n + 1, 1, 3)))
+        return {r: empty for r in unique_r}
+    if len(src_p) == 1:
+        src, dst, sh, sq_all = src_p[0], dst_p[0], sh_p[0], (sq_p[0] if multi else None)
+    else:
+        src, dst, sh = torch.cat(src_p), torch.cat(dst_p), torch.cat(sh_p, dim=0)
+        order = torch.argsort(src, stable=True)
+        src, dst, sh = src[order], dst[order], sh[order]
+        sq_all = torch.cat(sq_p)[order] if multi else None
+    out = {max_r: _pack_neighbors(src, dst, sh, n, coord)}
+    for rad in unique_r[:-1]:
+        m = sq_all <= (rad * rad)
+        out[rad] = _pack_neighbors(src[m], dst[m], sh[m], n, coord)
+    return out
+
 
 def make_neighbors(coord: Tensor, cell: Tensor, periodic: bool, cutoff: float) -> Tuple[Tensor, Tensor]:
     import torch
-    n = coord.shape[0]
-    device = coord.device
-    if n == 0:
-        return torch.zeros((1, 1), dtype=torch.long, device=device), coord.new_zeros((1, 1, 3))
-    pos_d = coord.detach()
-    cut2 = cutoff * cutoff
+    if coord.shape[0] == 0:
+        return torch.zeros((1, 1), dtype=torch.long, device=coord.device), coord.new_zeros((1, 1, 3))
     if not periodic:
-        d2 = torch.cdist(pos_d, pos_d).pow(2)
-        src, dst = torch.nonzero((d2 > 1.e-14) & (d2 <= cut2), as_tuple=True)
-        if src.numel() == 0:
-            return torch.full((n + 1, 1), n, dtype=torch.long, device=device), coord.new_zeros((n + 1, 1, 3))
-        counts = torch.bincount(src, minlength=n)
-        width = max(1, int(counts.max().item()))
-        offsets = torch.cumsum(counts, 0) - counts
-        rank = torch.arange(src.numel(), device=device) - offsets[src]
-        neighbors = torch.full((n + 1, width), n, dtype=torch.long, device=device)
-        neighbors[src, rank] = dst
-        return neighbors, coord.new_zeros((n + 1, width, 3))
-
-    cell_d = cell.detach()
-    disp = pos_d.unsqueeze(0) - pos_d.unsqueeze(1)
-    # Work with unwrapped input positions; each pair's lattice origin is
-    # shifted into the central image before enumerating all replicas.
-    center_shift = -torch.round(disp @ torch.linalg.inv(cell_d))
-    base_disp = disp + center_shift @ cell_d
-    shifts = lattice_shifts(cell_d, cutoff)
-    shift_cart = shifts @ cell_d
-    s_total = shifts.shape[0]
-    chunk_s = max(1, min(s_total, 8_000_000 // max(1, n * n * 3)))
-    src_parts, dst_parts, sh_parts = [], [], []
-    for s0 in range(0, s_total, chunk_s):
-        sc = shift_cart[s0:s0 + chunk_s]
-        r = base_disp.unsqueeze(2) + sc.view(1, 1, -1, 3)
-        sq = (r * r).sum(-1)
-        idx = torch.nonzero((sq > 1.e-14) & (sq <= cut2), as_tuple=False)
-        if idx.numel():
-            src_parts.append(idx[:, 0])
-            dst_parts.append(idx[:, 1])
-            sh_parts.append(center_shift[idx[:, 0], idx[:, 1]] + shifts[s0 + idx[:, 2]])
-    if not src_parts:
-        return torch.full((n + 1, 1), n, dtype=torch.long, device=device), coord.new_zeros((n + 1, 1, 3))
-    src = torch.cat(src_parts)
-    dst = torch.cat(dst_parts)
-    sh = torch.cat(sh_parts, dim=0)
-    order = torch.argsort(src, stable=True)
-    src, dst, sh = src[order], dst[order], sh[order]
-    counts = torch.bincount(src, minlength=n)
-    width = max(1, int(counts.max().item()))
-    offsets = torch.cumsum(counts, 0) - counts
-    rank = torch.arange(src.numel(), device=device) - offsets[src]
-    neighbors = torch.full((n + 1, width), n, dtype=torch.long, device=device)
-    packed_shifts = coord.new_zeros((n + 1, width, 3))
-    neighbors[src, rank] = dst
-    packed_shifts[src, rank] = sh
-    return neighbors, packed_shifts
+        d2 = torch.cdist(coord.detach(), coord.detach()).pow(2)
+        src, dst = torch.nonzero((d2 > 1.e-14) & (d2 <= cutoff * cutoff), as_tuple=True)
+        return _pack_neighbors(src, dst, None, coord.shape[0], coord)
+    return make_neighbors_multi(coord, cell, [float(cutoff)])[float(cutoff)]
 
 def prepare_graphs(systems, atomic_numbers, cutoff, *, device="cpu", dtype=None,
                    head_index=0, states):
@@ -255,11 +264,12 @@ def prepare_aimnet(systems, *, device="cpu", dtype=None, supported_species=None,
     cutoffs = [("", cutoff), ("_lr", lr_cutoff)]
     if d3_cutoff is not None:
         cutoffs.append(("_dftd3", d3_cutoff))
-    for suffix, radius in cutoffs:
+    for _, radius in cutoffs:
         if not np.isfinite(radius) or float(radius) <= 0:
             raise ValueError("AIMNet2 neighbor cutoffs must be finite and positive")
-        neighbors, shifts = make_neighbors(coord, cell, True, float(radius))
-        result["nbmat" + suffix], result["shifts" + suffix] = neighbors, shifts
+    nb_map = make_neighbors_multi(coord, cell, [float(r) for _, r in cutoffs], cell_np=atoms.cell.array)
+    for suffix, radius in cutoffs:
+        result["nbmat" + suffix], result["shifts" + suffix] = nb_map[float(radius)]
     return result
 
 def prepare_nequip(systems, atomic_numbers, cutoff, *, device="cpu", dtype=None, input_fields):

@@ -15,12 +15,13 @@ class BerendsenBarostat:
         self._scale_prefactor = compressibility * timestep / tau_p
         self._stress_warned = False
 
-    def get_pressure(self, velocities: np.ndarray) -> float:
-        p, self._stress_warned = compute_instantaneous_pressure(self.atoms, velocities, self._stress_warned, self.__class__.__name__)
+    def get_pressure(self, velocities: np.ndarray, stress=None) -> float:
+        p, self._stress_warned = compute_instantaneous_pressure(self.atoms, velocities, self._stress_warned, self.__class__.__name__, stress=stress)
         return p
 
-    def apply(self, velocities: np.ndarray) -> float:
-        pressure = self.get_pressure(velocities)
+    def apply(self, velocities: np.ndarray, stress=None) -> float:
+        pressure = self.get_pressure(velocities, stress=stress)
         mu3 = float(np.clip(1.0 - self._scale_prefactor * (self.pressure_target - pressure), 0.5 ** 3, 2.0 ** 3))
-        self.atoms.set_cell(self.atoms.get_cell() * (mu3 ** (1.0 / 3.0)), scale_atoms=True)
+        if mu3 != 1.0:
+            self.atoms.set_cell(self.atoms.get_cell() * (mu3 ** (1.0 / 3.0)), scale_atoms=True)
         return pressure

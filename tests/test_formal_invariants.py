@@ -605,3 +605,52 @@ def test_invariant_12_uma_default_gpu_cap_respects_own_process_reservation():
     # Mixed: this process reserved 5 GiB, another job uses 2 GiB (1 GiB free) -> cap = 5.9 GiB
     cap_mix = UMACalculator._resolve_default_gpu_cap_bytes(1 * gib, total, 5 * gib)
     assert 5 * gib <= cap_mix < 6 * gib
+
+
+def test_invariant_13_npt_evaluates_calculator_once_per_step(tmp_path):
+    """MD hot-path invariant: NPT evaluates the calculator once per step (not 4x/step)."""
+    class _CountingStressCalc(Calculator):
+        implemented_properties = ["energy", "forces", "stress"]
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            self.calls += 1
+            n = len(atoms)
+            self.results = {"energy": -1.0, "forces": np.zeros((n, 3)), "stress": np.zeros(6)}
+
+    for thermo, baro in (("v-rescale", "c-rescale"), ("langevin", "berendsen")):
+        at = Atoms("Ar2", positions=[[2, 2, 2], [6, 6, 6]], cell=[10, 10, 10], pbc=True)
+        calc = _CountingStressCalc()
+        at.calc = calc
+        out = tmp_path / f"npt_{thermo}.out"; out.write_text("")
+        n_steps = 10
+        npt = NPT(str(out), at, paras={
+            "thermostat": thermo, "barostat": baro, "timestep": 0.5, "steps": n_steps,
+            "temperature": 300.0, "pressure": 1.0, "log_every": 10, "traj_every": 10,
+            "rst_every": 100, "random_seed": 0, "verbose": 0,
+        })
+        npt.run()
+        # 1 initial eval (+1 normalization for langevin) + 1 eval per MD step
+        assert calc.calls <= n_steps + 2, f"Expected ~{n_steps + 1} calls for {thermo}+{baro}, got {calc.calls}"
+
+
+def test_invariant_14_make_neighbors_multi_matches_single_bit_exact():
+    """GPU neighbor-list invariant: multi-cutoff single pass matches per-cutoff make_neighbors exactly."""
+    import torch
+    from ase.build import bulk
+    from maple.function.calculator._inputs import make_neighbors, make_neighbors_multi
+
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        coord = torch.tensor(cu.positions, dtype=torch.float32, device=dev)
+        cell = torch.tensor(cu.cell.array, dtype=torch.float32, device=dev)
+        multi = make_neighbors_multi(coord, cell, [4.5, 9.0, 9.0], cell_np=cu.cell.array)
+        for rad in (4.5, 9.0):
+            nb_s, sh_s = make_neighbors(coord, cell, True, rad)
+            nb_m, sh_m = multi[rad]
+            assert torch.equal(nb_m, nb_s)
+            assert torch.equal(sh_m, sh_s)

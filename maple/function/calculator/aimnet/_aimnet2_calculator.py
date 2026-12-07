@@ -46,6 +46,14 @@ class AIMNet2Calculator(CalcABC):
         self.lr, self.lr_cutoff = str(lr).lower(), float(lr_cutoff)
         _inputs.validate_lr(self.lr, self.lr_cutoff)
         self.cutoff = float(self.model.cutoff)
+        self._supported_species = tuple(int(z) for z in self.model.supported_species.tolist())
+        self._has_coulomb = bool(getattr(self.model.long_range, 'has_coulomb', True))
+        self._has_d3 = bool(getattr(self.model.long_range, 'has_d3', False))
+        self._d3_cutoff = float(self.model.long_range.d3_cutoff) if self._has_d3 else None
+        self._channels = int(self.model.channels)
+        self._supports_charged = bool(self.model.supports_charged)
+        self._last_lr_cfg = None
+        self._static_cache = None
         self.implicit_solv_init(implicit=implicit, solvent=solvent)
 
     def _set_lrcoulomb_method(self, method: str, cutoff: float = 15.):
@@ -53,7 +61,7 @@ class AIMNet2Calculator(CalcABC):
         _inputs.validate_lr(method, cutoff)
         if method != 'auto':
             self.model.configure_lr(method, float(cutoff))
-        self.lr, self.lr_cutoff = method, float(cutoff)
+        self.lr, self.lr_cutoff, self._last_lr_cfg = method, float(cutoff), None
         self.reset()
 
     def set(self, **kwargs):
@@ -66,29 +74,51 @@ class AIMNet2Calculator(CalcABC):
     def _build_data(self, coord: Optional[torch.Tensor], atoms) -> Dict[str, torch.Tensor]:
         """Prepare native dense or periodic-neighbor inputs for the supplied atoms."""
         members = [atoms] if hasattr(atoms, 'positions') else list(atoms)
-        model = self.model
-        has_coulomb = bool(getattr(model.long_range, 'has_coulomb', True))
-        has_d3 = bool(getattr(model.long_range, 'has_d3', False))
-        data = _inputs.prepare_aimnet(members, device=self.device, dtype=self.dtype,
-                             supported_species=model.supported_species.tolist(),
-                             charge_channels=int(model.channels), supports_charged=bool(model.supports_charged),
-                             lr=self.lr if has_coulomb else 'auto', lr_cutoff=self.lr_cutoff,
-                             cutoff=self.cutoff,
-                             d3_cutoff=float(model.long_range.d3_cutoff) if has_d3 else None)
+        if coord is None and len(members) == 1:
+            at = members[0]
+            pbc_t, (charge, mult) = tuple(bool(x) for x in at.pbc), _inputs._state(at)
+            key = (len(at), at.numbers.tobytes(), pbc_t, charge, mult, self.lr, self.lr_cutoff, self.dtype, self.device)
+            cached = self._static_cache
+            if cached is not None and cached[0] == key:
+                pos_np, cell_np, periodic = at.positions, at.cell.array, any(pbc_t)
+                if not np.isfinite(pos_np).all() or (periodic and (not np.isfinite(cell_np).all() or at.cell.rank != 3)):
+                    raise ValueError("non-finite positions or singular periodic cell")
+                base = cached[1]
+                c_t = torch.as_tensor(pos_np, dtype=self.dtype, device=self.device)
+                if not periodic:
+                    return {**base, 'coord': c_t.unsqueeze(0)}
+                cell_t = torch.as_tensor(cell_np, dtype=self.dtype, device=self.device)
+                cutoffs = [('', self.cutoff), ('_lr', self.lr_cutoff)] + ([('_dftd3', self._d3_cutoff)] if self._has_d3 else [])
+                nb_map = _inputs.make_neighbors_multi(c_t, cell_t, [r for _, r in cutoffs], cell_np=cell_np)
+                data = {k: v for k, v in base.items() if k != '_pad'}
+                data.update(coord=torch.cat((c_t, base['_pad'])), cell=cell_t)
+                for suffix, rad in cutoffs:
+                    data['nbmat' + suffix], data['shifts' + suffix] = nb_map[rad]
+                return data
+        data = _inputs.prepare_aimnet(
+            members, device=self.device, dtype=self.dtype, supported_species=self._supported_species,
+            charge_channels=self._channels, supports_charged=self._supports_charged,
+            lr=self.lr if self._has_coulomb else 'auto', lr_cutoff=self.lr_cutoff, cutoff=self.cutoff, d3_cutoff=self._d3_cutoff,
+        )
+        if coord is None and len(members) == 1:
+            base = {'charge': data['charge'], 'mult': data['mult'], 'numbers': data['numbers']}
+            if any(pbc_t):
+                base.update(mol_idx=data['mol_idx'], _pad=data['coord'].new_zeros((1, 3)))
+            self._static_cache = (key, base)
         if coord is not None:
-            if data['coord'].ndim == 3:
-                data['coord'] = coord.unsqueeze(0) if coord.ndim == 2 else coord
-            else:
-                data['coord'] = torch.cat((coord, coord.new_zeros((1, 3))))
+            data['coord'] = (coord.unsqueeze(0) if coord.ndim == 2 else coord) if data['coord'].ndim == 3 else torch.cat((coord, coord.new_zeros((1, 3))))
         return data
 
     def _forward(self, data):
         method = self.lr
-        if not bool(getattr(self.model.long_range, 'has_coulomb', True)):
+        if not self._has_coulomb:
             method = 'simple'
         elif method == 'auto':
             method = 'dsf' if 'cell' in data else 'simple'
-        self.model.configure_lr(method, self.lr_cutoff)
+        cfg = (method, self.lr_cutoff)
+        if cfg != self._last_lr_cfg:
+            self.model.configure_lr(method, self.lr_cutoff)
+            self._last_lr_cfg = cfg
         return self.model(data)
 
     def _forward_energy(self, data: Dict[str, torch.Tensor]) -> torch.Tensor:

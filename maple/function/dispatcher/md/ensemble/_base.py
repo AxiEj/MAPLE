@@ -2,6 +2,7 @@
 from typing import Optional
 import numpy as np
 from ase import Atoms
+from ase.calculators.calculator import PropertyNotImplementedError, all_changes
 
 from ...jobABC import JobABC
 from ..logger import MDLogger
@@ -110,8 +111,35 @@ class MDEnsembleBase(JobABC):
         self.logger.log_debug_initial_state(self.atoms, velocities, mode=src, effective_step=0, velocity_representation=v_repr if restore_rng else None)
         return velocities, v_repr, 0, self.params.steps, None
 
-    def _compute_sync_thermo(self, v: np.ndarray, forces: np.ndarray, dt_au: float, pe: float):
+    def _eval_md_state(self, need_stress: bool = False, *, reuse_cache: bool = False):
+        atoms, calc = self.atoms, self.atoms.calc
+        stress_ok = bool(need_stress and getattr(self, "_stress_ok", True) and "stress" in getattr(calc, "implemented_properties", ()))
+        res = getattr(calc, "results", {})
+        if not (reuse_cache and "energy" in res and "forces" in res and (not stress_ok or "stress" in res)
+                and hasattr(calc, "check_state") and not calc.check_state(atoms)):
+            if hasattr(calc, "calculate"):
+                try:
+                    calc.calculate(atoms, properties=["energy", "forces", "stress"] if stress_ok else ["energy", "forces"], system_changes=all_changes)
+                except (PropertyNotImplementedError, NotImplementedError, RuntimeError):
+                    if not stress_ok:
+                        raise
+                    self._stress_ok = stress_ok = False
+                    calc.calculate(atoms, properties=["energy", "forces"], system_changes=all_changes)
+            res = getattr(calc, "results", {})
+        if "energy" in res and "forces" in res:
+            f = np.asarray(res["forces"], dtype=np.float64)
+            if atoms.constraints:
+                f = f.copy()
+                for c in atoms.constraints:
+                    c.adjust_forces(atoms, f)
+            s = np.asarray(res["stress"], dtype=np.float64) if (stress_ok and "stress" in res) else None
+            if s is not None and s.shape == (3, 3):
+                s = np.array([s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]], dtype=np.float64)
+            return float(res["energy"]), f * HA_PER_ANG_TO_AU, s
+        return float(atoms.get_potential_energy()), atoms.get_forces() * HA_PER_ANG_TO_AU, None
+
+    def _compute_sync_thermo(self, v: np.ndarray, forces: np.ndarray, dt_au: float, pe: float, masses_au: Optional[np.ndarray] = None):
         v_sync = lfmiddle_carried_to_standard(self.atoms, v, forces, dt_au)
-        t_sync = calculate_temperature(self.atoms, v_sync, n_dof=self._runtime_n_dof)
-        ke_sync = calculate_kinetic_energy(self.atoms, v_sync)
+        ke_sync = calculate_kinetic_energy(self.atoms, v_sync, masses_au=masses_au)
+        t_sync = calculate_temperature(self.atoms, v_sync, n_dof=self._runtime_n_dof, kinetic_energy=ke_sync)
         return t_sync, ke_sync, ke_sync + pe

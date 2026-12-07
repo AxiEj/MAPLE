@@ -126,7 +126,15 @@ class NPT(MDEnsembleBase):
         baro_name = type(self.barostat).__name__
         v = velocities.copy()
         pe, forces, stress = self._eval_md_state(need_stress=True, reuse_cache=True)
-        stress_warned = False
+        # Pressure estimator (logged, and coupled to by the barostat one step later): virial of r_n with
+        # the kinetic term of the half-step velocity. Positions advance with v_{n+1/2}, so the discrete
+        # virial theorem gives 2<KE(v_half)> = -<W> for every bounded (intramolecular) coordinate and
+        # this atomic pressure equals the molecular pressure on average. The full-step velocity would
+        # read low by (2/(3V)) * (dt^2/8) * sum_i <F_i^2>/m_i (stiff X-H modes), and a barostat fed with
+        # it compresses the box. LF-middle (Langevin) already carries a half-step velocity. Coupling to
+        # P(t_n) and scaling r_{n+1} after the drift keeps one calculator evaluation per step.
+        v_kin = v if is_langevin else v - (0.5 * dt) * forces * inv_m
+        pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v_kin, stress_warned=False, class_name=baro_name, stress=stress, masses=masses_amu)
 
         for step in range(1, n_steps + 1):
             if is_langevin:
@@ -134,17 +142,18 @@ class NPT(MDEnsembleBase):
                 integrator.half_step_r(v)
                 v = self.thermostat.apply(v)
                 integrator.half_step_r(v)
-                self.barostat.apply(v, stress=stress)
+                self.barostat.apply(v, pressure=pressure)
                 pe, forces, stress = self._eval_md_state(need_stress=True)
             else:
                 v = v + (0.5 * dt) * forces * inv_m
                 integrator.full_step_r(v)
-                self.barostat.apply(v, stress=stress)
+                self.barostat.apply(v, pressure=pressure)
+                v_kin = v  # v_{n+1/2}, already scaled by 1/mu under C-rescale; the next kick makes a new array
                 pe, forces, stress = self._eval_md_state(need_stress=True)
                 v = v + (0.5 * dt) * forces * inv_m
                 v, _ = self.thermostat.apply(v)
             v, _ = apply_runtime_motion_projection(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
-            pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v, stress_warned=stress_warned, class_name=baro_name, stress=stress, masses=masses_amu)
+            pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v if is_langevin else v_kin, stress_warned=stress_warned, class_name=baro_name, stress=stress, masses=masses_amu)
 
             abs_step = step_offset + step
             ke = calculate_kinetic_energy(self.atoms, v, masses_au=masses_au)

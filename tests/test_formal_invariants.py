@@ -555,32 +555,42 @@ def test_invariant_10_crescale_barostat_rescales_velocities_inversely():
 
 
 def test_invariant_11_dcd_writer_writes_valid_charmm_header_and_appends_cleanly(tmp_path):
-    """CE-11 fixed (dcd_writer.py): Valid b'CORD' magic, NSET at word 1, AKMA float32 DELTA, and preserved periodicity."""
+    """CE-11 fixed (dcd_writer.py): CHARMM ICNTRL layout as read by VMD dcdplugin / MDAnalysis libdcd.
+
+    Header payload (after the 4-byte record marker): "CORD" | NSET +4 | ISTART +8 | NSAVC +12 |
+    NSTEP +16 | NAMNF +36 (must be 0) | DELTA +40 (float32, AKMA) | unit-cell flag +44 | version +80.
+    """
+    akma_fs = 48.88821291
     for is_periodic in (False, True):
         dcd_path = tmp_path / f"traj_{is_periodic}.dcd"
         at = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]],
                    cell=[10, 10, 10] if is_periodic else None, pbc=is_periodic)
-        with DCDWriter(dcd_path, natoms=2, timestep=1.0, is_periodic=is_periodic, first_step=5) as w:
-            w.write_frame(at, step=6)
+        with DCDWriter(dcd_path, natoms=2, timestep=0.5, is_periodic=is_periodic, first_step=5, save_interval=2) as w:
             w.write_frame(at, step=7)
+            w.write_frame(at, step=9)
 
-        raw = dcd_path.read_bytes()
-        assert raw[4:8] == b"CORD"
-        nset, istart, nsavc, nstep = struct.unpack_from("<4i", raw, 8)
-        qcrystal = struct.unpack_from("<i", raw, 4 + 40)[0]
-        assert nset == 2 and istart == 5 and nsavc == 1 and nstep == 7
-        assert qcrystal == (1 if is_periodic else 0)
+        hdr = dcd_path.read_bytes()[4:88]
+        assert hdr[0:4] == b"CORD"
+        nset, istart, nsavc, nstep = struct.unpack_from("<4i", hdr, 4)
+        assert (nset, istart, nsavc, nstep) == (2, 7, 2, 9)
+        assert struct.unpack_from("<i", hdr, 36)[0] == 0                       # NAMNF: no fixed atoms
+        assert np.isclose(struct.unpack_from("<f", hdr, 40)[0] * akma_fs, 0.5)  # DELTA
+        assert struct.unpack_from("<i", hdr, 44)[0] == (1 if is_periodic else 0)
+        assert struct.unpack_from("<i", hdr, 80)[0] == 24
 
         with DCDWriter.open_for_append(dcd_path) as app:
-            assert np.isclose(app.timestep, 1.0, rtol=1e-6)
+            assert np.isclose(app.timestep, 0.5, rtol=1e-6)
             assert app.is_periodic is is_periodic
-            assert app.first_step == 5
-            assert app._nframes == 2
-            app.write_frame(at, step=8)
+            assert (app.istart, app.save_interval, app._nframes) == (7, 2, 2)
+            app.write_frame(at, step=11)
 
-        raw2 = dcd_path.read_bytes()
-        nset2, _, _, nstep2 = struct.unpack_from("<4i", raw2, 8)
-        assert nset2 == 3 and nstep2 == 8
+        nset2, istart2, _, nstep2 = struct.unpack_from("<4i", dcd_path.read_bytes(), 8)
+        assert (nset2, istart2, nstep2) == (3, 7, 11)
+
+    # Before the first frame, the header ISTART guess sits on the save grid (frames at step % NSAVC == 0),
+    # so a run that dies before close() still gets correct times after an off-grid restart.
+    with DCDWriter(tmp_path / "grid.dcd", natoms=2, first_step=1324, save_interval=100) as w:
+        assert w.istart == 1400
 
 
 def test_invariant_12_uma_default_gpu_cap_respects_own_process_reservation():
@@ -654,3 +664,202 @@ def test_invariant_14_make_neighbors_multi_matches_single_bit_exact():
             nb_m, sh_m = multi[rad]
             assert torch.equal(nb_m, nb_s)
             assert torch.equal(sh_m, sh_s)
+
+
+def test_invariant_15_dcd_is_readable_by_mdanalysis_with_correct_time_axis_and_cell(tmp_path):
+    """External-reader invariant: MDAnalysis (VMD dcdplugin layout) reads frames, times and cells back,
+    including a frame appended through the restart path."""
+    mda_dcd = pytest.importorskip("MDAnalysis.coordinates.DCD")
+    rng = np.random.default_rng(0)
+    for is_periodic in (False, True):
+        path = tmp_path / f"ext_{is_periodic}.dcd"
+        at = Atoms("H2O", positions=[[1.0, 2.0, 3.0], [1.96, 2.0, 3.0], [0.76, 2.93, 3.0]],
+                   cell=[12.0, 13.0, 14.0] if is_periodic else None, pbc=is_periodic)
+        frames = []
+        with DCDWriter(path, natoms=3, timestep=0.5, is_periodic=is_periodic, first_step=0, save_interval=10) as w:
+            for k in range(1, 4):
+                at.positions = at.positions + rng.normal(scale=0.05, size=(3, 3))
+                if is_periodic:
+                    at.set_cell(at.cell * 1.01, scale_atoms=True)
+                frames.append((at.positions.copy(), at.cell.cellpar()))
+                w.write_frame(at, step=10 * k)
+        with DCDWriter.open_for_append(path) as app:
+            at.positions = at.positions + 0.1
+            frames.append((at.positions.copy(), at.cell.cellpar()))
+            app.write_frame(at, step=40)
+
+        reader = mda_dcd.DCDReader(str(path))
+        assert reader.n_frames == 4
+        assert np.isclose(reader.ts.dt, 10 * 0.5 / 1000.0)                 # ps between stored frames
+        for k, ts in enumerate(reader):
+            assert np.isclose(ts.time, 10 * (k + 1) * 0.5 / 1000.0)        # frame k was stored at step 10(k+1)
+            assert np.allclose(ts.positions, frames[k][0], atol=1e-4)
+            if is_periodic:
+                assert np.allclose(ts.dimensions, frames[k][1], atol=1e-3)
+            else:
+                assert ts.dimensions is None
+        reader.close()
+
+
+def test_invariant_16_dcd_append_refuses_header_with_nonzero_namnf(tmp_path):
+    """Fail-closed: a header with NAMNF != 0 (fixed-atom DCD, or the pre-fix layout that wrote DELTA there)
+    cannot be appended to; guessing its frame layout would corrupt the trajectory."""
+    path = tmp_path / "legacy.dcd"
+    at = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[10, 10, 10], pbc=True)
+    with DCDWriter(path, natoms=2, timestep=1.0, is_periodic=True) as w:
+        w.write_frame(at, step=1)
+    raw = bytearray(path.read_bytes())
+    raw[4 + 36:4 + 40] = struct.pack("<f", 1.0 / 48.88821291)
+    path.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="NAMNF"):
+        DCDWriter.open_for_append(path)
+
+
+class _StiffDiatomicCalc(Calculator):
+    """H2-like fluid: harmonic bonds (~4400 cm^-1) and shifted intermolecular LJ under the minimum image.
+
+    MAPLE unit contract: energy Hartree, forces Hartree/Angstrom, stress eV/Angstrom^3.
+    """
+
+    implemented_properties = ["energy", "free_energy", "forces", "stress"]
+    K_BOND, R0, EPS, SIG, RC = 36.0, 0.74, 0.0030, 2.80, 5.0  # eV/A^2, A, eV, A, A
+
+    def calculate(self, atoms=None, properties=None, system_changes=None):
+        super().calculate(atoms, properties, system_changes)
+        pos, box = self.atoms.positions, float(self.atoms.cell[0, 0])
+        d = pos[None, :, :] - pos[:, None, :]
+        d -= box * np.round(d / box)
+        iu = np.triu_indices(len(pos), 1)
+        dd, r2 = d[iu], (d[iu] ** 2).sum(-1)
+        keep = (iu[0] // 2 != iu[1] // 2) & (r2 < self.RC ** 2)
+        dd, r2, i, j = dd[keep], r2[keep], iu[0][keep], iu[1][keep]
+        sr6, src6 = (self.SIG ** 2 / r2) ** 3, (self.SIG / self.RC) ** 6
+        energy = float(np.sum(4.0 * self.EPS * (sr6 * sr6 - sr6 - src6 * src6 + src6)))
+        fv = (24.0 * self.EPS * (2.0 * sr6 * sr6 - sr6) / r2)[:, None] * dd   # force on j from i
+        forces = np.zeros_like(pos)
+        np.add.at(forces, j, fv)
+        np.add.at(forces, i, -fv)
+        virial = dd.T @ fv
+        b = pos[1::2] - pos[0::2]
+        b -= box * np.round(b / box)
+        r = np.linalg.norm(b, axis=1)
+        energy += float(np.sum(0.5 * self.K_BOND * (r - self.R0) ** 2))
+        fb = (-self.K_BOND * (r - self.R0) / r)[:, None] * b
+        forces[1::2] += fb
+        forces[0::2] -= fb
+        virial += b.T @ fb
+        s = -virial / box ** 3
+        self.results = {"energy": energy * EV2HARTREE, "free_energy": energy * EV2HARTREE, "forces": forces * EV2HARTREE,
+                        "stress": np.array([s[0, 0], s[1, 1], s[2, 2], s[1, 2], s[0, 2], s[0, 1]])}
+
+
+def _stiff_diatomic_fluid(n_mol=64, density=0.030, seed=3):
+    box = (n_mol / density) ** (1.0 / 3.0)
+    g = int(np.ceil(n_mol ** (1.0 / 3.0)))
+    centers = (np.stack(np.meshgrid(*[np.arange(g)] * 3, indexing="ij"), -1).reshape(-1, 3)[:n_mol] + 0.5) * (box / g)
+    u = np.random.default_rng(seed).normal(size=(n_mol, 3))
+    u /= np.linalg.norm(u, axis=1, keepdims=True)
+    pos = np.empty((2 * n_mol, 3))
+    pos[0::2] = centers - 0.5 * _StiffDiatomicCalc.R0 * u
+    pos[1::2] = centers + 0.5 * _StiffDiatomicCalc.R0 * u
+    return Atoms(f"H{2 * n_mol}", positions=pos, cell=[box] * 3, pbc=True)
+
+
+@pytest.mark.parametrize("thermostat,barostat", [("v-rescale", "berendsen"), ("v-rescale", "c-rescale"), ("langevin", "c-rescale")])
+def test_invariant_17_npt_pressure_estimator_equals_molecular_pressure(tmp_path, thermostat, barostat):
+    """NPT invariant: the logged pressure, and the pressure the barostat couples to, equal the molecular
+    pressure (COM kinetic term + intermolecular virial) on average.
+
+    Positions advance with the half-step velocity, so the discrete virial theorem gives 2<KE(v_half)> = -<W>
+    for each bond. The half-step atomic pressure therefore equals the molecular pressure. The full-step
+    atomic pressure reads low by dP = (2/(3V)) (dt^2/8) sum_i <F_i^2>/m_i, about 40 bar here at dt = 1 fs. A
+    barostat fed with it holds the true pressure dP above target and over-compresses the box.
+    """
+    from maple.function.dispatcher.md import logger as logger_mod
+    from maple.function.dispatcher.md.utils import AU_TO_FS
+
+    dt, n_steps = 1.0, 1500
+    at = _stiff_diatomic_fluid()
+    at.calc = _StiffDiatomicCalc()
+    out = tmp_path / f"npt_{thermostat}_{barostat}.out"
+    out.write_text("")
+    paras = {"thermostat": thermostat, "barostat": barostat, "timestep": dt, "steps": n_steps, "temperature": 300.0,
+             "pressure": 3000.0, "tau_p": 300.0, "compressibility": 1.0e-4, "log_every": n_steps, "traj_every": n_steps,
+             "rst_every": n_steps, "random_seed": 11, "verbose": 0}
+    paras.update({"tau_t": 100.0} if thermostat == "v-rescale" else {"friction": 0.01})
+    npt = NPT(str(out), at, paras=paras)
+    ke_unit = 0.5 * (BOHR_TO_ANGSTROM / AU_TO_FS) ** 2 * AMU_ANG2_PER_FS2_TO_EV  # sum m v^2 [amu au^2] -> KE [eV]
+
+    p_in, p_log, p_mol, full_step_gap = [], [], [], []
+    baro_cls, orig_apply, orig_log = type(npt.barostat), type(npt.barostat).apply, logger_mod.MDLogger.log_step
+
+    def spy_apply(self, velocities, *args, **kwargs):
+        p = orig_apply(self, velocities, *args, **kwargs)
+        p_in.append(float(p))
+        return p
+
+    def spy_log(self, *args, **kwargs):
+        atoms, v = kwargs["atoms"], kwargs["velocities"]
+        vol, m = atoms.get_volume(), atoms.get_masses()
+        f_ev = np.asarray(atoms.calc.results["forces"]) / EV2HARTREE
+        w_atomic = -vol * float(np.sum(np.asarray(atoms.calc.results["stress"])[:3]))
+        box = float(atoms.cell[0, 0])
+        b = atoms.positions[1::2] - atoms.positions[0::2]
+        b -= box * np.round(b / box)
+        m_tot = m[0::2] + m[1::2]
+        # Molecular virial: remove sum_i (r_i - R_mol) . F_i, i.e. the intramolecular part.
+        w_mol = w_atomic - float(np.sum((-(m[1::2] / m_tot)[:, None] * b) * f_ev[0::2])
+                                 + np.sum(((m[0::2] / m_tot)[:, None] * b) * f_ev[1::2]))
+        v_com = (m[0::2, None] * v[0::2] + m[1::2, None] * v[1::2]) / m_tot[:, None]
+        ke_com = float(np.sum(m_tot[:, None] * v_com * v_com)) * ke_unit
+        p_log.append(float(kwargs["pressure"]))
+        p_mol.append((2.0 * ke_com + w_mol) / (3.0 * vol) * EV_PER_ANG3_TO_BAR)
+        sum_f2_m = float(np.sum((f_ev ** 2).sum(axis=1) / m))
+        full_step_gap.append(2.0 * (dt ** 2 / 8.0) * sum_f2_m / AMU_ANG2_PER_FS2_TO_EV / (3.0 * vol) * EV_PER_ANG3_TO_BAR)
+        return orig_log(self, *args, **kwargs)
+
+    with patch.object(baro_cls, "apply", spy_apply), patch.object(logger_mod.MDLogger, "log_step", spy_log):
+        npt.run()
+
+    assert len(p_in) == len(p_log) == n_steps
+    burn = n_steps // 5
+    d_p = float(np.mean(full_step_gap[burn:]))
+    mol = float(np.mean(p_mol[burn:]))
+    assert d_p > 15.0, "toy system must make the full-step kinetic gap detectable"
+    assert abs(float(np.mean(p_log[burn:])) - mol) < 0.2 * d_p, (
+        f"logged pressure differs from the molecular pressure by {np.mean(p_log[burn:]) - mol:.2f} bar (full-step gap {d_p:.2f} bar)")
+    assert abs(float(np.mean(p_in[burn:])) - mol) < 0.2 * d_p, (
+        f"barostat couples to a pressure {np.mean(p_in[burn:]) - mol:.2f} bar off the molecular pressure (full-step gap {d_p:.2f} bar)")
+
+
+def test_invariant_18_npt_dcd_output_tracks_frames_time_and_box(tmp_path):
+    """End-to-end: NPT through MDLogger writes a DCD whose frames, time axis and box match the run."""
+    mda_dcd = pytest.importorskip("MDAnalysis.coordinates.DCD")
+    from maple.function.dispatcher.md import logger as logger_mod
+
+    at = _stiff_diatomic_fluid()
+    at.calc = _StiffDiatomicCalc()
+    out = tmp_path / "npt_dcd.out"
+    out.write_text("")
+    npt = NPT(str(out), at, paras={"thermostat": "v-rescale", "barostat": "c-rescale", "timestep": 0.5, "steps": 20,
+                                    "temperature": 300.0, "pressure": 3000.0, "tau_p": 100.0, "compressibility": 1.0e-4,
+                                    "tau_t": 100.0, "log_every": 5, "traj_every": 5, "traj_format": "dcd",
+                                    "rst_every": 100, "random_seed": 3, "verbose": 0})
+    boxes, orig_log = {}, logger_mod.MDLogger.log_step
+
+    def spy_log(self, *args, **kwargs):
+        boxes[int(kwargs["step"])] = kwargs["atoms"].get_volume() ** (1.0 / 3.0)
+        return orig_log(self, *args, **kwargs)
+
+    with patch.object(logger_mod.MDLogger, "log_step", spy_log):
+        npt.run()
+    dcd = sorted(tmp_path.glob("*.dcd"))
+    assert len(dcd) == 1
+    reader = mda_dcd.DCDReader(str(dcd[0]))
+    assert reader.n_frames == 4
+    assert np.isclose(reader.ts.dt, 5 * 0.5 / 1000.0)
+    for k, ts in enumerate(reader):
+        step = 5 * (k + 1)
+        assert np.isclose(ts.time, step * 0.5 / 1000.0)
+        assert np.allclose(ts.dimensions[:3], boxes[step], atol=1e-3)
+    reader.close()

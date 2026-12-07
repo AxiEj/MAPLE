@@ -122,7 +122,7 @@ class MDLogger:
                     backup_msgs.append(f"  Backed up existing file: {p.name} -> {backup.name}\n")
             self.thermo_file = open(self.thermo_path, "w")
             self.traj_file = (
-                DCDWriter(path=self.traj_path, natoms=len(atoms), timestep=timestep, is_periodic=any(atoms.pbc), first_step=step_offset)
+                DCDWriter(path=self.traj_path, natoms=len(atoms), timestep=timestep, is_periodic=any(atoms.pbc), first_step=step_offset, save_interval=self.traj_every)
                 if self.traj_format == "dcd" else open(self.traj_path, "w")
             )
 
@@ -327,8 +327,11 @@ class MDLogger:
             if self.traj_format == "dcd":
                 self.traj_file = (
                     DCDWriter.open_for_append(self.traj_path) if self.traj_path.exists()
-                    else DCDWriter(path=self.traj_path, natoms=len(atoms), timestep=timestep, is_periodic=any(atoms.pbc), first_step=state["step"])
+                    else DCDWriter(path=self.traj_path, natoms=len(atoms), timestep=timestep, is_periodic=any(atoms.pbc), first_step=state["step"], save_interval=self.traj_every)
                 )
+                if self.traj_file.save_interval != self.traj_every:
+                    self.log_main([f"\nWARNING: {self.traj_path.name} stores a frame every {self.traj_file.save_interval} steps but traj_every={self.traj_every}; "
+                                   "DCD has one frame interval, so times of the appended frames will be wrong. Restart with the original traj_every.\n"])
             else:
                 self.traj_file = open(self.traj_path, "a" if self.traj_path.exists() else "w")
             self.thermo_file.write(f"\n# --- RESTARTED from {used_path.name} step {state['step']} ---\n")

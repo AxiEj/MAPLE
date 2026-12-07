@@ -9,15 +9,24 @@ _DCD_HEADER_SIZE = 84
 _DCD_CORD_MAGIC = b"CORD"
 _CHARMM_VERSION = 24
 _AKMA_TO_FS = 48.88821291
+# Byte offsets in the 84-byte header payload (CHARMM ICNTRL words, as read by VMD's dcdplugin
+# and MDAnalysis/mdtraj): word k sits at 4*k because "CORD" occupies word 0.
+_OFF_NSET, _OFF_ISTART, _OFF_NSAVC, _OFF_NSTEP = 4, 8, 12, 16
+_OFF_NAMNF, _OFF_DELTA, _OFF_QCRYS, _OFF_VERSION = 36, 40, 44, 80
 
 
 class DCDWriter:
-    def __init__(self, path: str | Path, natoms: int, timestep: float = 1.0, is_periodic: bool = False, first_step: int = 0):
+    def __init__(self, path: str | Path, natoms: int, timestep: float = 1.0, is_periodic: bool = False, first_step: int = 0,
+                 save_interval: int = 1):
         self.path = Path(path)
         self.natoms = natoms
         self.timestep = float(timestep)
         self.is_periodic = bool(is_periodic)
         self.first_step = int(first_step)
+        # NSAVC: MD steps between stored frames. ISTART: step of the first stored frame, so readers
+        # give frame k the time (ISTART + k*NSAVC) * DELTA. ISTART is finalized by the first frame.
+        self.save_interval = max(1, int(save_interval))
+        self.istart = (self.first_step // self.save_interval + 1) * self.save_interval  # next step on the save grid
         self._nframes = 0
         self._nsteps = 0
         self._file = open(self.path, "wb")
@@ -32,10 +41,11 @@ class DCDWriter:
     def _write_header(self):
         hdr = bytearray(_DCD_HEADER_SIZE)
         hdr[0:4] = _DCD_CORD_MAGIC
-        struct.pack_into("<4i", hdr, 4, self._nframes, self.first_step, 1, self._nsteps)
-        struct.pack_into("<f", hdr, 36, self.timestep / _AKMA_TO_FS)
-        struct.pack_into("<i", hdr, 40, 1 if self.is_periodic else 0)
-        struct.pack_into("<i", hdr, 80, _CHARMM_VERSION)
+        struct.pack_into("<4i", hdr, _OFF_NSET, self._nframes, self.istart, self.save_interval, self._nsteps)
+        struct.pack_into("<i", hdr, _OFF_NAMNF, 0)
+        struct.pack_into("<f", hdr, _OFF_DELTA, self.timestep / _AKMA_TO_FS)
+        struct.pack_into("<i", hdr, _OFF_QCRYS, 1 if self.is_periodic else 0)
+        struct.pack_into("<i", hdr, _OFF_VERSION, _CHARMM_VERSION)
         self._write_record(bytes(hdr))
         t1 = f"MAPLE MD trajectory: {self.path.name}".encode("ascii", errors="replace")[:80].ljust(80, b" ")
         t2 = b"Created by MAPLE MD module".ljust(80, b" ")
@@ -44,6 +54,8 @@ class DCDWriter:
 
     def write_frame(self, atoms: Atoms, step: int = None):
         self._nsteps = step if step is not None else self._nsteps + 1
+        if self._nframes == 0:
+            self.istart = int(self._nsteps)
         pos = atoms.get_positions()
         if pos.shape != (self.natoms, 3):
             raise ValueError(f"Atom count mismatch: expected {self.natoms}, got {pos.shape[0]}")
@@ -67,9 +79,10 @@ class DCDWriter:
         if "a" in getattr(self._file, "mode", ""):
             self._file.close()
             self._file = open(self.path, "r+b")
-        self._file.seek(4 + 4)   # NSET (word 1)
-        self._file.write(struct.pack("<i", self._nframes))
-        self._file.seek(4 + 16)  # NSTEP (word 4)
+        # File offset = 4-byte record marker + header payload offset.
+        self._file.seek(4 + _OFF_NSET)
+        self._file.write(struct.pack("<2i", self._nframes, self.istart))
+        self._file.seek(4 + _OFF_NSTEP)
         self._file.write(struct.pack("<i", self._nsteps))
         self._file.close()
         self._file = None
@@ -94,10 +107,13 @@ class DCDWriter:
                 raise ValueError("Invalid DCD file: header end marker mismatch")
             if hdr_bytes[0:4] != _DCD_CORD_MAGIC:
                 raise ValueError("Invalid DCD file: missing CORD magic header")
-            _nset, first_step, _nsavc, nsteps = struct.unpack_from("<4i", hdr_bytes, 4)
-            delta_akma = struct.unpack_from("<f", hdr_bytes, 36)[0]
+            _nset, istart, nsavc, nsteps = struct.unpack_from("<4i", hdr_bytes, _OFF_NSET)
+            if struct.unpack_from("<i", hdr_bytes, _OFF_NAMNF)[0] != 0:
+                raise ValueError("Cannot append to this DCD file: NAMNF != 0 (a fixed-atom DCD, or a header from a "
+                                 "MAPLE build that wrote DELTA in the NAMNF word); start a new trajectory file.")
+            delta_akma = struct.unpack_from("<f", hdr_bytes, _OFF_DELTA)[0]
             timestep = float(delta_akma) * _AKMA_TO_FS
-            is_periodic = bool(struct.unpack_from("<i", hdr_bytes, 40)[0])
+            is_periodic = bool(struct.unpack_from("<i", hdr_bytes, _OFF_QCRYS)[0])
             t_len_b = f.read(4)
             if len(t_len_b) != 4:
                 raise ValueError("Invalid DCD file: missing title record")
@@ -114,7 +130,8 @@ class DCDWriter:
             nframes = (f.tell() - data_offset) // frame_size
         inst = cls.__new__(cls)
         inst.path, inst.natoms, inst.timestep = path, natoms, timestep
-        inst.is_periodic, inst.first_step = is_periodic, first_step
+        inst.is_periodic, inst.save_interval, inst.istart = is_periodic, max(1, nsavc), istart
+        inst.first_step = istart - inst.save_interval
         inst._nframes = nframes
         inst._nsteps = max(nsteps, nframes)
         inst._file = open(path, "ab")

@@ -25,8 +25,10 @@ class CRescaleBarostat:
         p, self._stress_warned = compute_instantaneous_pressure(self.atoms, velocities, self._stress_warned, self.__class__.__name__, stress=stress)
         return p
 
-    def apply(self, velocities: np.ndarray, stress=None) -> float:
-        pressure = self.get_pressure(velocities, stress=stress)
+    def apply(self, velocities: np.ndarray, stress=None, pressure: Optional[float] = None) -> float:
+        """Scale cell, positions (mu) and velocities (1/mu); ``pressure`` (bar) overrides the internal estimate."""
+        if pressure is None:
+            pressure = self.get_pressure(velocities, stress=stress)
         volume = self.atoms.get_volume()
         dv_det = self._det_prefactor * (pressure - self.pressure_target)
         dv_stoch = self._noise_prefactor / np.sqrt(volume) * self.rng.standard_normal()

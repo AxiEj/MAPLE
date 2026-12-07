@@ -172,6 +172,57 @@ def calculate_batch(calc, atoms_list, properties=None, batch_size=None):
             calc._input_state = saved[2]
 
 
+def calculate_batch_multi_gpu(calcs, atoms_list, properties=None, batch_size=None):
+    """Order-preserving data-parallel batching across multiple independent calculators/GPUs.
+
+    Load-balances structures by quadratic atom-count weight (len(atoms)^2) across
+    workers so large conformers do not concentrate on a single GPU, then merges
+    results in exact original input order.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    calc_list = list(calcs)
+    members = list(atoms_list)
+    if not calc_list:
+        raise ValueError('calcs must contain at least one calculator')
+    if len(calc_list) == 1 or len(members) <= 1:
+        return calculate_batch(calc_list[0], members, properties, batch_size)
+
+    k = min(len(calc_list), len(members))
+    shards = [[] for _ in range(k)]
+    loads = [0] * k
+    for idx in sorted(range(len(members)), key=lambda i: len(members[i]), reverse=True):
+        w = int(np.argmin(loads))
+        shards[w].append(idx)
+        loads[w] += len(members[idx]) ** 2
+
+    def _run(worker_idx):
+        idxs = shards[worker_idx]
+        return idxs, calculate_batch(calc_list[worker_idx], [members[i] for i in idxs], properties, batch_size)
+
+    with ThreadPoolExecutor(max_workers=k) as pool:
+        parts = list(pool.map(_run, range(k)))
+
+    keys = list(parts[0][1].keys())
+    n = len(members)
+    merged = {}
+    for name in keys:
+        if name in {'forces', 'charges', 'hessian', 'atomic_energies'}:
+            out = [None] * n
+            for idxs, res in parts:
+                for slot, orig in enumerate(idxs):
+                    out[orig] = res[name][slot]
+            merged[name] = out
+        else:
+            first_val = parts[0][1][name]
+            out = np.empty((n,) + first_val.shape[1:], dtype=first_val.dtype)
+            for idxs, res in parts:
+                for slot, orig in enumerate(idxs):
+                    out[orig] = res[name][slot]
+            merged[name] = out
+    return merged
+
+
 def numerical_hessian(calc, atoms, delta=0.002, batch_size=None):
     from ase.constraints import FixAtoms
     reject_pbc = getattr(calc, '_reject_unsupported_pbc', None)

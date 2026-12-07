@@ -6,7 +6,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from maple.function.calculator._batch import calculate_batch, _apply_constraints
+from maple.function.calculator._batch import calculate_batch, calculate_batch_multi_gpu, _apply_constraints
 from maple.function.calculator._inputs import _state
 from ..._shared import to_numpy_f64, vec1d, write_xyz
 
@@ -46,7 +46,8 @@ def batch_tensors(calc, atoms_list, nmax, device, batch_size=None, hessian=False
     """Adapt calculator results to the batch optimizers' fixed padded space."""
     import torch
     props = ["free_energy", "forces"] + (["hessian"] if hessian else [])
-    res = calculate_batch(calc, atoms_list, props, batch_size)
+    res = (calculate_batch_multi_gpu(calc, atoms_list, props, batch_size)
+           if isinstance(calc, (list, tuple)) else calculate_batch(calc, atoms_list, props, batch_size))
     E = np.asarray(res["free_energy"], dtype=np.float64).copy()
     F = np.zeros((len(atoms_list), nmax))
     H = np.zeros((len(atoms_list), nmax, nmax)) if hessian else None

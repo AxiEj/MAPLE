@@ -16,10 +16,12 @@ class BatchLBFGS:
 
     def __init__(self, output: str, memory: int = 5, curvature: float = 70.0, maxstep: float = 0.2,
                  maxiter: int = 256, device: str = "cuda", write_traj: bool = False,
-                 traj_every: int = 1, verbose: int = 1, batch_size: Optional[int] = None):
+                 traj_every: int = 1, verbose: int = 1, batch_size: Optional[int] = None,
+                 calcs: Optional[list] = None):
         self.memory, self.curvature, self.maxstep, self.maxiter = memory, curvature, maxstep, maxiter
         self.device = torch.device(device)
         self.write_traj, self.traj_every, self.verbose, self.batch_size = write_traj, traj_every, verbose, batch_size
+        self.calcs = list(calcs) if calcs else None
         self.output = os.path.abspath(output)
         self.out_dir = os.path.dirname(self.output) or "."
         os.makedirs(self.out_dir, exist_ok=True)
@@ -33,7 +35,7 @@ class BatchLBFGS:
         device = self.device
         all_atoms = list(mols.multiatoms)
         atoms_list = all_atoms.copy()
-        calc, B0 = atoms_list[0].calc, len(atoms_list)
+        calc, B0 = (self.calcs if self.calcs else atoms_list[0].calc), len(atoms_list)
         self.results = batch_results(all_atoms)
         self._orig_index = torch.arange(B0, dtype=torch.long, device=device)
         self._nmax = 3 * max(len(at) for at in atoms_list)
@@ -57,10 +59,15 @@ class BatchLBFGS:
                 g_cart = -F_old * real_mask.to(DTYPE)
                 step_cart = self._clip_step_batched(self._two_loop_batched(g_cart))
 
-                r_old = [at.get_positions() for at in atoms_list]
+                has_constraints = any(at.constraints for at in atoms_list)
+                r_old = [at.positions.copy() for at in atoms_list]
                 step_np = step_cart.detach().cpu().numpy()
                 for b, atoms in enumerate(atoms_list):
-                    atoms.set_positions(r_old[b] + step_np[b, :3 * len(atoms)].reshape(-1, 3))
+                    delta = step_np[b, :3 * len(atoms)].reshape(-1, 3)
+                    if atoms.constraints:
+                        atoms.set_positions(r_old[b] + delta)
+                    else:
+                        atoms.positions += delta
                 try:
                     E_new, F_new = self._get_ef(calc, atoms_list)
                 except Exception:
@@ -68,16 +75,20 @@ class BatchLBFGS:
                         atoms.set_positions(r)
                     raise
                 g_new = -F_new * real_mask.to(DTYPE)
-                s_np = np.zeros_like(step_np)
-                for b, atoms in enumerate(atoms_list):
-                    s_np[b, :3 * len(atoms)] = (atoms.positions - r_old[b]).reshape(-1)
-                s_vec = torch.as_tensor(s_np, dtype=DTYPE, device=device)
+                if has_constraints:
+                    s_np = np.zeros_like(step_np)
+                    for b, atoms in enumerate(atoms_list):
+                        s_np[b, :3 * len(atoms)] = (atoms.positions - r_old[b]).reshape(-1)
+                    s_vec = torch.as_tensor(s_np, dtype=DTYPE, device=device)
+                else:
+                    s_vec = step_cart
                 self._update_history_batched(s_vec, g_new - g_cart)
                 step_cart = s_vec
 
                 self._log_iteration(iteration, E_new, step_cart, F_new, real_mask)
                 done = self._check_convergence(iteration, E_new, atoms_list, step_cart, F_new, real_mask)
-                self._log_members(iteration, E_new, F_new, step_cart)
+                if self.verbose > 0 or bool(done.any()) or iteration == self.maxiter:
+                    self._log_members(iteration, E_new, F_new, step_cart, done=done)
                 if self.write_traj and iteration % self.traj_every == 0:
                     self._dump_xyz_all(atoms_list, E_new, F_new)
                 store_batch_results(self.results, self._orig_index, atoms_list, E_new, F_new, iteration, done)
@@ -174,7 +185,8 @@ class BatchLBFGS:
         dp_max_th, dp_rms_th = _th("dp_max_th", 1e-3), _th("dp_rms_th", 5e-4)
         max_f, rms_f, max_dp, rms_dp = self._batch_metrics(step_cart, F)
         done = (max_f <= f_max_th) & (rms_f <= f_rms_th) & (max_dp <= dp_max_th) & (rms_dp <= dp_rms_th)
-        self._w(self._fmt_convergence_table(it, E, max_f, rms_f, max_dp, rms_dp, f_max_th, f_rms_th, dp_max_th, dp_rms_th, done))
+        if self.verbose > 0:
+            self._w(self._fmt_convergence_table(it, E, max_f, rms_f, max_dp, rms_dp, f_max_th, f_rms_th, dp_max_th, dp_rms_th, done))
         return done
 
     def _rebuild_topology(self, atoms_list):
@@ -231,9 +243,12 @@ class BatchLBFGS:
                       forces=[forces[b, :3 * len(atoms)].reshape(-1, 3)], mode="a", start_index=self.frame_counts[idx])
             self.frame_counts[idx] += 1
 
-    def _log_members(self, iteration, E, F, step_cart):
+    def _log_members(self, iteration, E, F, step_cart, done=None):
         energies, forces, steps = E.detach().cpu().numpy(), F.detach().cpu().numpy(), step_cart.detach().cpu().numpy()
+        done_np = done.detach().cpu().numpy() if done is not None else None
         for b, idx in enumerate(self._orig_index.detach().cpu().tolist()):
+            if self.verbose == 0 and done_np is not None and not bool(done_np[b]) and iteration < self.maxiter:
+                continue
             lg = self._loggers[idx]
             n = len(lg.atoms)
             info = lg._build_iter_message(iteration, energies[b], steps[b, :3 * n].reshape(n, 3), forces[b, :3 * n].reshape(n, 3))

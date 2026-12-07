@@ -56,7 +56,8 @@ class CommandControl:
     LBFGS_PARAMS = {"memory", "curvature", "max_step", "max_iter", "verbose", "log_final_paths"}
     RFO_PARAMS = {
         "max_iter", "trust_radius_init", "trust_radius_min", "trust_radius_max",
-        "eta_shrink", "eta_expand", "evals_eps", "mu_margin", "max_bisect_it", "verbose", "log_final_paths",
+        "eta_shrink", "eta_expand", "evals_eps", "mu_margin", "max_bisect_it",
+        "hessian_update", "hessian_recalc", "verbose", "log_final_paths",
     }
     SDCG_PARAMS = {
         "max_step", "max_iter", "verbose", "sd_enabled", "cg_enabled", "sd_max_iter",

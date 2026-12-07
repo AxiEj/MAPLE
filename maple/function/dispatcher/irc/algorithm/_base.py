@@ -134,12 +134,14 @@ class IRCBase:
         self.prev_grad: Optional[np.ndarray] = None
         self.micro_counter: int = 0
         self._dwi: Optional[DWI] = None
+        self._ef_cache = None
 
     def _default_params(self):
         return IRCBaseParams()
 
     def run(self) -> Dict[str, any]:
         tag = f"{self.METHOD_NAME}-IRC"
+        self._ef_cache = None
         self._D = masses_D(self.atoms)
         self._step_len_mw = float(self.p.step_length_bohr * BOHR_TO_ANG)
         self._step_len_umw = self._step_len_mw
@@ -200,9 +202,14 @@ class IRCBase:
         return H
 
     def _energy_forces_from_mw(self, q_mw: np.ndarray) -> Tuple[float, np.ndarray]:
+        cached = self._ef_cache
+        if cached is not None and np.array_equal(q_mw, cached[0]):
+            return cached[1], cached[2].copy()
         self.atoms.set_positions(self._cart_from_mw(q_mw).reshape(-1, 3))
         E, F = energy_forces_single(self.atoms.calc, self.atoms)
-        return E, to_f64(F).reshape(-1)
+        F_arr = to_f64(F).reshape(-1)
+        self._ef_cache = (q_mw.copy(), E, F_arr)
+        return E, F_arr.copy()
 
     def _gradient_mw_from_forces(self, F_cart: np.ndarray) -> np.ndarray:
         return self._D * (-F_cart.reshape(-1))
@@ -286,6 +293,7 @@ class IRCBase:
         return {"E": E, "forces": F.reshape(-1, 3).copy(), "maxG": maxF, "rmsG": rmsF, "x": self.atoms.get_positions().copy()}, maxF, rmsF
 
     def _init_side(self, q_ts_cart, v_neg_mw, sign, H_cart_ts=None, F_ts_cart=None):
+        self._ef_cache = None
         q_ts_mw = self._mw_from_cart(q_ts_cart)
         v_dir = _unit(v_neg_mw) * sign
         q0_mw = q_ts_mw + self._scale_mw_step(v_dir, 0.5 * self._step_len_mw)

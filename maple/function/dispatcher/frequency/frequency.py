@@ -585,18 +585,27 @@ class Frequency:
                 groups.setdefault(id(atoms.calc), []).append(i)
             self.results, energies = [None] * len(atoms_list), [None] * len(atoms_list)
             step, bs = self.params.fd_step, self.params.batch_size
+            def _eval_group(idxs):
+                members = [atoms_list[i] for i in idxs]
+                calc = members[0].calc
+                if step is None:
+                    res = calculate_batch(calc, members, ["energy", "hessian"], bs)
+                    return idxs, res["energy"], res["hessian"]
+                _require_numerical_hessian(calc)
+                res = calculate_batch(calc, members, ["energy"], bs)
+                return idxs, res["energy"], [fd_step_hessian(calc, at, step, bs) for at in members]
+
+            group_list = list(groups.values())
+            if len(group_list) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=len(group_list)) as pool:
+                    evaluated = list(pool.map(_eval_group, group_list))
+            else:
+                evaluated = [_eval_group(idxs) for idxs in group_list]
+
             with open(self.output, "a") as fh:
-                for idxs in groups.values():
-                    members = [atoms_list[i] for i in idxs]
-                    calc = members[0].calc
-                    if step is None:
-                        res = calculate_batch(calc, members, ["energy", "hessian"], bs)
-                        hessians = res["hessian"]
-                    else:
-                        _require_numerical_hessian(calc)
-                        res = calculate_batch(calc, members, ["energy"], bs)
-                        hessians = [fd_step_hessian(calc, at, step, bs) for at in members]
-                    for i, energy, h in zip(idxs, res["energy"], hessians):
+                for idxs, g_energies, hessians in evaluated:
+                    for i, energy, h in zip(idxs, g_energies, hessians):
                         energies[i] = float(energy)
                         self.results[i] = self._run_single(atoms_list[i], outputs[i], h)
                         fh.write(f"Member {i + 1}: frequency analysis completed; output: {outputs[i]}\n")

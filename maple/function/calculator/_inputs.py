@@ -34,12 +34,55 @@ def _pack_neighbors(src: Tensor, dst: Tensor, sh: Tensor | None, n: int, coord: 
     return neighbors, packed_shifts
 
 
+_NV_NEIGHBOR_LIST = None
+
+
+def _get_nv_neighbor_list():
+    global _NV_NEIGHBOR_LIST
+    if _NV_NEIGHBOR_LIST is None:
+        try:
+            from nvalchemiops.torch.neighbors import neighbor_list as nv_nl
+            _NV_NEIGHBOR_LIST = nv_nl
+        except Exception:
+            _NV_NEIGHBOR_LIST = False
+    return _NV_NEIGHBOR_LIST or None
+
+
+def _nv_neighbors_multi(coord: Tensor, cell: Tensor, unique_r: list[float]) -> dict[float, Tuple[Tensor, Tensor]] | None:
+    import torch
+    nv_nl = _get_nv_neighbor_list()
+    if nv_nl is None or len(unique_r) not in (1, 2):
+        return None
+    n, dev, dtype = coord.shape[0], coord.device, coord.dtype
+    pbc_t = torch.ones((1, 3), dtype=torch.bool, device=dev)
+    kw = dict(cell=cell.detach().unsqueeze(0), pbc=pbc_t, fill_value=n, return_neighbor_list=False, wrap_positions=True)
+    if len(unique_r) == 2:
+        kw["cutoff2"] = unique_r[1]
+    res = nv_nl(coord.detach(), unique_r[0], **kw)
+    def _pad(nb, cnt, sh):
+        w = max(1, int(cnt.max().item()))
+        nb_p = torch.full((n + 1, w), n, dtype=torch.long, device=dev)
+        sh_p = torch.zeros((n + 1, w, 3), dtype=dtype, device=dev)
+        nb_p[:n], sh_p[:n] = nb[:, :w].to(torch.long), sh[:, :w].to(dtype)
+        return nb_p, sh_p
+    if len(unique_r) == 1:
+        return {unique_r[0]: _pad(res[0], res[1], res[2])}
+    return {unique_r[0]: _pad(res[0], res[1], res[2]), unique_r[1]: _pad(res[3], res[4], res[5])}
+
+
 def make_neighbors_multi(coord: Tensor, cell: Tensor, radii, *, cell_np: np.ndarray | None = None) -> dict[float, Tuple[Tensor, Tensor]]:
     import torch
     unique_r, n, dev = sorted({float(r) for r in radii}), coord.shape[0], coord.device
     if n == 0:
         empty = (torch.zeros((1, 1), dtype=torch.long, device=dev), coord.new_zeros((1, 1, 3)))
         return {r: empty for r in unique_r}
+    if coord.is_cuda and n >= 128 and len(unique_r) in (1, 2):
+        try:
+            nv_out = _nv_neighbors_multi(coord, cell, unique_r)
+            if nv_out is not None:
+                return nv_out
+        except Exception:
+            pass
     max_r, multi = unique_r[-1], len(unique_r) > 1
     pos_d, cell_d = coord.detach(), cell.detach()
     disp = pos_d.unsqueeze(0) - pos_d.unsqueeze(1)

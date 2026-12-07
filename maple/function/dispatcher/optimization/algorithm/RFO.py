@@ -10,6 +10,7 @@ from ._common import (
     compute_metrics, finalize_opt_run, format_opt_iter, is_converged,
     opt_path, to_numpy_f64, vec1d, write_xyz,
 )
+from ..._shared import bfgs_update, bofill_update
 from ...jobABC import JobABC
 
 
@@ -24,6 +25,8 @@ class RFOParams:
     evals_eps: float = 1e-10
     mu_margin: float = 1e-8
     max_bisect_it: int = 60
+    hessian_update: str = "exact"
+    hessian_recalc: int = 0
     verbose: int = 1
     log_final_paths: bool = True
 
@@ -35,6 +38,10 @@ class RFO(JobABC):
         super().__init__(output)
         self.atoms = atoms
         self.params = self._init_params(RFOParams, paras, ("rfo", "RFO", "opt"))
+        self.params.hessian_update = str(self.params.hessian_update or "exact").strip().lower()
+        if self.params.hessian_update not in ("exact", "bfgs", "bofill"):
+            raise ValueError(f"Unknown RFO hessian_update={self.params.hessian_update!r}; expected 'exact', 'bfgs', or 'bofill'.")
+        self.params.hessian_recalc = int(self.params.hessian_recalc or 0)
         self.trust_radius = float(self.params.trust_radius_init)
         self._last_iter_info = None
 
@@ -47,6 +54,7 @@ class RFO(JobABC):
         self.results = {"atoms": atoms, "energy": E, "forces": F, "iterations": 0, "converged": False}
 
         cached_H = cached_X = None
+        reject_streak = 0
         while iteration < self.params.max_iter:
             X = atoms.get_positions().reshape(-1, 3)
             E_old, F_cart = float(E), to_numpy_f64(F)
@@ -91,10 +99,25 @@ class RFO(JobABC):
                     return atoms
                 E, F = E_new, F_new
                 iteration += 1
+                reject_streak = 0
+                if self.params.hessian_update != "exact":
+                    recalc = self.params.hessian_recalc > 0 and (iteration % self.params.hessian_recalc == 0)
+                    if recalc:
+                        cached_H = cached_X = None
+                    else:
+                        g_new = vec1d(-to_numpy_f64(F_new))
+                        upd = bfgs_update if self.params.hessian_update == "bfgs" else bofill_update
+                        cached_H = upd(H_cart, s_cart, g_new - g_cart)
+                        cached_X = atoms.get_positions().copy()
             else:
                 atoms.set_positions(X)
                 self.trust_radius = max(self.params.trust_radius_min, 0.5 * self.trust_radius)
                 E, F = E_old, F_cart
+                reject_streak += 1
+                if self.params.hessian_update != "exact" and reject_streak >= 2:
+                    # Updated Hessian drifted on curved surface: refresh exact Hessian cleanly
+                    cached_H = cached_X = None
+                    reject_streak = 0
 
         self._finalize_run(float(E), f"RFO optimization reached max iterations ({self.params.max_iter}).",
                            opt_traj_file, final_path_label="Last optimized structure written to:", forces=F)

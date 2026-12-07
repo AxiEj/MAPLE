@@ -43,7 +43,7 @@ class CommandControl:
         },
     }
     IMPLEMENTATION_MAP = {
-        "opt": {"lbfgs", "rfo", "sd", "cg", "sdcg", ""},
+        "opt": {"lbfgs", "rfo", "sd", "cg", "sdcg", "tric", "dlc", ""},
         "scan": {"lbfgs", "rfo", "sd", "cg", "sdcg"},
         "ts": {"prfo", "string", "neb", "dimer", "autoneb", "dmf"},
         "freq": {"mw", "nonmw", "both"},
@@ -64,7 +64,17 @@ class CommandControl:
         "cg_switch_fmax", "cg_restart_threshold", "cg_beta_method", "diis_enabled",
         "diis_store_every", "diis_min_snapshots", "diis_memory", "log_final_paths",
     }
-    OPT_METHOD_PARAMS = {"lbfgs": LBFGS_PARAMS, "rfo": RFO_PARAMS, "sd": SDCG_PARAMS, "cg": SDCG_PARAMS, "sdcg": SDCG_PARAMS}
+    TRIC_PARAMS = {
+        "max_iter", "trust_radius_init", "trust_radius_min", "trust_radius_max",
+        "max_step", "bond_scale", "linear_angle_deg", "svd_tol",
+        "backtransform_tol", "backtransform_max_iter", "hessian_update",
+        "verbose", "log_final_paths",
+    }
+    OPT_METHOD_PARAMS = {
+        "lbfgs": LBFGS_PARAMS, "rfo": RFO_PARAMS,
+        "sd": SDCG_PARAMS, "cg": SDCG_PARAMS, "sdcg": SDCG_PARAMS,
+        "tric": TRIC_PARAMS, "dlc": TRIC_PARAMS,
+    }
     SCAN_PARAMS = {"method", "mode"}
     _EXPLICIT_ONLY_SOLV = {
         "radius", "padding", "shape", "box_size", "density", "density_scale", "number",

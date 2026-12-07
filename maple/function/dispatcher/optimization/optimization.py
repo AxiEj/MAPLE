@@ -31,9 +31,12 @@ class Optimization(JobABC):
         elif method in ('sd', 'sdcg', 'cg'):
             from .algorithm import SDCG
             job = SDCG(self.atoms, output=self.output, paras=self.commandcontrol)
+        elif method in ('tric', 'dlc'):
+            from .algorithm import TRIC
+            job = TRIC(self.atoms, output=self.output, paras=self.commandcontrol)
         else:
             raise NotImplementedError(f"Unknown opt method: {method!r}. "
-                                      "Supported: lbfgs, rfo, sd, sdcg, cg.")
+                                      "Supported: lbfgs, rfo, sd, sdcg, cg, tric, dlc.")
         result = job.run()
         self.results = job.results
         return result

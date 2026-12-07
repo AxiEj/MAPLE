@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=45"]
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "maple"
-version = "0.1.676767"
+dynamic = ["version"]
 description = "MAPLE: MAchine-learning Potential for Landscape Exploration"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,6 +19,9 @@ dependencies = [
 
 [project.scripts]
 maple = "maple.main:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "maple.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["maple*"]

@@ -23,7 +23,7 @@ Barostats   : BerendsenBarostat, CRescaleBarostat (Bernetti & Bussi 2020)
 Logger      : MDLogger
 """
 
-__version__ = '0.1.676767'
+from maple import __version__
 __author__ = 'MAPLE Development Team'
 
 # Ensembles (primary public API)

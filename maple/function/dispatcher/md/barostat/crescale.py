@@ -161,11 +161,12 @@ class CRescaleBarostat:
         w = self.rng.standard_normal()
         dv_stoch = self._noise_prefactor / np.sqrt(volume) * w
 
-        # New volume fraction
-        mu3 = 1.0 + dv_det + dv_stoch
-        # Clamp: same stability bounds as Berendsen
-        mu3 = float(np.clip(mu3, 0.5 ** 3, 2.0 ** 3))
-        mu = mu3 ** (1.0 / 3.0)
+        # Bernetti-Bussi (2020) exponential volume update:
+        #   V_new / V = exp(dv_det + dv_stoch)
+        # Strictly positive for all noise draws and free of linearized Itô bias,
+        # clamped to the same [0.5, 2.0] linear-scale stability bounds.
+        log_mu3 = float(np.clip(dv_det + dv_stoch, np.log(0.5 ** 3), np.log(2.0 ** 3)))
+        mu = float(np.exp(log_mu3 / 3.0))
 
         # Rescale cell and positions isotropically
         self.atoms.set_cell(self.atoms.get_cell() * mu, scale_atoms=True)

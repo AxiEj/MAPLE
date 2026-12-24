@@ -78,6 +78,14 @@ class VRescaleThermostat:
         # Runtime N_dof should be provided by the central DOF policy; fall back to
         # the legacy rule only for not-yet-migrated callers.
         self._n_dof = n_dof if n_dof is not None else (3 * n_atoms if any(atoms.pbc) else 3 * n_atoms - 3)
+        if self._n_dof <= 0:
+            raise ValueError(
+                f"VRescaleThermostat requires n_dof >= 1 (got n_dof={self._n_dof} for {n_atoms} atoms)."
+            )
+        if temperature < 0.0:
+            raise ValueError(f"VRescaleThermostat temperature must be non-negative (got {temperature}).")
+        if tau_t <= 0.0:
+            raise ValueError(f"VRescaleThermostat tau_t must be positive (got {tau_t}).")
         self._kT_target = temperature * KELVIN_TO_HARTREE
         self._ke_target = 0.5 * self._n_dof * self._kT_target
 
@@ -134,14 +142,29 @@ class VRescaleThermostat:
         """
         ke = 0.5 * np.sum(self.masses[:, np.newaxis] * velocities ** 2)
 
-        if ke < 1e-30:
-            return velocities, 0.0
-
         f = self._decay                     # e^{-Δt/τ}
         ke_ref = self._ke_target            # K̄ = N_f/2 · kT
         n_dof = self._n_dof                 # N_f
-
         one_minus_f = 1.0 - f               # 1 - e^{-Δt/τ}
+
+        if ke < 1e-30:
+            if ke_ref <= 0.0 or one_minus_f <= 0.0:
+                return velocities, 0.0
+            # Exact K -> 0+ limit of Bussi Eq. A7: K' = (1 - f) * (K̄ / N_f) * χ²(N_f).
+            # Draw a random Maxwell-Boltzmann velocity direction in the active
+            # subspace so a T=0 K system thermalizes instead of freezing forever.
+            v_rand = self.rng.standard_normal(velocities.shape) / np.sqrt(self.masses[:, np.newaxis])
+            if not self._is_periodic and len(self.masses) > 1:
+                total_mass = float(np.sum(self.masses))
+                v_com = np.sum(self.masses[:, np.newaxis] * v_rand, axis=0) / total_mass
+                v_rand = v_rand - v_com
+            ke_rand = 0.5 * float(np.sum(self.masses[:, np.newaxis] * v_rand ** 2))
+            if ke_rand < 1e-30:
+                return velocities, 0.0
+            ke_new = one_minus_f * (ke_ref / n_dof) * self._sample_chi2(n_dof)
+            v_new = v_rand * np.sqrt(ke_new / ke_rand)
+            return v_new, float(ke_new - ke)
+
         c = ke_ref / (n_dof * ke)           # K̄ / (N_f · K)
 
         # R₁ (shared between cross and quadratic terms)

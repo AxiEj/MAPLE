@@ -1,6 +1,19 @@
+import math
 import re
 from difflib import get_close_matches
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NoReturn, Optional
+
+from maple.function.calculator.extra_correction.implicit.radii import GB_MODELS
+from maple.function.calculator.extra_correction.implicit.selector import (
+    APBS_GRID_OPTIONS,
+    APBS_OPTIONS,
+    NUMERICAL_FORCE_OPTIONS,
+    OPENMM_OPTIONS,
+    resolve_force_mode,
+    resolve_implicit_provider,
+)
+
+from .charge_options import CHARGE_OPTION_KEYS, normalize_charge_options
 
 
 class CommandControl:
@@ -14,7 +27,7 @@ class CommandControl:
 
     SUPPORTED_UMA_TASKS = {"omol", "omat", "oc20", "odac", "omc", "oc22", "oc25"}
     SUPPORTED_UMA_SIZES = {"uma-s-1p1", "uma-s-1p2", "uma-m-1p1"}
-    SUPPORTED_UMA_INFERENCE = {"default", "turbo"}
+    SUPPORTED_UMA_INFERENCE = {"default", "fast", "turbo", "compile"}
     UMA_DEFAULT_SIZE = "uma-s-1p1"  # keep in sync with _uma_calculator.UMA_DEFAULT_SIZE
     SUPPORTED_HESSIAN_MODES = {"analytic", "numerical"}
 
@@ -35,6 +48,7 @@ class CommandControl:
             "verbosity": 1,
             "treat_imag_as_real": False,
             "device": "cpu",
+            "diagonalization_device": None,
         },
         "md": {
             "ensemble": "nve",
@@ -71,7 +85,7 @@ class CommandControl:
         "opt": {"lbfgs", "rfo", "sd", "cg", "sdcg", ""},
         "scan": {"lbfgs", "rfo", "sd", "cg", "sdcg"},
         "ts": {"prfo", "string", "neb", "dimer", "autoneb"},
-        "freq": {"mw", "nonmw", "both"},
+        "freq": {"mw", "nonmw"},
         "sp": set(),
         "irc": {"gs", "hpc", "eulerpc", "lqa"},
         "md": {"nve", "nvt", "npt"},
@@ -84,6 +98,7 @@ class CommandControl:
         "d4",
         "pbc",
         "solv",
+        "charge",
         "level",
     }
     LBFGS_PARAMS = {
@@ -131,32 +146,18 @@ class CommandControl:
         "sdcg": SDCG_PARAMS,
     }
     SCAN_PARAMS = {"method", "mode"}
-    SOLV_PARAMS = {
-        "method",
-        "implicit",
-        "explicit",
-        "solvent",
-        "radius",
-        "padding",
-        "shape",
-        "box_size",
-        "density",
-        "density_scale",
-        "number",
-        "clash_method",
-        "tolerance",
-        "vdw_scale",
-        "vdw_fallback_radius",
-        "seed",
-        "randomize",
-        "experimental",
-        "write_shell",
-        "shell_cutoff",
-        "solvent_pdb",
-        # Compatibility aliases / explicit rejections.
-        "clash_cutoff",
-        "write_cell",
+    EXPLICIT_SOLVENT_OPTIONS = {
+        "radius", "padding", "shape", "box_size", "density", "density_scale",
+        "number", "clash_method", "tolerance", "vdw_scale", "vdw_fallback_radius",
+        "seed", "randomize", "write_shell", "shell_cutoff", "solvent_pdb",
+        "clash_cutoff", "write_cell",
     }
+    SOLV_PARAMS = {
+        "method", "implicit", "explicit", "inner", "solvent", "experimental",
+        "provider", "profile", "model", "nonpolar", "dtype", "mode",
+        "solvent_kappa_inverse_angstrom",
+    } | EXPLICIT_SOLVENT_OPTIONS | OPENMM_OPTIONS | APBS_OPTIONS | NUMERICAL_FORCE_OPTIONS
+    CHARGE_PARAMS = CHARGE_OPTION_KEYS
     SOLV_REMOVED_PARAMS = {
         "fix_dis": (
             "Explicit solvent 'fix_dis' has been removed: clusters are now "
@@ -166,14 +167,16 @@ class CommandControl:
         ),
     }
 
-    VALIDATED_TASK_PARAMS = {"opt", "scan", "md"}
+    VALIDATED_TASK_PARAMS = {"opt", "scan", "freq", "md"}
 
     TS_REFINE_MAP = {
         "neb": {"cineb", "nebts"},
         "string": {"cistring", "stringts"},
     }
 
-    def __init__(self, params: Dict[str, Any], task: str, output_path: Optional[str] = None):
+    def __init__(
+        self, params: Dict[str, Any], task: str, output_path: Optional[str] = None
+    ):
         self.params = params
         self.task = task
         self.output_path = output_path
@@ -186,6 +189,7 @@ class CommandControl:
     ) -> "CommandControl":
         params: Dict[str, Any] = {}
         task: Optional[str] = None
+        explicit_task_params: Dict[str, Any] = {}
         seen_keys = set()
         log_lines = ["Parsing # commands...\n"]
 
@@ -207,16 +211,20 @@ class CommandControl:
 
             if key in cls.SUPPORTED_TASKS:
                 if task and task != key:
-                    cls._log_error(output_path, f"Multiple tasks defined: '{task}' and '{key}'.")
+                    cls._log_error(
+                        output_path, f"Multiple tasks defined: '{task}' and '{key}'."
+                    )
                     raise ValueError(f"Multiple tasks defined: '{task}' and '{key}'.")
 
                 task = key
-                params.update(cls.DEFAULTS.get(key, {}))
+                for default_key, default_value in cls.DEFAULTS.get(key, {}).items():
+                    params.setdefault(default_key, default_value)
                 log_lines.append(f"Task set to '{task}'\n")
 
                 inline_md_keys = set()
                 if paren_val:
-                    cls._parse_nested(params, paren_val)
+                    cls._parse_nested(explicit_task_params, paren_val)
+                    params.update(explicit_task_params)
                     if task == "md":
                         inline_md_keys = {
                             kv.split("=", 1)[0].strip().lower()
@@ -239,7 +247,9 @@ class CommandControl:
                 cls._parse_nested(sub, paren_val)
                 params[key] = cls._auto_cast(assign_val.strip())
                 params[f"{key}_options"] = sub
-                log_lines.append(f"Global parameter: {key} = {params[key]} with options {sub}\n")
+                log_lines.append(
+                    f"Global parameter: {key} = {params[key]} with options {sub}\n"
+                )
                 continue
 
             if paren_val:
@@ -265,8 +275,14 @@ class CommandControl:
 
         if not task:
             task = "sp"
-            params.update(cls.DEFAULTS.get("sp", {}))
+            for default_key, default_value in cls.DEFAULTS.get("sp", {}).items():
+                params.setdefault(default_key, default_value)
             log_lines.append("No task specified. Defaulting to 'sp'.\n")
+
+        # Precedence is independent of header order: task defaults are weakest,
+        # explicit global settings override defaults, and explicit task-local
+        # settings override both (for example #freq(device=cpu)).
+        params.update(explicit_task_params)
 
         cls._normalize_params(params)
         cls._normalize_method_flags(params, task, output_path)
@@ -281,11 +297,47 @@ class CommandControl:
 
     @staticmethod
     def _parse_nested(target: Dict[str, Any], inner: str) -> None:
-        for kv in inner.split(","):
+        fields = []
+        current = []
+        quote = None
+        for character in inner:
+            if quote is not None:
+                if character == quote:
+                    quote = None
+                else:
+                    current.append(character)
+            elif character in {'"', "'"}:
+                quote = character
+            elif character == ",":
+                fields.append("".join(current))
+                current = []
+            else:
+                current.append(character)
+        if quote is not None:
+            raise ValueError("Unterminated quoted value in nested parameters.")
+        fields.append("".join(current))
+
+        # OpenMM accepts a comma-separated device-index property. In MAPLE's
+        # comma-delimited nested syntax, coalesce its following numeric fields;
+        # quoted values remain supported too.
+        coalesced_fields = []
+        for field in fields:
+            if (
+                coalesced_fields
+                and coalesced_fields[-1].strip().lower().startswith("device_index=")
+                and re.fullmatch(r"\s*\d+\s*", field)
+            ):
+                coalesced_fields[-1] += "," + field
+            else:
+                coalesced_fields.append(field)
+
+        for kv in coalesced_fields:
             kv = kv.strip()
             if "=" in kv:
                 k, v = kv.split("=", 1)
-                target[CommandControl._normalize_key(k)] = CommandControl._auto_cast(v.strip())
+                target[CommandControl._normalize_key(k)] = CommandControl._auto_cast(
+                    v.strip()
+                )
             else:
                 target[CommandControl._normalize_key(kv)] = True
 
@@ -306,7 +358,9 @@ class CommandControl:
         elif len(values) == 6:
             cellpar = values
         else:
-            cls._log_error(output_path, f"PBC requires 2, 3, or 6 values, got {len(values)}.")
+            cls._log_error(
+                output_path, f"PBC requires 2, 3, or 6 values, got {len(values)}."
+            )
             raise ValueError(
                 f"PBC requires 2, 3, or 6 values (a,b[,c][,alpha,beta,gamma]), got {len(values)}."
             )
@@ -372,11 +426,29 @@ class CommandControl:
 
         solv_options = params.get("solv")
         if isinstance(solv_options, dict):
-            for key in ("shape", "explicit", "method", "implicit", "solvent", "clash_method"):
+            for key in (
+                "shape",
+                "explicit",
+                "method",
+                "implicit",
+                "solvent",
+                "clash_method",
+                "provider",
+                "profile",
+                "model",
+                "nonpolar",
+                "platform",
+            ):
                 if key in solv_options and isinstance(solv_options[key], str):
                     solv_options[key] = solv_options[key].lower()
             if solv_options.get("shape") == "box":
                 solv_options["shape"] = "cube"
+
+        charge_options = params.get("charge")
+        if isinstance(charge_options, dict):
+            for key in ("source", "method", "mode", "geometry"):
+                if key in charge_options and isinstance(charge_options[key], str):
+                    charge_options[key] = charge_options[key].lower()
 
         if "ensemble" in params and isinstance(params["ensemble"], str):
             params["ensemble"] = params["ensemble"].lower()
@@ -393,8 +465,7 @@ class CommandControl:
             return
         if len(flags) > 1:
             msg = f"Multiple method flags for task '{task}': {flags}"
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
         method = flags[0]
         current = params.get("method")
         if current is not None and current != method:
@@ -402,10 +473,14 @@ class CommandControl:
                 f"Conflicting method settings for task '{task}': "
                 f"'{current}' and '{method}'"
             )
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
         params["method"] = method
         del params[method]
+
+    @classmethod
+    def _reject(cls, output_path: str | None, message: str) -> NoReturn:
+        cls._log_error(output_path, message)
+        raise ValueError(message)
 
     @classmethod
     def _raise_unknown_param(
@@ -419,17 +494,21 @@ class CommandControl:
         match = get_close_matches(key, sorted(allowed), n=1, cutoff=0.72)
         if match:
             msg += f" Did you mean '{match[0]}'?"
-        cls._log_error(output_path, msg)
-        raise ValueError(msg)
+        cls._reject(output_path, msg)
 
     @classmethod
-    def _allowed_task_params(cls, task: str, params: Dict[str, Any]) -> Optional[set[str]]:
+    def _allowed_task_params(
+        cls, task: str, params: Dict[str, Any]
+    ) -> Optional[set[str]]:
         if task not in cls.VALIDATED_TASK_PARAMS:
             return None
 
         allowed = set(cls.GLOBAL_PARAMS)
         if task == "md":
             allowed.update(cls.DEFAULTS["md"])
+            return allowed
+        if task == "freq":
+            allowed.update(cls.DEFAULTS["freq"])
             return allowed
 
         method = str(params.get("method") or "lbfgs").lower()
@@ -458,17 +537,179 @@ class CommandControl:
             solv_params = params["solv"]
             if not isinstance(solv_params, dict):
                 msg = "Solvation settings must use '#solv(key=value,...)' syntax."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             for key in solv_params:
                 if key in cls.SOLV_REMOVED_PARAMS:
                     msg = cls.SOLV_REMOVED_PARAMS[key]
-                    cls._log_error(output_path, msg)
-                    raise ValueError(msg)
+                    cls._reject(output_path, msg)
                 if key not in cls.SOLV_PARAMS:
                     cls._raise_unknown_param(
                         output_path, "solvation", key, cls.SOLV_PARAMS
                     )
+        if "charge" in params:
+            charge_params = params["charge"]
+            if not isinstance(charge_params, dict):
+                msg = "Charge settings must use '#charge(key=value,...)' syntax."
+                cls._reject(output_path, msg)
+            for key in charge_params:
+                if key not in cls.CHARGE_PARAMS:
+                    cls._raise_unknown_param(
+                        output_path, "charge", key, cls.CHARGE_PARAMS
+                    )
+
+    @classmethod
+    def _validate_charge(
+        cls, params: Dict[str, Any], *, required: bool, output_path: Optional[str]
+    ) -> None:
+        charge = params.get("charge")
+        if charge is None:
+            if required:
+                msg = "Implicit solvation requires an explicit #charge(...) selection."
+                cls._reject(output_path, msg)
+            return
+        if not isinstance(charge, dict):
+            return
+        try:
+            params["charge"] = normalize_charge_options(charge)
+        except ValueError as exc:
+            cls._log_error(output_path, str(exc))
+            raise
+
+    @classmethod
+    def _validate_implicit_curvature_task(
+        cls, params: dict, task: str, output_path
+    ) -> None:
+        """One complete-force FREQ/TS contract for force-capable providers."""
+        task_method = str(params.get("method", "mw" if task == "freq" else "")).lower()
+        model_options = params.get("model_options")
+        hessian_mode = model_options.get("hessian") if isinstance(model_options, dict) else None
+        solvation = params.get("solv", {})
+        solvent_method = str(solvation.get("method", "")).lower()
+        provider = resolve_implicit_provider(solvation)
+        solvent_model = str(
+            solvation.get("model", "obc2" if solvent_method == "gb" else "lpb")
+        ).lower()
+        nonpolar = str(
+            solvation.get("nonpolar", "ace" if solvent_method == "gb" else provider)
+        ).lower()
+        platform = str(solvation.get("platform", "auto")).lower()
+        gas_model = str(params.get("model", "")).lower()
+        analytic_solvent = (
+            solvent_method == "gb"
+            and provider in {"torch", "openmm"}
+            and solvent_model == "obc2"
+            and nonpolar in {"ace", "none"}
+            and (provider == "torch" or platform == "reference")
+            and (
+                gas_model == "ani2x"
+                or (
+                    gas_model in {"aimnet2025", "aimnet2-2025", "aimnet2_2025"}
+                    and provider == "torch"
+                )
+                or (
+                    gas_model == "uma"
+                    and provider == "torch"
+                    and solvation.get("inner") is None
+                )
+            )
+        )
+        # UMA's Hessian default is analytic: without hessian=, an analytic-capable
+        # UMA + Torch OBC-II profile composes the analytic Hessian (capability-
+        # checked, not sealed) with default or fast inference; turbo/compile
+        # inference keeps the explicit requirement.
+        uma_options = model_options if isinstance(model_options, dict) else {}
+        uma_d4 = uma_options.get("d4", params.get("d4", False))
+        if (
+            hessian_mode is None
+            and gas_model == "uma"
+            and analytic_solvent
+            and str(uma_options.get("inference") or "default").lower() in {"default", "fast"}
+            and str(uma_options.get("task") or "omol").lower() == "omol"
+            and str(uma_d4).strip().lower() not in {"true", "1", "yes", "on"}
+        ):
+            if not isinstance(model_options, dict):
+                model_options = {}
+                params["model_options"] = model_options
+            model_options["hessian"] = hessian_mode = "analytic"
+        message = None
+        if task == "freq" and task_method != "mw":
+            message = (
+                "Implicit-solvent frequency analysis supports only method=mw; "
+                "non-mass-weighted analysis is not a physical thermochemistry path."
+            )
+        if message is None and task == "ts" and task_method not in {"prfo", "dimer"}:
+            message = "The experimental implicit-solvent TS path supports method=prfo or dimer."
+        if message is None and (task == "freq" or task_method == "prfo"):
+            if hessian_mode not in {"numerical", "analytic"}:
+                message = (
+                    "Implicit-solvent FREQ/PRFO requires explicit hessian=numerical "
+                    "or an admitted hessian=analytic OBC-II derivative backend."
+                )
+            elif hessian_mode == "analytic" and not analytic_solvent:
+                message = (
+                    "Implicit-solvent analytic derivatives support only independent Torch "
+                    "OBC-II, or explicit OpenMM OBC-II on the Reference platform, "
+                    "with nonpolar=ace or nonpolar=none and a qualified ANI2x or AIMNet2025 cell "
+                    "or capability-checked UMA (Torch only); use "
+                    "hessian=numerical for this "
+                    "force-capable provider."
+                )
+        if message is None and (
+            task == "ts"
+            and task_method == "dimer"
+            and params.get("use_hvp") is True
+        ):
+            if hessian_mode != "analytic" or not analytic_solvent:
+                message = (
+                    "Implicit-solvent Dimer HVP use_hvp=true requires hessian=analytic "
+                    "with independent Torch OBC-II, or explicit OpenMM OBC-II on "
+                    "platform=Reference, with nonpolar=ace or nonpolar=none and "
+                    "qualified ANI2x, AIMNet2025 or capability-checked UMA (Torch only)."
+                )
+        if (
+            message is None
+            and task == "ts"
+            and params.get("solv", {}).get("inner") is not None
+        ):
+            message = (
+                "The experimental single-geometry implicit-solvent TS path supports "
+                "one solute geometry without inner=prebuilt."
+            )
+        if message is not None:
+            cls._reject(output_path, message)
+
+    @classmethod
+    def _validate_ddlpb_reference(cls, options: dict, task: str, output_path) -> None:
+        """Normalize the locked, polar-only reference workflow profile."""
+        kappa_key = "solvent_kappa_inverse_angstrom"
+        kappa = options.get(kappa_key)
+        conflicts = sorted(
+            (APBS_OPTIONS | {"platform"}).intersection(options)
+        )
+        message = None
+        if task not in {"sp", "opt", "scan", "freq", "ts"}:
+            message = "The ddLPB reference supports SP, OPT, SCAN, numerical FREQ and single-geometry TS only."
+        elif conflicts:
+            message = "ddX reference does not use APBS/OpenMM controls: " + ", ".join(conflicts)
+        elif str(options.get("model", "lpb")).lower() != "lpb":
+            message = "ddX reference requires model=lpb."
+        elif str(options.get("profile", "ddlpb-union-mbondi2-v1")).lower() != "ddlpb-union-mbondi2-v1":
+            message = "ddX reference requires profile=ddlpb-union-mbondi2-v1."
+        elif str(options.get("nonpolar", "none")).lower() != "none":
+            message = "ddX reference is polar-only and requires nonpolar=none."
+        elif (
+            isinstance(kappa, bool)
+            or not isinstance(kappa, (int, float))
+            or not math.isfinite(kappa)
+            or kappa <= 0.0
+        ):
+            message = f"ddX reference requires explicit finite positive {kappa_key}."
+        if message is not None:
+            cls._reject(output_path, message)
+        options.update(
+            provider="ddx", model="lpb", profile="ddlpb-union-mbondi2-v1",
+            nonpolar="none",
+        )
 
     @classmethod
     def _validate_solvation(
@@ -493,113 +734,397 @@ class CommandControl:
                     "Conflicting solvation alias 'solvent': use explicit=<name> "
                     "and/or implicit=<name> directly when they differ."
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
         for key in ("randomize", "write_shell", "experimental"):
             if key in solv_params and not isinstance(solv_params[key], bool):
                 msg = f"Solvation {key} must be 'true' or 'false'."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
         method = solv_params.get("method")
         explicit = solv_params.get("explicit")
         implicit = solv_params.get("implicit")
+        inner = solv_params.get("inner")
+
+        openmm_execution_options = sorted(OPENMM_OPTIONS.intersection(solv_params))
+        resolved_provider = resolve_implicit_provider(solv_params)
+        if openmm_execution_options and not (
+            implicit is not None and method == "gb" and resolved_provider == "openmm"
+        ):
+            msg = (
+                "OpenMM execution options are valid only for implicit GB with "
+                "provider=openmm: " + ", ".join(openmm_execution_options) + "."
+            )
+            cls._reject(output_path, msg)
+
+        if "solvent_kappa_inverse_angstrom" in solv_params and (
+            implicit is None or method != "pb"
+            or str(solv_params.get("provider", "")).lower() != "ddx"
+        ):
+            msg = "solvent_kappa_inverse_angstrom is only valid with implicit PB provider=ddx."
+            cls._reject(output_path, msg)
+
+        if inner is not None:
+            if not isinstance(inner, str) or not inner.strip():
+                msg = "Solvation inner must be the non-empty string 'prebuilt'."
+                cls._reject(output_path, msg)
+            inner = inner.lower()
+            if inner != "prebuilt":
+                msg = (
+                    "The explicit-inner/implicit-outer release supports "
+                    "inner=prebuilt only."
+                )
+                cls._reject(output_path, msg)
+            solv_params["inner"] = inner
 
         if method is not None:
             method = str(method).lower()
             solv_params["method"] = method
-            if method != "gbsa":
-                msg = "Implicit solvation method must be 'gbsa'."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+            if method == "gbsa":
+                msg = (
+                    "Legacy method=gbsa is no longer mapped silently. Migrate to "
+                    "#solv(implicit=water,method=gb,model=obc2,nonpolar=ace) and add #charge(...)."
+                )
+                cls._reject(output_path, msg)
+            if method not in {"gb", "pb"}:
+                msg = "Implicit solvation method must be 'gb' or 'pb'."
+                cls._reject(output_path, msg)
 
         if explicit is not None and implicit is not None:
             msg = "Use either explicit=<solvent> or implicit=<solvent>, not both."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
+        if inner is not None and implicit is None:
+            msg = "inner=prebuilt requires implicit=<solvent>."
+            cls._reject(output_path, msg)
 
         if implicit is not None:
-            if method != "gbsa":
-                msg = "Implicit solvation requires method=gbsa."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
-            if str(implicit).lower() in {"", "none"}:
-                msg = "Implicit solvation requires a real solvent name, not 'none'."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+            if method not in {"gb", "pb"}:
+                msg = "Implicit solvation requires method=gb or method=pb."
+                cls._reject(output_path, msg)
+            implicit = str(implicit).lower()
+            if implicit != "water":
+                msg = (
+                    "The first implicit-solvation release supports implicit=water only."
+                )
+                cls._reject(output_path, msg)
+            solv_params["implicit"] = implicit
             if solv_params.get("experimental") is not True:
                 msg = (
-                    "Implicit GB-polar/QEq solvation is experimental and "
-                    "energy-only; add experimental=true in #solv(...) to "
-                    "request it explicitly."
+                    "Implicit-solvation providers are not yet scientifically certified against "
+                    "the public benchmark gate; add experimental=true to acknowledge this status."
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
-            if task != "sp":
-                msg = (
-                    "Implicit GB-polar/QEq solvation is currently energy-only "
-                    "and may be used only with task 'sp'."
-                )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
-            if params.get("verbose", 0) >= 1:
-                msg = (
-                    "Implicit GB-polar/QEq solvation is energy-only and supports "
-                    "only #sp(verbose=0); verbose=1 requests gradients/forces."
-                )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if "pbc" in params:
-                msg = "Implicit GB-polar/QEq solvation is non-periodic; remove #pbc."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                msg = "Implicit solvation is non-periodic; remove #pbc."
+                cls._reject(output_path, msg)
 
-            explicit_only = {
-                "radius",
-                "padding",
-                "shape",
-                "box_size",
-                "density",
-                "density_scale",
-                "number",
-                "clash_method",
-                "tolerance",
-                "vdw_scale",
-                "vdw_fallback_radius",
-                "seed",
-                "randomize",
-                "write_shell",
-                "shell_cutoff",
-                "solvent_pdb",
-                "clash_cutoff",
-                "write_cell",
-            }
-            conflicts = sorted(key for key in explicit_only if key in solv_params)
+            conflicts = sorted(cls.EXPLICIT_SOLVENT_OPTIONS.intersection(solv_params))
             if conflicts:
                 msg = (
                     "Explicit-solvent options cannot be combined with implicit "
-                    f"GB-polar solvation: {', '.join(conflicts)}."
+                    f"solvation: {', '.join(conflicts)}."
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
+
+            cls._validate_charge(params, required=True, output_path=output_path)
+            charge = params["charge"]
+            if inner == "prebuilt":
+                if charge["source"] != "mol2":
+                    cls._reject(
+                        output_path,
+                        "inner=prebuilt requires #charge(source=mol2) with fixed "
+                        "per-atom charges for the complete cluster.",
+                    )
+                prebuilt_nonpolar = str(solv_params.get("nonpolar", "ace")).lower()
+                if (
+                    method != "gb"
+                    or resolved_provider != "openmm"
+                    or prebuilt_nonpolar not in {"ace", "lcpo"}
+                ):
+                    msg = (
+                        "inner=prebuilt is validated only with OpenMM GB and "
+                        "nonpolar=ACE or LCPO."
+                    )
+                    cls._reject(output_path, msg)
+            try:
+                mode = resolve_force_mode(solv_params, method, resolved_provider, command=True)
+            except ValueError as exc:
+                cls._log_error(output_path, str(exc))
+                raise
+            if mode is not None:
+                solv_params["mode"] = mode
+            if method == "gb":
+                provider = resolved_provider
+                if provider == "ambertools":
+                    conflicts = sorted(
+                        (OPENMM_OPTIONS | APBS_GRID_OPTIONS).intersection(solv_params)
+                    )
+                    if conflicts:
+                        msg = (
+                            "GB/AmberTools CHA-GB does not use APBS/OpenMM options: "
+                            + ", ".join(conflicts)
+                            + "."
+                        )
+                        cls._reject(output_path, msg)
+                    model = str(solv_params.get("model", "chagb")).lower()
+                    profile = str(
+                        solv_params.get("profile", "chagb-bondi-pbsa-inp2")
+                    ).lower()
+                    nonpolar = str(
+                        solv_params.get("nonpolar", "cavity-dispersion")
+                    ).lower()
+                    if model != "chagb":
+                        msg = "provider=ambertools requires model=chagb."
+                        cls._reject(output_path, msg)
+                    if profile != "chagb-bondi-pbsa-inp2":
+                        msg = (
+                            "provider=ambertools requires "
+                            "profile=chagb-bondi-pbsa-inp2."
+                        )
+                        cls._reject(output_path, msg)
+                    if nonpolar != "cavity-dispersion":
+                        msg = (
+                            "provider=ambertools,model=chagb requires "
+                            "nonpolar=cavity-dispersion."
+                        )
+                        cls._reject(output_path, msg)
+                    if (
+                        charge.get("source") != "maple"
+                        or charge.get("method") != "am1bcc"
+                        or charge.get("geometry") != "keep"
+                    ):
+                        msg = (
+                            "The validated CHA-GB profile requires fixed "
+                            "#charge(source=maple,method=am1bcc,geometry=keep)."
+                        )
+                        cls._reject(output_path, msg)
+                    if task != "sp" or params.get("verbose", 0) >= 1:
+                        msg = (
+                            "AmberTools CHA-GB/cavity-dispersion is "
+                            "single-point energy-only."
+                        )
+                        cls._reject(output_path, msg)
+                elif provider == "torch":
+                    conflicts = sorted(APBS_OPTIONS.intersection(solv_params))
+                    if conflicts:
+                        msg = "GB/Torch does not use PB provider options: " + ", ".join(conflicts) + "."
+                        cls._reject(output_path, msg)
+                    model = str(solv_params.get("model", "obc2")).lower()
+                    profile = str(solv_params.get("profile", "obc2-mbondi2")).lower()
+                    nonpolar = str(solv_params.get("nonpolar", "ace")).lower()
+                    if model != "obc2":
+                        msg = "provider=torch requires model=obc2."
+                        cls._reject(output_path, msg)
+                    if profile != "obc2-mbondi2":
+                        msg = "provider=torch, model=obc2 requires profile=obc2-mbondi2."
+                        cls._reject(output_path, msg)
+                    if nonpolar not in {"ace", "none"}:
+                        msg = "provider=torch supports nonpolar=ace or nonpolar=none only."
+                        cls._reject(output_path, msg)
+                elif provider == "openmm":
+                    conflicts = sorted(APBS_OPTIONS.intersection(solv_params))
+                    if conflicts:
+                        msg = (
+                            "GB/OpenMM does not use PB provider options: "
+                            + ", ".join(conflicts)
+                            + "."
+                        )
+                        cls._reject(output_path, msg)
+                    platform = str(solv_params.get("platform", "auto")).lower()
+                    if platform not in {
+                        "auto",
+                        "cpu",
+                        "reference",
+                        "cuda",
+                        "hip",
+                        "opencl",
+                    }:
+                        msg = (
+                            "GB/OpenMM platform must be auto, CPU, Reference, "
+                            "CUDA, HIP, or OpenCL."
+                        )
+                        cls._reject(output_path, msg)
+                    if "platform" in solv_params:
+                        solv_params["platform"] = platform
+                    if "precision" in solv_params:
+                        precision = str(solv_params["precision"]).lower()
+                        if precision not in {"single", "mixed", "double"}:
+                            msg = "GB/OpenMM precision must be single, mixed, or double."
+                            cls._reject(output_path, msg)
+                        solv_params["precision"] = precision
+                    if "device_index" in solv_params:
+                        device_index = solv_params["device_index"]
+                        if isinstance(device_index, str):
+                            valid_device_index = bool(
+                                re.fullmatch(r"\d+(?:\s*,\s*\d+)*", device_index)
+                            )
+                            if valid_device_index:
+                                solv_params["device_index"] = ",".join(
+                                    part.strip() for part in device_index.split(",")
+                                )
+                        else:
+                            valid_device_index = (
+                                type(device_index) is int and device_index >= 0
+                            )
+                        if not valid_device_index:
+                            msg = (
+                                "GB/OpenMM device_index must be a non-negative integer "
+                                "or a comma-separated list such as 0,1."
+                            )
+                            cls._reject(output_path, msg)
+                    if "opencl_platform_index" in solv_params and (
+                        type(solv_params["opencl_platform_index"]) is not int
+                        or solv_params["opencl_platform_index"] < 0
+                    ):
+                        msg = "GB/OpenMM opencl_platform_index must be a non-negative integer."
+                        cls._reject(output_path, msg)
+                    model = str(solv_params.get("model", "obc2")).lower()
+                    if model not in GB_MODELS:
+                        msg = (
+                            "GB/OpenMM model must be hct, obc1, obc2, " "gbn, or gbn2."
+                        )
+                        cls._reject(output_path, msg)
+                    expected_profile = GB_MODELS[model]["profile"]
+                    profile = str(solv_params.get("profile", expected_profile)).lower()
+                    if profile != expected_profile:
+                        msg = (
+                            f"GB profile {profile!r} does not match "
+                            f"model={model}; expected profile={expected_profile}. "
+                            "Arbitrary parameter mixing is disabled."
+                        )
+                        cls._reject(output_path, msg)
+                    nonpolar = str(solv_params.get("nonpolar", "ace")).lower()
+                    if nonpolar not in {"ace", "lcpo", "none"}:
+                        msg = (
+                            "GB nonpolar must be ace or lcpo "
+                            "(none is diagnostic only)."
+                        )
+                        cls._reject(output_path, msg)
+                else:
+                    cls._reject(output_path, "GB provider must be torch, openmm, or ambertools.")
+
+                if provider != "ambertools":
+                    if task == "md":
+                        if inner == "prebuilt":
+                            cls._reject(
+                                output_path,
+                                "inner=prebuilt MD is not admitted until fixed-shell "
+                                "membership and occupancy constraints are defined.",
+                            )
+                        if str(params.get("ensemble", "nve")).lower() not in {"nve", "nvt"}:
+                            cls._reject(
+                                output_path,
+                                "Implicit GB supports only non-periodic NVE or NVT MD."
+                                if provider == "torch" else
+                                "Implicit GB is non-periodic and supports only "
+                                "non-periodic NVE or NVT MD; NPT is not available.",
+                            )
+                    elif task in {"freq", "ts"}:
+                        cls._validate_implicit_curvature_task(params, task, output_path)
+                    elif task not in {"sp", "opt", "scan"}:
+                        cls._reject(
+                            output_path,
+                            "Independent OBC-II does not support this task."
+                            if provider == "torch" else
+                            "GB currently supports SP, OPT, SCAN/PES, explicit "
+                            "numerical FREQ, experimental fixed-charge numerical-"
+                            "Hessian PRFO, force-difference dimer, and non-periodic NVE/NVT "
+                            "MD tasks only.",
+                        )
+                solv_params.update(
+                    model=model, provider=provider, profile=profile, nonpolar=nonpolar
+                )
+            elif method == "pb":
+                if str(solv_params.get("provider", "apbs")).lower() == "ddx":
+                    cls._validate_ddlpb_reference(solv_params, task, output_path)
+                    if task in {"freq", "ts"}:
+                        cls._validate_implicit_curvature_task(params, task, output_path)
+                else:
+                    if "platform" in solv_params:
+                        msg = "PB/APBS does not use the OpenMM platform option."
+                        cls._reject(output_path, msg)
+                    model = str(solv_params.get("model", "lpb")).lower()
+                    provider = str(solv_params.get("provider", "apbs")).lower()
+                    if model != "lpb":
+                        msg = "PB model must be lpb in the first release."
+                        cls._reject(output_path, msg)
+                    if provider not in {"apbs", "amber-pbsa"}:
+                        msg = "PB provider must be apbs or amber-pbsa."
+                        cls._reject(output_path, msg)
+                    expected_profile = (
+                        "generic-mbondi2" if provider == "apbs" else "abcg2-pbsa-2023"
+                    )
+                    profile = str(solv_params.get("profile", expected_profile)).lower()
+                    if profile != expected_profile:
+                        msg = f"provider={provider} requires profile={expected_profile}."
+                        cls._reject(output_path, msg)
+                    nonpolar = str(solv_params.get("nonpolar", provider)).lower()
+                    if nonpolar != provider:
+                        msg = "PB polar and nonpolar terms must come from the same locked provider profile."
+                        cls._reject(output_path, msg)
+                    if provider == "amber-pbsa" and charge.get("method") != "abcg2":
+                        msg = "profile=abcg2-pbsa-2023 requires #charge(source=maple,method=abcg2)."
+                        cls._reject(output_path, msg)
+                    if task != "sp" or params.get("verbose", 0) >= 1:
+                        msg = "PB is single-point energy-only until force/grid convergence is certified."
+                        cls._reject(output_path, msg)
+                    solv_params.update(
+                        model=model, provider=provider, profile=profile, nonpolar=nonpolar
+                    )
+            for key in (
+                "grid_spacing",
+                "probe_radius",
+                "surface_tension",
+                "pressure",
+                "timeout",
+            ):
+                if key in solv_params and (
+                    isinstance(solv_params[key], bool)
+                    or not isinstance(solv_params[key], (int, float))
+                ):
+                    msg = f"Implicit-solvent {key} must be numeric."
+                    cls._reject(output_path, msg)
+            for key in ("grid_spacing", "timeout"):
+                if key in solv_params and solv_params[key] <= 0:
+                    msg = f"Implicit-solvent {key} must be positive."
+                    cls._reject(output_path, msg)
+            for key in ("probe_radius", "surface_tension", "pressure"):
+                if key in solv_params and solv_params[key] < 0:
+                    msg = f"Implicit-solvent {key} must be non-negative."
+                    cls._reject(output_path, msg)
+            if (
+                "grid_points" in solv_params
+                and type(solv_params["grid_points"]) is not int
+            ):
+                msg = "Implicit-solvent grid_points must be an integer."
+                cls._reject(output_path, msg)
+            if "grid_points" in solv_params and (
+                solv_params["grid_points"] < 33
+                or (solv_params["grid_points"] - 1) % 32 != 0
+            ):
+                msg = "APBS grid_points must have the nlev=4 form c*32+1 (65, 97, 129, ...)."
+                cls._reject(output_path, msg)
+            for key in ("platform", "executable"):
+                if key in solv_params and (
+                    not isinstance(solv_params[key], str)
+                    or not solv_params[key].strip()
+                ):
+                    msg = f"Implicit-solvent {key} must be a non-empty string."
+                    cls._reject(output_path, msg)
             return
 
         if method is not None:
-            msg = "method=gbsa requires implicit=<solvent>; omit method for explicit solvent."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            msg = "method=gb/pb requires implicit=water; omit method for explicit solvent."
+            cls._reject(output_path, msg)
 
         if "experimental" in solv_params:
-            msg = "experimental=true is only valid with method=gbsa, implicit=<solvent>."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            msg = "experimental is only valid with an implicit PB/GB configuration."
+            cls._reject(output_path, msg)
 
         if explicit is None:
             if solv_params:
                 msg = "Solvation requires either explicit=<solvent> or implicit=<solvent>."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             return
 
         if "pbc" in params:
@@ -607,16 +1132,14 @@ class CommandControl:
                 "Explicit solvent clusters are non-periodic coordinate-only clusters; "
                 "remove #pbc or use a periodic solvent backend."
             )
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if "write_cell" in solv_params:
             msg = (
                 "Explicit solvent clusters are non-periodic; "
                 "write_cell/PBC output is not supported."
             )
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         shape = str(solv_params.get("shape", "sphere")).lower()
         if shape == "box":
@@ -624,23 +1147,20 @@ class CommandControl:
         solv_params["shape"] = shape
         if shape not in {"sphere", "cube"}:
             msg = "Explicit solvent shape must be 'sphere' or 'cube'."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if "seed" in solv_params and type(solv_params["seed"]) is not int:
             msg = (
                 "Explicit solvent seed must be an integer; "
                 "use seed=-1 for non-reproducible sampling."
             )
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if "number" in solv_params and (
             type(solv_params["number"]) is not int or solv_params["number"] < 0
         ):
             msg = "Explicit solvent number must be an integer >= 0."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         numeric_keys = (
             "radius",
@@ -660,8 +1180,7 @@ class CommandControl:
                 or not isinstance(solv_params[key], (int, float))
             ):
                 msg = f"Explicit solvent {key} must be numeric."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
         if "solvent_pdb" in solv_params:
             if (
@@ -669,8 +1188,7 @@ class CommandControl:
                 or not solv_params["solvent_pdb"].strip()
             ):
                 msg = "Explicit solvent solvent_pdb must be a non-empty path string."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
         if "clash_method" not in solv_params:
             if "tolerance" in solv_params or "clash_cutoff" in solv_params:
@@ -680,13 +1198,11 @@ class CommandControl:
 
         if solv_params["clash_method"] not in {"vdw", "distance"}:
             msg = "Explicit solvent clash_method must be 'vdw' or 'distance'."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if "padding" in solv_params and solv_params["padding"] <= 0:
             msg = "Explicit solvent padding must be > 0."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if shape == "sphere":
             if "padding" in solv_params and "radius" in solv_params:
@@ -694,49 +1210,40 @@ class CommandControl:
                     "Explicit solvent padding derives the sphere radius from the "
                     "solute envelope; do not combine padding with radius."
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             radius = solv_params.get("radius", 10.0)
             if radius <= 0:
                 msg = "Explicit solvent radius must be > 0 for shape=sphere."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if "padding" not in solv_params:
                 solv_params.setdefault("radius", radius)
             if "box_size" in solv_params:
                 msg = "Explicit solvent box_size is only valid for shape=cube."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
         else:
             if "radius" in solv_params:
                 msg = "Explicit solvent radius is only valid for shape=sphere."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if "padding" in solv_params and "box_size" in solv_params:
                 msg = (
                     "Explicit solvent padding derives the cube box_size from the "
                     "solute envelope; do not combine padding with box_size."
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if "padding" not in solv_params and "box_size" not in solv_params:
                 msg = "Explicit solvent shape=cube requires box_size."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if "box_size" in solv_params and solv_params["box_size"] <= 0:
                 msg = "Explicit solvent box_size must be > 0."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
         if "density" in solv_params and solv_params["density"] <= 0:
             msg = "Explicit solvent density must be > 0."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if "density_scale" in solv_params and solv_params["density_scale"] <= 0:
             msg = "Explicit solvent density_scale must be > 0."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if solv_params["clash_method"] == "vdw":
             if "tolerance" in solv_params or "clash_cutoff" in solv_params:
@@ -744,23 +1251,19 @@ class CommandControl:
                     "Explicit solvent tolerance/clash_cutoff are only valid "
                     "with clash_method=distance."
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if "vdw_scale" in solv_params and solv_params["vdw_scale"] <= 0:
                 msg = "Explicit solvent vdw_scale must be > 0."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if (
                 "vdw_fallback_radius" in solv_params
                 and solv_params["vdw_fallback_radius"] <= 0
             ):
                 msg = "Explicit solvent vdw_fallback_radius must be > 0."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
         elif "tolerance" in solv_params and solv_params["tolerance"] <= 0:
             msg = "Explicit solvent tolerance must be > 0."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if solv_params["clash_method"] == "distance" and (
             "vdw_scale" in solv_params or "vdw_fallback_radius" in solv_params
@@ -769,8 +1272,7 @@ class CommandControl:
                 "Explicit solvent vdw_scale/vdw_fallback_radius are only valid "
                 "with clash_method=vdw."
             )
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if (
             solv_params["clash_method"] == "distance"
@@ -778,29 +1280,34 @@ class CommandControl:
             and solv_params["clash_cutoff"] <= 0
         ):
             msg = "Explicit solvent clash_cutoff must be > 0."
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
         if solv_params.get("write_shell", False):
             if "shell_cutoff" not in solv_params:
                 msg = "Explicit solvent write_shell=true requires shell_cutoff."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
             if solv_params["shell_cutoff"] <= 0:
                 msg = "Explicit solvent shell_cutoff must be > 0."
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
     @classmethod
-    def _validate(cls, params: Dict[str, Any], task: str, output_path: Optional[str]) -> None:
+    def _validate(
+        cls, params: Dict[str, Any], task: str, output_path: Optional[str]
+    ) -> None:
         model = params.get("model")
         # Calculator names and class-declared model_options are registry-owned:
         # SetCalculator imports builtins, honors module= / MAPLE_CALCULATOR_PLUGINS,
         # and validates class OPTION_KEYS before construction.
         cls._validate_unknown_params(params, task, output_path)
         cls._validate_solvation(params, task, output_path)
+        if params.get("solv", {}).get("implicit") is None:
+            cls._validate_charge(params, required=False, output_path=output_path)
 
-        if "gpuid" in params and params["gpuid"] is not None and not isinstance(params["gpuid"], int):
+        if (
+            "gpuid" in params
+            and params["gpuid"] is not None
+            and not isinstance(params["gpuid"], int)
+        ):
             cls._log_error(output_path, "GPU ID must be an integer.")
             raise ValueError("GPU ID must be an integer.")
 
@@ -818,46 +1325,87 @@ class CommandControl:
                 cls._log_error(output_path, "SP verbose must be 0 or 1.")
                 raise ValueError("SP verbose must be 0 or 1.")
 
+        if task == "freq":
+            ilowfreq = params.get("ilowfreq")
+            if type(ilowfreq) is not int or ilowfreq not in {0, 1, 2, 3}:
+                msg = "FREQ ilowfreq must be one of 0, 1, 2, or 3."
+                cls._reject(output_path, msg)
+            verbosity = params.get("verbosity")
+            if type(verbosity) is not int or verbosity < 0:
+                msg = "FREQ verbosity must be a non-negative integer."
+                cls._reject(output_path, msg)
+
         if "method" in params:
             if task == "md":
-                cls._log_error(output_path, "'method' is not valid for MD tasks; use 'ensemble=' instead.")
-                raise ValueError("'method' is not valid for MD tasks. Use 'ensemble=' to choose nve/nvt/npt.")
+                cls._log_error(
+                    output_path,
+                    "'method' is not valid for MD tasks; use 'ensemble=' instead.",
+                )
+                raise ValueError(
+                    "'method' is not valid for MD tasks. Use 'ensemble=' to choose nve/nvt/npt."
+                )
 
             allowed = cls.IMPLEMENTATION_MAP.get(task, set())
             if allowed and params["method"] not in allowed:
-                cls._log_error(output_path, f"Method '{params['method']}' not implemented for task '{task}'.")
-                raise ValueError(f"Method '{params['method']}' not implemented for task '{task}'.")
+                cls._log_error(
+                    output_path,
+                    f"Method '{params['method']}' not implemented for task '{task}'.",
+                )
+                raise ValueError(
+                    f"Method '{params['method']}' not implemented for task '{task}'."
+                )
 
         if task == "ts" and "refine" in params:
             method = params.get("method")
-            allowed_refines = cls.TS_REFINE_MAP.get(method)
+            allowed_refines = (
+                cls.TS_REFINE_MAP.get(method) if isinstance(method, str) else None
+            )
             if allowed_refines is None:
-                cls._log_error(output_path, f"'refine' is not valid for TS method '{method}'.")
+                cls._log_error(
+                    output_path, f"'refine' is not valid for TS method '{method}'."
+                )
                 raise ValueError(f"'refine' is not valid for TS method '{method}'.")
             if params["refine"] not in allowed_refines:
-                cls._log_error(output_path, f"Refine '{params['refine']}' not implemented for TS method '{method}'.")
-                raise ValueError(f"Refine '{params['refine']}' not implemented for TS method '{method}'.")
+                cls._log_error(
+                    output_path,
+                    f"Refine '{params['refine']}' not implemented for TS method '{method}'.",
+                )
+                raise ValueError(
+                    f"Refine '{params['refine']}' not implemented for TS method '{method}'."
+                )
 
         if task == "md":
             ensemble = params.get("ensemble", "nve")
             allowed = cls.IMPLEMENTATION_MAP["md"]
             if ensemble not in allowed:
                 cls._log_error(output_path, f"MD ensemble '{ensemble}' not supported.")
-                raise ValueError(f"MD ensemble '{ensemble}' not supported. Choose from: {sorted(allowed)}")
+                raise ValueError(
+                    f"MD ensemble '{ensemble}' not supported. Choose from: {sorted(allowed)}"
+                )
         elif "ensemble" in params:
-            cls._log_error(output_path, f"'ensemble' is only valid for MD tasks, not '{task}'.")
+            cls._log_error(
+                output_path, f"'ensemble' is only valid for MD tasks, not '{task}'."
+            )
             raise ValueError(f"'ensemble' is only valid for MD tasks, not '{task}'.")
 
         if "pbc" in params:
             pbc_val = params["pbc"]
             if not isinstance(pbc_val, list) or len(pbc_val) != 6:
-                cls._log_error(output_path, "PBC must be a list of 6 values [a, b, c, alpha, beta, gamma].")
+                cls._log_error(
+                    output_path,
+                    "PBC must be a list of 6 values [a, b, c, alpha, beta, gamma].",
+                )
                 raise ValueError("PBC must be a list of 6 values.")
             if any(pbc_val[i] <= 0 for i in range(3)):
-                cls._log_error(output_path, "PBC lattice parameters (a, b, c) must be positive.")
+                cls._log_error(
+                    output_path, "PBC lattice parameters (a, b, c) must be positive."
+                )
                 raise ValueError("PBC lattice parameters must be positive.")
             if any(pbc_val[i] <= 0 or pbc_val[i] >= 180 for i in range(3, 6)):
-                cls._log_error(output_path, "PBC angles (alpha, beta, gamma) must be in range (0, 180).")
+                cls._log_error(
+                    output_path,
+                    "PBC angles (alpha, beta, gamma) must be in range (0, 180).",
+                )
                 raise ValueError("PBC angles must be in range (0, 180).")
 
         model_options = params.get("model_options", {})
@@ -865,23 +1413,23 @@ class CommandControl:
             task_opt = model_options.get("task")
             if task_opt is not None and task_opt not in cls.SUPPORTED_UMA_TASKS:
                 msg = f"Unsupported UMA task: '{task_opt}'. Supported: {sorted(cls.SUPPORTED_UMA_TASKS)}"
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
             size_opt = model_options.get("size")
             if size_opt is not None and size_opt not in cls.SUPPORTED_UMA_SIZES:
                 msg = f"Unsupported UMA size: '{size_opt}'. Supported: {sorted(cls.SUPPORTED_UMA_SIZES)}"
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
             inference_opt = model_options.get("inference")
-            if inference_opt is not None and inference_opt not in cls.SUPPORTED_UMA_INFERENCE:
+            if (
+                inference_opt is not None
+                and inference_opt not in cls.SUPPORTED_UMA_INFERENCE
+            ):
                 msg = (
                     f"Unsupported UMA inference mode: '{inference_opt}'. "
                     f"Supported: {sorted(cls.SUPPORTED_UMA_INFERENCE)}"
                 )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
+                cls._reject(output_path, msg)
 
             if size_opt is None:
                 # Make the actual checkpoint visible in summary() / .out.
@@ -898,8 +1446,7 @@ class CommandControl:
                 f"Unsupported Hessian mode: '{hessian_mode}'. "
                 f"Supported: {sorted(cls.SUPPORTED_HESSIAN_MODES)}"
             )
-            cls._log_error(output_path, msg)
-            raise ValueError(msg)
+            cls._reject(output_path, msg)
 
     @staticmethod
     def _log_info(output_path: Optional[str], lines: List[str]) -> None:

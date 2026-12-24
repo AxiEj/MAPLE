@@ -1,0 +1,531 @@
+{
+  "aimnet2025_runtime_profiles": {
+    "cpu": {
+      "atomic_shift_dtype": "float64",
+      "checkpoint_sha256": "043ed5418a104e31f79462f8e5ebeca64a2d24422174f5d29f894d32271981b5",
+      "d4": false,
+      "device": "cpu",
+      "effective_ad_class": "N32",
+      "effective_nn_dtype": "float32",
+      "energy_accumulation_dtype": "float64",
+      "external_runtime": {
+        "packages": {
+          "aimnet": "0.2.0",
+          "nvalchemi-toolkit-ops": "0.3.1",
+          "torch": "2.12.0+cu130",
+          "warp-lang": "1.13.0"
+        },
+        "source_sha256": {
+          "__init__.py": "bb18b97049cb5f783f0bb9d49f11b050b845fb0c8d214c1c6142260d8867a0a0",
+          "calculators/__init__.py": "19ec2247ae975e571c87eaf0a830b63701c9724d5cb2be1897eeb903efe17cb0",
+          "calculators/aimnet2ase.py": "8a5731fe9c2e803c3a99c48eb96f2f66c71e8680cad6dff4977a7316d5fbc9cf",
+          "calculators/aimnet2pysis.py": "3c2abcf101efe07d10bf7227aa5af3cea373fe0595c7c2d214be292916633cc0",
+          "calculators/aimnet2torchsim.py": "76fdbe3e74f4a94cddfaf9b7e5fa5b3bdb0097d98c66a336e878f0952ff3cb0e",
+          "calculators/calculator.py": "4f50f2f22cbb1698a00a2328a9d8cb0a430b8a8c672ca88aeed195e924f38841",
+          "calculators/hf_hub.py": "7858467c6a9fa172b2c2dd22ca5141459d906cb4c309d7c19dc0a6f045d7e185",
+          "calculators/model_registry.py": "9e2f61fcfff3024b7cc20e561061666fd6ffeabbacaa6033b30ad745f83d05d8",
+          "calculators/model_registry.yaml": "f0e9d4073793a0ce4793851abb266ef514b9f0e75befc34dadda7ae49115f9ce",
+          "cli.py": "b9cb840ab864ff68e5914efdd5a9d1474ddcdfb7844913b7704319f637fade15",
+          "config.py": "0232457935c9e08aae689d778de70a872b5ecf409b1d138ace5c3271f63b9360",
+          "constants.py": "4fa79bfc21b9764c6e520db65dff16885d22181f892e82cdcc7abd47c491ceb4",
+          "data/__init__.py": "ac3f385b6a9ace35d46dd71806e1e4326629e387c6445312dea9efd4e28fb10b",
+          "data/sgdataset.py": "815099044279ce74ed4b2a9f06c38e17304d7173a827f93ea55bf35ad4fe9262",
+          "dftd3_data.pt": "83d1d0ff69de90cb3ded49c80c8151786106f2aea7eb3425abe625e4b1909ce2",
+          "interfaces/__init__.py": "5400c5c456daa2ceb58ad0c9799a923e859357fb18ad0cabad603a63d2defd11",
+          "kernels/__init__.py": "7d692e675f0fde3bfea8d1815ea4fee2dceb41e6e6d3e993cb742e2843ef39be",
+          "kernels/conv_sv_2d_sp_wp.py": "b67d5a342f602f91514785c13be20a00ab9c5840f2995729d518e5668a069e12",
+          "models/__init__.py": "fdc6de2603dfdf9c505bb9e26f5ce7d15784be04f12b8997464c18178ef6b5db",
+          "models/aimnet2.py": "a6fcfb549ab3906165f1721a2de1332078f63c5d17dd276fe6d67887e1a9658f",
+          "models/aimnet2.yaml": "566234b9bed46e2266f37df3c02b422acac121a5d92a326c097c57c6eb7074b2",
+          "models/aimnet2_dftd3_wb97m.yaml": "1a4f3af7fd914085f3947c1135b7ec6a2e2ef703d7de803220d2b523bd5e0452",
+          "models/aimnet2_rxn.yaml": "22325abf01cb8c47399dd8764c99666f1d51657cf870eda3e70f3b8fe77a27ba",
+          "models/base.py": "f22ed8577cff74cc63e7b51897e231565733732f61f8377db9bf616b8d73bf37",
+          "models/convert.py": "bf14b6b087ccfb033604e8255ed886d64d12e5ac864fc098ee747a776cb9c605",
+          "models/utils.py": "4670c83ab1c37459526c60b9da0298252a76d2a79feffb571e1d99987c221d0f",
+          "modules/__init__.py": "23ef617aa45d9d77b2a4c523cde43a6381004ccffd9f8345c820ba3a6e87d95c",
+          "modules/aev.py": "c283deaa5a4cb3f9faccec6b04c457848ab421a07629e639c3b89391458efdd7",
+          "modules/core.py": "e95b05a9add7534c3b785ea1743af3f5e269cb20afa228ff5f55d929a5aa239a",
+          "modules/lr.py": "fe31354eede1dc4d8042ff5f0faab8d1b719b03a347e2227e2c7cdd912ac076f",
+          "nbops.py": "4a6f78489e719aa8cac37d6b7ac09dfdcda6368aa8aec4984f88c299f51c7c50",
+          "ops.py": "5e06d7cb2fe7e231ec336282b505bdf1236f082c55389c2ace5f2abc5165ecda",
+          "train/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "train/calc_sae.py": "87ecbc8d0554e8eed19b0f312565f70c73a916fd60b63170b59cd9c943a1cfd8",
+          "train/default_train.yaml": "1401b77f7a450b6764154b953bf5c4fd407aac5afe4771a400275d9fb147ff9f",
+          "train/export_model.py": "0c660911d2d7c4cdde3d68eb510abcd8fdd1d8c9b175dcf2414747758942d5c3",
+          "train/loss.py": "1d249a819bcefe346fa2e2305f46472e238c7fdb8b817deb4a6b6b64c09c28e0",
+          "train/metrics.py": "80260814082c39f986bf631cd86b5f39c22ad932d4eaae5cbd03d62ee8947523",
+          "train/train.py": "5420bc9a3db2d3dc5fb023982be6fd615f914b35b377e541f708a839508e60c9",
+          "train/utils.py": "9a8f31c31940864ad835cecdc766d080b807bab3a9c34509a678551c74609b7d"
+        }
+      },
+      "model": "aimnet2025",
+      "native_configuration": {
+        "compiled": false,
+        "coulomb": {
+          "envelope": "exp",
+          "factor": 7.199822675975274,
+          "key_in": "charges",
+          "key_out": "energy",
+          "method": "simple",
+          "rc": 4.599999904632568,
+          "subtract_sr": false
+        },
+        "coulomb_cutoff": "inf",
+        "coulomb_method": "simple",
+        "cutoff": 5.0,
+        "cutoff_lr": "inf",
+        "d3": {
+          "a1": 0.37,
+          "a2": 4.1,
+          "key_out": "energy",
+          "s6": 1.0,
+          "s8": 1.5,
+          "smoothing_off": 15.0,
+          "smoothing_on": 12.0
+        },
+        "d3_cutoff": 15.0,
+        "device": "cpu",
+        "embedded_sr": {
+          "envelope": "exp",
+          "factor": 7.199822675975274,
+          "key_in": "charges",
+          "key_out": "energy",
+          "rc": 4.599999904632568
+        },
+        "engine": "official aimnet public scalar; forces=False,hessian=False; requires_grad leaf",
+        "input_dtypes": {
+          "charge": "torch.float32",
+          "coord": "torch.float32",
+          "numbers": "torch.int32"
+        },
+        "lr": true,
+        "metadata": {
+          "coulomb_mode": "sr_embedded",
+          "coulomb_sr_envelope": "exp",
+          "coulomb_sr_rc": 4.599999904632568,
+          "cutoff": 5.0,
+          "d3_params": {
+            "a1": 0.37,
+            "a2": 4.1,
+            "s6": 1.0,
+            "s8": 1.5
+          },
+          "family": null,
+          "format_version": 2,
+          "has_embedded_d3ts": false,
+          "has_embedded_lr": true,
+          "implemented_species": [
+            1,
+            5,
+            6,
+            7,
+            8,
+            9,
+            14,
+            15,
+            16,
+            17,
+            33,
+            34,
+            35,
+            53
+          ],
+          "needs_coulomb": true,
+          "needs_dispersion": true,
+          "supports_charged_systems": null
+        },
+        "model_flags": {
+          "": {
+            "d2features": true,
+            "num_charge_channels": 1
+          },
+          "aev": {
+            "dmat_fill": 5.0
+          },
+          "afv": {},
+          "conv_a": {
+            "d2features": true,
+            "do_vector": true
+          },
+          "conv_q": {
+            "d2features": false,
+            "do_vector": true
+          },
+          "mlps": {},
+          "mlps.0": {},
+          "mlps.0.0": {},
+          "mlps.0.1": {
+            "approximate": "none"
+          },
+          "mlps.0.2": {},
+          "mlps.0.4": {},
+          "mlps.1": {},
+          "mlps.1.0": {},
+          "mlps.1.1": {
+            "approximate": "none"
+          },
+          "mlps.1.2": {},
+          "mlps.1.4": {},
+          "mlps.2": {},
+          "mlps.2.0": {},
+          "mlps.2.1": {
+            "approximate": "none"
+          },
+          "mlps.2.2": {},
+          "mlps.2.4": {},
+          "mlps.2.6": {},
+          "outputs": {},
+          "outputs.atomic_shift": {
+            "key_in": "energy",
+            "key_out": "energy",
+            "reduce_sum": false
+          },
+          "outputs.atomic_shift.shifts": {},
+          "outputs.atomic_sum": {
+            "key_in": "energy",
+            "key_out": "energy"
+          },
+          "outputs.energy_mlp": {
+            "key_in": "aim",
+            "key_out": "energy"
+          },
+          "outputs.energy_mlp.mlp": {},
+          "outputs.energy_mlp.mlp.0": {},
+          "outputs.energy_mlp.mlp.1": {
+            "approximate": "none"
+          },
+          "outputs.energy_mlp.mlp.2": {},
+          "outputs.energy_mlp.mlp.4": {},
+          "outputs.srcoulomb": {
+            "key_in": "charges",
+            "key_out": "energy"
+          }
+        },
+        "model_input_dtypes": [
+          "torch.float32",
+          "torch.int64",
+          "torch.float32"
+        ],
+        "nb_threshold": 120,
+        "neighbor_cutoffs": {
+          "_nblist": 5.0,
+          "_nblist_coulomb": null,
+          "_nblist_dftd3": null,
+          "_nblist_lr": 1000000.0
+        },
+        "train": false
+      },
+      "neighbor_capacity_policy": "complete-single-molecule-upper-bound-v1",
+      "neighbor_graph_scheme": "row-multiset-with-padding-v1",
+      "precision_execution_policy": "model-scoped-ieee-no-tf32-v1",
+      "profile_id": "aimnet2025-native-f32-analytic-d3-v1",
+      "registry_key": "aimnet2-b973c-2025-d3_0",
+      "source_energy_unit": "eV",
+      "state_sha256": "b6e471d65b6c53f58dddfd63becf45fb7bf6377276da745a536079d9a1ae9c47"
+    },
+    "cuda": {
+      "atomic_shift_dtype": "float64",
+      "checkpoint_sha256": "043ed5418a104e31f79462f8e5ebeca64a2d24422174f5d29f894d32271981b5",
+      "d4": false,
+      "device": "cuda:0",
+      "effective_ad_class": "N32",
+      "effective_nn_dtype": "float32",
+      "energy_accumulation_dtype": "float64",
+      "external_runtime": {
+        "packages": {
+          "aimnet": "0.2.0",
+          "nvalchemi-toolkit-ops": "0.3.1",
+          "torch": "2.12.0+cu130",
+          "warp-lang": "1.13.0"
+        },
+        "source_sha256": {
+          "__init__.py": "bb18b97049cb5f783f0bb9d49f11b050b845fb0c8d214c1c6142260d8867a0a0",
+          "calculators/__init__.py": "19ec2247ae975e571c87eaf0a830b63701c9724d5cb2be1897eeb903efe17cb0",
+          "calculators/aimnet2ase.py": "8a5731fe9c2e803c3a99c48eb96f2f66c71e8680cad6dff4977a7316d5fbc9cf",
+          "calculators/aimnet2pysis.py": "3c2abcf101efe07d10bf7227aa5af3cea373fe0595c7c2d214be292916633cc0",
+          "calculators/aimnet2torchsim.py": "76fdbe3e74f4a94cddfaf9b7e5fa5b3bdb0097d98c66a336e878f0952ff3cb0e",
+          "calculators/calculator.py": "4f50f2f22cbb1698a00a2328a9d8cb0a430b8a8c672ca88aeed195e924f38841",
+          "calculators/hf_hub.py": "7858467c6a9fa172b2c2dd22ca5141459d906cb4c309d7c19dc0a6f045d7e185",
+          "calculators/model_registry.py": "9e2f61fcfff3024b7cc20e561061666fd6ffeabbacaa6033b30ad745f83d05d8",
+          "calculators/model_registry.yaml": "f0e9d4073793a0ce4793851abb266ef514b9f0e75befc34dadda7ae49115f9ce",
+          "cli.py": "b9cb840ab864ff68e5914efdd5a9d1474ddcdfb7844913b7704319f637fade15",
+          "config.py": "0232457935c9e08aae689d778de70a872b5ecf409b1d138ace5c3271f63b9360",
+          "constants.py": "4fa79bfc21b9764c6e520db65dff16885d22181f892e82cdcc7abd47c491ceb4",
+          "data/__init__.py": "ac3f385b6a9ace35d46dd71806e1e4326629e387c6445312dea9efd4e28fb10b",
+          "data/sgdataset.py": "815099044279ce74ed4b2a9f06c38e17304d7173a827f93ea55bf35ad4fe9262",
+          "dftd3_data.pt": "83d1d0ff69de90cb3ded49c80c8151786106f2aea7eb3425abe625e4b1909ce2",
+          "interfaces/__init__.py": "5400c5c456daa2ceb58ad0c9799a923e859357fb18ad0cabad603a63d2defd11",
+          "kernels/__init__.py": "7d692e675f0fde3bfea8d1815ea4fee2dceb41e6e6d3e993cb742e2843ef39be",
+          "kernels/conv_sv_2d_sp_wp.py": "b67d5a342f602f91514785c13be20a00ab9c5840f2995729d518e5668a069e12",
+          "models/__init__.py": "fdc6de2603dfdf9c505bb9e26f5ce7d15784be04f12b8997464c18178ef6b5db",
+          "models/aimnet2.py": "a6fcfb549ab3906165f1721a2de1332078f63c5d17dd276fe6d67887e1a9658f",
+          "models/aimnet2.yaml": "566234b9bed46e2266f37df3c02b422acac121a5d92a326c097c57c6eb7074b2",
+          "models/aimnet2_dftd3_wb97m.yaml": "1a4f3af7fd914085f3947c1135b7ec6a2e2ef703d7de803220d2b523bd5e0452",
+          "models/aimnet2_rxn.yaml": "22325abf01cb8c47399dd8764c99666f1d51657cf870eda3e70f3b8fe77a27ba",
+          "models/base.py": "f22ed8577cff74cc63e7b51897e231565733732f61f8377db9bf616b8d73bf37",
+          "models/convert.py": "bf14b6b087ccfb033604e8255ed886d64d12e5ac864fc098ee747a776cb9c605",
+          "models/utils.py": "4670c83ab1c37459526c60b9da0298252a76d2a79feffb571e1d99987c221d0f",
+          "modules/__init__.py": "23ef617aa45d9d77b2a4c523cde43a6381004ccffd9f8345c820ba3a6e87d95c",
+          "modules/aev.py": "c283deaa5a4cb3f9faccec6b04c457848ab421a07629e639c3b89391458efdd7",
+          "modules/core.py": "e95b05a9add7534c3b785ea1743af3f5e269cb20afa228ff5f55d929a5aa239a",
+          "modules/lr.py": "fe31354eede1dc4d8042ff5f0faab8d1b719b03a347e2227e2c7cdd912ac076f",
+          "nbops.py": "4a6f78489e719aa8cac37d6b7ac09dfdcda6368aa8aec4984f88c299f51c7c50",
+          "ops.py": "5e06d7cb2fe7e231ec336282b505bdf1236f082c55389c2ace5f2abc5165ecda",
+          "train/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "train/calc_sae.py": "87ecbc8d0554e8eed19b0f312565f70c73a916fd60b63170b59cd9c943a1cfd8",
+          "train/default_train.yaml": "1401b77f7a450b6764154b953bf5c4fd407aac5afe4771a400275d9fb147ff9f",
+          "train/export_model.py": "0c660911d2d7c4cdde3d68eb510abcd8fdd1d8c9b175dcf2414747758942d5c3",
+          "train/loss.py": "1d249a819bcefe346fa2e2305f46472e238c7fdb8b817deb4a6b6b64c09c28e0",
+          "train/metrics.py": "80260814082c39f986bf631cd86b5f39c22ad932d4eaae5cbd03d62ee8947523",
+          "train/train.py": "5420bc9a3db2d3dc5fb023982be6fd615f914b35b377e541f708a839508e60c9",
+          "train/utils.py": "9a8f31c31940864ad835cecdc766d080b807bab3a9c34509a678551c74609b7d"
+        }
+      },
+      "model": "aimnet2025",
+      "native_configuration": {
+        "compiled": false,
+        "coulomb": {
+          "envelope": "exp",
+          "factor": 7.199822675975274,
+          "key_in": "charges",
+          "key_out": "energy",
+          "method": "simple",
+          "rc": 4.599999904632568,
+          "subtract_sr": false
+        },
+        "coulomb_cutoff": "inf",
+        "coulomb_method": "simple",
+        "cutoff": 5.0,
+        "cutoff_lr": "inf",
+        "d3": {
+          "a1": 0.37,
+          "a2": 4.1,
+          "key_out": "energy",
+          "s6": 1.0,
+          "s8": 1.5,
+          "smoothing_off": 15.0,
+          "smoothing_on": 12.0
+        },
+        "d3_cutoff": 15.0,
+        "device": "cuda:0",
+        "embedded_sr": {
+          "envelope": "exp",
+          "factor": 7.199822675975274,
+          "key_in": "charges",
+          "key_out": "energy",
+          "rc": 4.599999904632568
+        },
+        "engine": "official aimnet public scalar; forces=False,hessian=False; requires_grad leaf",
+        "input_dtypes": {
+          "charge": "torch.float32",
+          "coord": "torch.float32",
+          "numbers": "torch.int32"
+        },
+        "lr": true,
+        "metadata": {
+          "coulomb_mode": "sr_embedded",
+          "coulomb_sr_envelope": "exp",
+          "coulomb_sr_rc": 4.599999904632568,
+          "cutoff": 5.0,
+          "d3_params": {
+            "a1": 0.37,
+            "a2": 4.1,
+            "s6": 1.0,
+            "s8": 1.5
+          },
+          "family": null,
+          "format_version": 2,
+          "has_embedded_d3ts": false,
+          "has_embedded_lr": true,
+          "implemented_species": [
+            1,
+            5,
+            6,
+            7,
+            8,
+            9,
+            14,
+            15,
+            16,
+            17,
+            33,
+            34,
+            35,
+            53
+          ],
+          "needs_coulomb": true,
+          "needs_dispersion": true,
+          "supports_charged_systems": null
+        },
+        "model_flags": {
+          "": {
+            "d2features": true,
+            "num_charge_channels": 1
+          },
+          "aev": {
+            "dmat_fill": 5.0
+          },
+          "afv": {},
+          "conv_a": {
+            "d2features": true,
+            "do_vector": true
+          },
+          "conv_q": {
+            "d2features": false,
+            "do_vector": true
+          },
+          "mlps": {},
+          "mlps.0": {},
+          "mlps.0.0": {},
+          "mlps.0.1": {
+            "approximate": "none"
+          },
+          "mlps.0.2": {},
+          "mlps.0.4": {},
+          "mlps.1": {},
+          "mlps.1.0": {},
+          "mlps.1.1": {
+            "approximate": "none"
+          },
+          "mlps.1.2": {},
+          "mlps.1.4": {},
+          "mlps.2": {},
+          "mlps.2.0": {},
+          "mlps.2.1": {
+            "approximate": "none"
+          },
+          "mlps.2.2": {},
+          "mlps.2.4": {},
+          "mlps.2.6": {},
+          "outputs": {},
+          "outputs.atomic_shift": {
+            "key_in": "energy",
+            "key_out": "energy",
+            "reduce_sum": false
+          },
+          "outputs.atomic_shift.shifts": {},
+          "outputs.atomic_sum": {
+            "key_in": "energy",
+            "key_out": "energy"
+          },
+          "outputs.energy_mlp": {
+            "key_in": "aim",
+            "key_out": "energy"
+          },
+          "outputs.energy_mlp.mlp": {},
+          "outputs.energy_mlp.mlp.0": {},
+          "outputs.energy_mlp.mlp.1": {
+            "approximate": "none"
+          },
+          "outputs.energy_mlp.mlp.2": {},
+          "outputs.energy_mlp.mlp.4": {},
+          "outputs.srcoulomb": {
+            "key_in": "charges",
+            "key_out": "energy"
+          }
+        },
+        "model_input_dtypes": [
+          "torch.float32",
+          "torch.int64",
+          "torch.float32"
+        ],
+        "nb_threshold": 120,
+        "neighbor_cutoffs": {
+          "_nblist": 5.0,
+          "_nblist_coulomb": null,
+          "_nblist_dftd3": null,
+          "_nblist_lr": 1000000.0
+        },
+        "train": false
+      },
+      "neighbor_capacity_policy": "complete-single-molecule-upper-bound-v1",
+      "neighbor_graph_scheme": "row-multiset-with-padding-v1",
+      "precision_execution_policy": "model-scoped-ieee-no-tf32-v1",
+      "profile_id": "aimnet2025-native-f32-analytic-d3-v1",
+      "registry_key": "aimnet2-b973c-2025-d3_0",
+      "source_energy_unit": "eV",
+      "state_sha256": "b6e471d65b6c53f58dddfd63becf45fb7bf6377276da745a536079d9a1ae9c47"
+    }
+  },
+  "artifact_type": "maple-independent-obc2-analytic-certificate",
+  "candidate_git_sha": "a90fe113409504347fc9e10b0eaaaa0151d8fb4d",
+  "content_sha256": "fa9be02def2695c979c12fd9595ed211eff3d91e23edb2a6a84ddb783536ce10",
+  "full_report_content_sha256": "90ec9b3712bdb02891b401e9d31ea9bfc731c0e719d90aabf02ee9bdf9970f95",
+  "full_report_sha256": "26e62904d2d1f8b9cd68cd18a9f1d5f62b4ed54362c37d71ae9054028308f759",
+  "installed_runtime_source_aggregate_sha256": "e01bbb4efa9bc96617c14ee9aeb6e264f0947a667fe7bcd47bec5222e5edf895",
+  "installed_runtime_source_count": 147,
+  "qualification_gates": {
+    "aimnet2025_composed_hessian": {
+      "expected_count": 48,
+      "passed": true,
+      "passed_count": 48
+    },
+    "aimnet2025_cutoff_guard": {
+      "expected_count": 8,
+      "passed": true,
+      "passed_count": 8
+    },
+    "aimnet2025_direct_hvp": {
+      "expected_count": 144,
+      "passed": true,
+      "passed_count": 144
+    },
+    "aimnet2025_native_gas_identity": {
+      "expected_count": 24,
+      "passed": true,
+      "passed_count": 24
+    },
+    "analytic_hessian_16_fd": {
+      "expected_count": 16,
+      "passed": true,
+      "passed_count": 16,
+      "steps_angstrom": [
+        0.001,
+        0.0005,
+        0.00025
+      ]
+    },
+    "candidate_exact_cell_public_composition": {
+      "evidence_content_sha256": "51927c6a32ef102c0fc29c84875907cf35fb56bbb4697189ecf16f5c629176b7",
+      "expected_count": 2,
+      "nonpolar": [
+        "ace",
+        "none"
+      ],
+      "passed": true,
+      "passed_count": 2
+    },
+    "direct_hvp_144": {
+      "dense_hessian_forbidden": true,
+      "expected_count": 144,
+      "passed": true,
+      "passed_count": 144
+    },
+    "no_openmm_candidate_runtime": {
+      "expected_count": 1,
+      "passed": true,
+      "passed_count": 1
+    },
+    "portable_oracle_48_energy_force": {
+      "expected_count": 48,
+      "passed": true,
+      "passed_count": 48
+    },
+    "sealed_oracle_1052_energy": {
+      "expected_count": 1052,
+      "passed": true,
+      "passed_count": 1052
+    },
+    "source_unchanged": {
+      "expected_count": 1,
+      "passed": true,
+      "passed_count": 1
+    }
+  },
+  "qualification_source_aggregate_sha256": "7d0efe33237419817b164e3069f0f2be40703406f230e27b717a154bb3af2afc",
+  "qualification_source_count": 988,
+  "qualified_cell_count": 6,
+  "qualified_cells_sha256": "b82d7a9d4c865ffd2db6cf589f50c1a90f07f1a1b3c738a3d7b98c722702e454",
+  "schema_version": 3,
+  "status": "qualified"
+}

@@ -81,39 +81,6 @@ def clip_step_by_atom_norm(step_cart: np.ndarray, max_step: float) -> np.ndarray
     return clipped
 
 
-def angle_local_components(
-    positions: np.ndarray,
-    forces: np.ndarray,
-    angle: Sequence[int],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    coords = np.asarray(positions, dtype=float)
-    vecs = np.asarray(forces, dtype=float)
-    i, j, k = _ensure_tuple(angle, 3)
-    frame_i = _axis_frame(coords[i] - coords[j])
-    frame_k = _axis_frame(coords[k] - coords[j])
-    return frame_i @ vecs[i], vecs[j].copy(), frame_k @ vecs[k]
-
-
-def torsion_local_components(
-    positions: np.ndarray,
-    forces: np.ndarray,
-    torsion: Sequence[int],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    coords = np.asarray(positions, dtype=float)
-    vecs = np.asarray(forces, dtype=float)
-    a, b, c, d = _ensure_tuple(torsion, 4)
-    base_frame, rel_local = _torsion_base_frame(coords, (a, b, c, d))
-    force_local = vecs @ base_frame.T
-    rot_a = _rotation_x_to_xy(rel_local[a])
-    rot_d = _rotation_x_to_xy(rel_local[d])
-    return (
-        rot_a @ force_local[a],
-        force_local[b].copy(),
-        force_local[c].copy(),
-        rot_d @ force_local[d],
-    )
-
-
 def project_forces(
     positions: np.ndarray,
     forces: np.ndarray,
@@ -744,7 +711,49 @@ class LBFGSParams:
     torsion_constraints: tuple[tuple[int, int, int, int], ...] | list[tuple[int, int, int, int]] = ()
 
 
-class LBFGS(JobABC):
+class _ProjectedOptBase(JobABC):
+    """Shared convergence check, iteration formatting, and synchronous driver for Scan optimizers."""
+
+    _QUIET_SKIP_ITER_MSG = False
+
+    def _build_iter_message(self, iteration: int, energy: float, step_cart: np.ndarray, forces: np.ndarray) -> list[str]:
+        atoms = self.atoms
+        atoms.max_dp = np.abs(step_cart).max()
+        atoms.rms_dp = np.sqrt((step_cart ** 2).sum() / step_cart.size)
+        atoms.max_f = np.abs(forces).max()
+        atoms.rms_f = np.sqrt((forces ** 2).sum() / step_cart.size)
+        if self._QUIET_SKIP_ITER_MSG and self.params.verbose != 1:
+            return []
+        info = ["\n" + "-" * 70 + "\n", f"{f'Iteration: {iteration}'.center(70)}\n\n"] if self.params.verbose == 1 else []
+        info.append(f'\n{"Coordinates".center(70)}\n')
+        info.append("-" * 70 + "\n")
+        for atom_index, atom in enumerate(atoms):
+            x, y, z = atom.position
+            info.append(f"{atom_index:<4} {atom.symbol:<2} {x:>20.4f} {y:>20.4f} {z:>20.4f}\n")
+        info.append(f"\n\nEnergy:                {energy:>12.6f} Convergence criteria  Is converged \n")
+        for label, val, th in (
+            ("Maximum Force:", atoms.max_f, atoms.f_max_th),
+            ("RMS Force:", atoms.rms_f, atoms.f_rms_th),
+            ("Maximum Displacement:", atoms.max_dp, atoms.dp_max_th),
+            ("RMS Displacement:", atoms.rms_dp, atoms.dp_rms_th),
+        ):
+            info.append(f"{label:<23}{val:>12.6f} {th:>12.6f}  {'Yes' if val <= th else 'No'}\n")
+        return info
+
+    def _check_convergence(self) -> bool:
+        atoms = self.atoms
+        return (
+            atoms.max_f <= atoms.f_max_th
+            and atoms.rms_f <= atoms.f_rms_th
+            and atoms.max_dp <= atoms.dp_max_th
+            and atoms.rms_dp <= atoms.dp_rms_th
+        )
+
+    def run(self) -> Atoms:
+        return _run_steps(self._iterate())[0]
+
+
+class LBFGS(_ProjectedOptBase):
     """
     L-BFGS optimizer for parmfit experiments.
 
@@ -752,6 +761,8 @@ class LBFGS(JobABC):
     constrained motion by projecting both the current force field and the
     proposed search direction into the allowed subspace.
     """
+
+    _QUIET_SKIP_ITER_MSG = True
 
     def __init__(
         self,
@@ -838,55 +849,6 @@ class LBFGS(JobABC):
         if not (self.params.use_projection and self.constraints.has_any):
             return np.asarray(direction, dtype=float)
         return project_forces(positions, np.asarray(direction, dtype=float), self.constraints)
-
-    def _build_iter_message(self, iteration: int, energy: float, step_cart: np.ndarray, forces: np.ndarray) -> list[str]:
-        atoms = self.atoms
-        atoms.max_dp = np.abs(step_cart).max()
-        atoms.rms_dp = np.sqrt((step_cart ** 2).sum() / step_cart.size)
-        atoms.max_f = np.abs(forces).max()
-        atoms.rms_f = np.sqrt((forces ** 2).sum() / step_cart.size)
-
-        if self.params.verbose != 1:
-            return []
-
-        title = f"Iteration: {iteration}"
-        info = ["\n" + "-" * 70 + "\n", f"{title.center(70)}\n\n"]
-        info.append(f'\n{"Coordinates".center(70)}\n')
-        info.append("-" * 70 + "\n")
-        for atom_index, atom in enumerate(atoms):
-            x, y, z = atom.position
-            info.append(f"{atom_index:<4} {atom.symbol:<2} {x:>20.4f} {y:>20.4f} {z:>20.4f}\n")
-
-        info.append(f"\n\nEnergy:                {energy:>12.6f} Convergence criteria  Is converged \n")
-        info.append(
-            f"Maximum Force:         {atoms.max_f:>12.6f} {atoms.f_max_th:>12.6f}  "
-            f"{'Yes' if atoms.max_f <= atoms.f_max_th else 'No'}\n"
-        )
-        info.append(
-            f"RMS Force:             {atoms.rms_f:>12.6f} {atoms.f_rms_th:>12.6f}  "
-            f"{'Yes' if atoms.rms_f <= atoms.f_rms_th else 'No'}\n"
-        )
-        info.append(
-            f"Maximum Displacement:  {atoms.max_dp:>12.6f} {atoms.dp_max_th:>12.6f}  "
-            f"{'Yes' if atoms.max_dp <= atoms.dp_max_th else 'No'}\n"
-        )
-        info.append(
-            f"RMS Displacement:      {atoms.rms_dp:>12.6f} {atoms.dp_rms_th:>12.6f}  "
-            f"{'Yes' if atoms.rms_dp <= atoms.dp_rms_th else 'No'}\n"
-        )
-        return info
-
-    def _check_convergence(self) -> bool:
-        atoms = self.atoms
-        return (
-            atoms.max_f <= atoms.f_max_th
-            and atoms.rms_f <= atoms.f_rms_th
-            and atoms.max_dp <= atoms.dp_max_th
-            and atoms.rms_dp <= atoms.dp_rms_th
-        )
-
-    def run(self) -> Atoms:
-        return _run_steps(self._iterate())[0]
 
     def _iterate(self, *, batch=False):
         """Yield E/F requests while retaining the original numerical loop."""
@@ -1029,7 +991,7 @@ class CGWSParams:
     torsion_constraints: tuple[tuple[int, int, int, int], ...] | list[tuple[int, int, int, int]] = ()
 
 
-class CGWS(JobABC):
+class CGWS(_ProjectedOptBase):
     """Projected conjugate-gradient optimizer with Wolfe line search."""
 
     def __init__(self, atoms: Atoms, output: str, paras: Optional[dict] = None):
@@ -1063,56 +1025,6 @@ class CGWS(JobABC):
             "=" * 70 + "\n\n",
         ]
         log_info(param_info, self.output)
-
-    def _build_iter_message(self, iteration: int, energy: float, step: np.ndarray, forces: np.ndarray) -> list[str]:
-        atoms = self.atoms
-        atoms.max_dp = np.abs(step).max()
-        atoms.rms_dp = np.sqrt((step ** 2).sum() / step.size)
-        atoms.max_f = np.abs(forces).max()
-        atoms.rms_f = np.sqrt((forces ** 2).sum() / step.size)
-
-        if self.params.verbose == 1:
-            title = f"Iteration: {iteration}"
-            info = ["\n" + "-" * 70 + "\n", f"{title.center(70)}\n\n"]
-        else:
-            info = []
-
-        info.append(f'\n{"Coordinates".center(70)}\n')
-        info.append("-" * 70 + "\n")
-        for atom_index, atom in enumerate(atoms):
-            x, y, z = atom.position
-            info.append(f"{atom_index:<4} {atom.symbol:<2} {x:>20.4f} {y:>20.4f} {z:>20.4f}\n")
-
-        info.append(f"\n\nEnergy:                {energy:>12.6f} Convergence criteria  Is converged \n")
-        info.append(
-            f"Maximum Force:         {atoms.max_f:>12.6f} {atoms.f_max_th:>12.6f}  "
-            f"{'Yes' if atoms.max_f <= atoms.f_max_th else 'No'}\n"
-        )
-        info.append(
-            f"RMS Force:             {atoms.rms_f:>12.6f} {atoms.f_rms_th:>12.6f}  "
-            f"{'Yes' if atoms.rms_f <= atoms.f_rms_th else 'No'}\n"
-        )
-        info.append(
-            f"Maximum Displacement:  {atoms.max_dp:>12.6f} {atoms.dp_max_th:>12.6f}  "
-            f"{'Yes' if atoms.max_dp <= atoms.dp_max_th else 'No'}\n"
-        )
-        info.append(
-            f"RMS Displacement:      {atoms.rms_dp:>12.6f} {atoms.dp_rms_th:>12.6f}  "
-            f"{'Yes' if atoms.rms_dp <= atoms.dp_rms_th else 'No'}\n"
-        )
-        return info
-
-    def _check_convergence(self) -> bool:
-        atoms = self.atoms
-        return (
-            atoms.max_f <= atoms.f_max_th
-            and atoms.rms_f <= atoms.f_rms_th
-            and atoms.max_dp <= atoms.dp_max_th
-            and atoms.rms_dp <= atoms.dp_rms_th
-        )
-
-    def run(self) -> Atoms:
-        return _run_steps(self._iterate())[0]
 
     def _iterate(self, *, batch=False):
         """Yield E/F requests while retaining the original numerical loop."""
@@ -1226,7 +1138,7 @@ class CGBSParams:
     torsion_constraints: tuple[tuple[int, int, int, int], ...] | list[tuple[int, int, int, int]] = ()
 
 
-class CGBS(JobABC):
+class CGBS(_ProjectedOptBase):
     """Projected conjugate-gradient optimizer with Armijo backtracking."""
 
     def __init__(self, atoms: Atoms, output: str, paras: Optional[dict] = None):
@@ -1270,53 +1182,6 @@ class CGBS(JobABC):
         if not self.constraints.has_any:
             return direction
         return project_forces(positions, direction, self.constraints)
-
-    def _build_iter_message(self, iteration: int, energy: float, step: np.ndarray, forces: np.ndarray) -> list[str]:
-        atoms = self.atoms
-        atoms.max_dp = np.abs(step).max()
-        atoms.rms_dp = np.sqrt((step ** 2).sum() / step.size)
-        atoms.max_f = np.abs(forces).max()
-        atoms.rms_f = np.sqrt((forces ** 2).sum() / step.size)
-
-        if self.params.verbose == 1:
-            title = f"Iteration: {iteration}"
-            info = ["\n" + "-" * 70 + "\n", f"{title.center(70)}\n\n"]
-        else:
-            info = []
-
-        info.append(f'\n{"Coordinates".center(70)}\n')
-        info.append("-" * 70 + "\n")
-        for atom_index, atom in enumerate(atoms):
-            x, y, z = atom.position
-            info.append(f"{atom_index:<4} {atom.symbol:<2} {x:>20.4f} {y:>20.4f} {z:>20.4f}\n")
-
-        info.append(f"\n\nEnergy:                {energy:>12.6f} Convergence criteria  Is converged \n")
-        info.append(
-            f"Maximum Force:         {atoms.max_f:>12.6f} {atoms.f_max_th:>12.6f}  "
-            f"{'Yes' if atoms.max_f <= atoms.f_max_th else 'No'}\n"
-        )
-        info.append(
-            f"RMS Force:             {atoms.rms_f:>12.6f} {atoms.f_rms_th:>12.6f}  "
-            f"{'Yes' if atoms.rms_f <= atoms.f_rms_th else 'No'}\n"
-        )
-        info.append(
-            f"Maximum Displacement:  {atoms.max_dp:>12.6f} {atoms.dp_max_th:>12.6f}  "
-            f"{'Yes' if atoms.max_dp <= atoms.dp_max_th else 'No'}\n"
-        )
-        info.append(
-            f"RMS Displacement:      {atoms.rms_dp:>12.6f} {atoms.dp_rms_th:>12.6f}  "
-            f"{'Yes' if atoms.rms_dp <= atoms.dp_rms_th else 'No'}\n"
-        )
-        return info
-
-    def _check_convergence(self) -> bool:
-        atoms = self.atoms
-        return (
-            atoms.max_f <= atoms.f_max_th
-            and atoms.rms_f <= atoms.f_rms_th
-            and atoms.max_dp <= atoms.dp_max_th
-            and atoms.rms_dp <= atoms.dp_rms_th
-        )
 
     def _backtracking_step(
         self,
@@ -1366,9 +1231,6 @@ class CGBS(JobABC):
             trial_scale *= self.params.beta_shrink
             was_shrunk = True
             attempts += 1
-
-    def run(self) -> Atoms:
-        return _run_steps(self._iterate())[0]
 
     def _iterate(self, *, batch=False):
         """Yield E/F requests while retaining the original numerical loop."""

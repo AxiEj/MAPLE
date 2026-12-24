@@ -110,8 +110,14 @@ def calculate_batch(calc, atoms_list, properties=None, batch_size=None):
     if unknown:
         raise NotImplementedError(f'Unsupported calculator properties: {sorted(unknown)}')
     numeric = 'hessian' in requested and getattr(calc, 'hessian', None) == 'numerical'
-    separate_hessian = numeric or getter_hessian
+    batch_hessian = (
+        getter_hessian
+        and not numeric
+        and getattr(calc, 'BATCH_HESSIAN', False)
+    )
+    separate_hessian = numeric or (getter_hessian and not batch_hessian)
     properties = [name for name in requested if name != 'hessian'] if separate_hessian else requested
+    calc_properties = [name for name in requested if name != 'hessian'] if (numeric or getter_hessian) else requested
     batch_call = getattr(calc, '_calculate_batch', None)
     if getattr(calc, 'solvent_correction', None) is not None:
         batch_call = None
@@ -143,8 +149,10 @@ def calculate_batch(calc, atoms_list, properties=None, batch_size=None):
                         output = batch_call([members[i] for i in chunk], properties)
                     if output is not NotImplemented:
                         if numeric:
-                            output['hessian'] = [numerical_hessian(calc, members[i], batch_size=batch_size) for i in chunk]
-                        elif getter_hessian:
+                            output['hessian'] = numerical_hessian_batch(
+                                calc, [members[i] for i in chunk], batch_size=batch_size
+                            )
+                        elif getter_hessian and not batch_hessian:
                             output['hessian'] = [calc.get_hessian(members[i]) for i in chunk]
                 except Exception as error:
                     if not _oom(error) or len(chunk) == 1:
@@ -153,8 +161,11 @@ def calculate_batch(calc, atoms_list, properties=None, batch_size=None):
                     continue
                 if output is NotImplemented:
                     for index in chunk:
-                        calc.calculate(members[index], properties)
-                        records[index] = {name: deepcopy(calc.results[name]) for name in properties}
+                        if calc_properties:
+                            calc.calculate(members[index], calc_properties)
+                            records[index] = {name: deepcopy(calc.results[name]) for name in calc_properties}
+                        else:
+                            records[index] = {}
                         if numeric:
                             records[index]['hessian'] = numerical_hessian(calc, members[index], batch_size=batch_size)
                         elif getter_hessian:
@@ -172,6 +183,17 @@ def calculate_batch(calc, atoms_list, properties=None, batch_size=None):
             calc._input_state = saved[2]
 
 
+def map_calculator_groups(calculators, function, groups):
+    """Keep gas calculations out of another correction's global precision scope."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    corrections = (getattr(calc, 'additive_correction', None) for calc in calculators)
+    if len(calculators) <= 1 or any(getattr(c, 'changes_process_precision', False) for c in corrections):
+        return list(map(function, groups))
+    with ThreadPoolExecutor(max_workers=len(calculators)) as pool:
+        return list(pool.map(function, groups))
+
+
 def calculate_batch_multi_gpu(calcs, atoms_list, properties=None, batch_size=None):
     """Order-preserving data-parallel batching across multiple independent calculators/GPUs.
 
@@ -179,8 +201,6 @@ def calculate_batch_multi_gpu(calcs, atoms_list, properties=None, batch_size=Non
     workers so large conformers do not concentrate on a single GPU, then merges
     results in exact original input order.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     calc_list = list(calcs)
     members = list(atoms_list)
     if not calc_list:
@@ -200,8 +220,7 @@ def calculate_batch_multi_gpu(calcs, atoms_list, properties=None, batch_size=Non
         idxs = shards[worker_idx]
         return idxs, calculate_batch(calc_list[worker_idx], [members[i] for i in idxs], properties, batch_size)
 
-    with ThreadPoolExecutor(max_workers=k) as pool:
-        parts = list(pool.map(_run, range(k)))
+    parts = map_calculator_groups(calc_list[:k], _run, range(k))
 
     keys = list(parts[0][1].keys())
     n = len(members)
@@ -254,3 +273,54 @@ def numerical_hessian(calc, atoms, delta=0.002, batch_size=None):
         matrix[3 * atom:3 * atom + 3] = 0
         matrix[:, 3 * atom:3 * atom + 3] = 0
     return matrix
+
+
+def numerical_hessian_batch(calc, atoms_list, delta=0.002, batch_size=None):
+    """Central-difference Hessians for multiple conformers with cross-conformer force batching."""
+    from ase.constraints import FixAtoms
+
+    members = list(atoms_list)
+    if len(members) <= 1:
+        return [numerical_hessian(calc, m, delta=delta, batch_size=batch_size) for m in members]
+    reject_pbc = getattr(calc, '_reject_unsupported_pbc', None)
+    if not np.isfinite(delta) or delta <= 0:
+        raise ValueError('Hessian displacement must be finite and positive')
+
+    fixed_sets = []
+    matrices = []
+    tasks = []
+    for m_idx, atoms in enumerate(members):
+        if reject_pbc is not None:
+            reject_pbc(atoms)
+        fixed = {int(i) for constraint in atoms.constraints if isinstance(constraint, FixAtoms)
+                 for i in constraint.get_indices()}
+        fixed_sets.append(fixed)
+        matrices.append(np.zeros((3 * len(atoms), 3 * len(atoms))))
+        for i in range(len(atoms)):
+            if i not in fixed:
+                for k in range(3):
+                    tasks.append((m_idx, 3 * i + k))
+
+    width = max(1, batch_size // 2) if batch_size else min(128, max(1, len(tasks)))
+    for start in range(0, len(tasks), width):
+        batch_tasks = tasks[start:start + width]
+        displaced = []
+        for m_idx, coordinate in batch_tasks:
+            base = members[m_idx]
+            for sign in (1., -1.):
+                member = base.copy()
+                positions = member.positions.copy()
+                positions.flat[coordinate] += sign * delta
+                member.set_positions(positions)
+                displaced.append(member)
+        forces = calculate_batch(calc, displaced, ['forces'], batch_size)['forces']
+        for slot, (m_idx, coordinate) in enumerate(batch_tasks):
+            matrices[m_idx][:, coordinate] = -(forces[2 * slot] - forces[2 * slot + 1]).flatten() / (2 * delta)
+
+    for m_idx, fixed in enumerate(fixed_sets):
+        mat = 0.5 * (matrices[m_idx] + matrices[m_idx].T)
+        for atom in fixed:
+            mat[3 * atom:3 * atom + 3] = 0
+            mat[:, 3 * atom:3 * atom + 3] = 0
+        matrices[m_idx] = mat
+    return matrices

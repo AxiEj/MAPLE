@@ -1,11 +1,18 @@
 from pathlib import Path
 
 import numpy as np
-import tensorflow as tf
 from ase.neighborlist import neighbor_list
 
-from .. import _inputs, _tensorflow
+from .. import _inputs
 from ..calculator_base import CalcABC, _convert_properties, register_calculator
+
+
+def _runtime():
+    import tensorflow as tf
+
+    from .. import _tensorflow
+
+    return tf, _tensorflow
 
 
 @register_calculator
@@ -29,6 +36,8 @@ class GRACECalculator(CalcABC):
 
     def __init__(self, device=None, model='grace-off-2m',
                  implicit='none', solvent='none', dtype=None):
+        tf, _tensorflow = _runtime()
+
         super().__init__()
         if model not in self.MODEL_NAMES:
             raise ValueError(f'Unknown GRACE model: {model!r}')
@@ -46,6 +55,8 @@ class GRACECalculator(CalcABC):
         self.implicit_solv_init(implicit=implicit, solvent=solvent)
 
     def _load_export(self):
+        tf, _tensorflow = _runtime()
+
         # These ports are shared by all six qualified GraphDefs.
         inputs = {name: name + ':0' for name in (
             'atomic_mu_i', 'mu_i', 'mu_j', 'ind_i', 'ind_j', 'bond_vector',
@@ -82,6 +93,8 @@ class GRACECalculator(CalcABC):
         )
 
     def _build_inputs(self, atoms_list):
+        tf, _tensorflow = _runtime()
+
         _inputs._validate_geometry(atoms_list)
         positions, cells, types, senders, receivers, images, members = [], [], [], [], [], [], []
         table = {int(z): i for i, z in enumerate(self.atomic_numbers)}
@@ -129,6 +142,8 @@ class GRACECalculator(CalcABC):
         return data
 
     def _calculate(self, atoms_list, properties):
+        tf, _tensorflow = _runtime()
+
         needs_hessian = 'hessian' in properties
         properties = [name for name in properties if name != 'hessian']
         if needs_hessian and not properties:
@@ -153,6 +168,8 @@ class GRACECalculator(CalcABC):
         return result
 
     def _calculate_batch(self, atoms_list, properties):
+        tf, _ = _runtime()
+
         if not bool(tf.get_static_value(self.model.graph.get_tensor_by_name('supports_native_batch:0'))):
             return NotImplemented
         if (any(atoms.pbc.any() for atoms in atoms_list) and not bool(tf.get_static_value(
@@ -161,6 +178,8 @@ class GRACECalculator(CalcABC):
         return self._calculate(atoms_list, properties)
 
     def _analytic_hessian(self, atoms):
+        _, _tensorflow = _runtime()
+
         data = self._build_inputs([atoms])
         matrix = _tensorflow.hessian(self._hvp, data, data['positions'], len(atoms), self.device)
         return _convert_properties({'hessian': matrix}, source_unit=self.MODEL_ENERGY_UNIT)['hessian']
@@ -168,6 +187,8 @@ class GRACECalculator(CalcABC):
     def get_hvp(self, atoms, n):
         if self._native_hvp_is_gas_only():
             return super().get_hvp(atoms, n)
+        tf, _tensorflow = _runtime()
+
         data = self._build_inputs([atoms])
         vector = n.detach().cpu().numpy() if hasattr(n, 'detach') else np.asarray(n)
         if vector.shape not in ((len(atoms) * 3,), (len(atoms), 3)) or not np.isfinite(vector).all():

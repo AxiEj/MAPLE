@@ -142,7 +142,7 @@ class AIMNet2Calculator(CalcABC):
                                             outputs=output, source_unit=self.MODEL_ENERGY_UNIT,
                                             strain=strain, volume=volume,
                                             single=vector is not None, vector=vector,
-                                            dipole_from_charges=True)
+                                            dipole_from_charges=True, acoustic_sum_rule=True)
 
     def _batch_key(self, atoms):
         return (bool(atoms.pbc.any()),)

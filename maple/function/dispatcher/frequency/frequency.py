@@ -11,7 +11,9 @@ from ase import Atoms
 import numpy as np
 
 from ..jobABC import JobABC
-from maple.function.calculator._batch import calculate_batch, hessian_single, numerical_hessian
+from maple.function.calculator._batch import (
+    calculate_batch, hessian_single, map_calculator_groups, numerical_hessian, numerical_hessian_batch,
+)
 from maple.function.calculator._inputs import _state
 from maple.function.timer import timer
 from maple.function.utility import Molecules
@@ -80,6 +82,12 @@ def _hessian_description(calc, fd_step: Optional[float]) -> str:
         if fb:
             text += (f"; {fb} Hessian(s) in this job ran out of memory and used "
                      f"central differences (step {DEFAULT_FD_STEP:g} Angstrom)")
+        correction = getattr(calc, "additive_correction", None)
+        corr_fb = int(getattr(correction, "hessian_fallbacks", 0) or 0)
+        if correction is not None and corr_fb:
+            text += (f"; the AnySolv correction part of {corr_fb} Hessian(s) ran out of "
+                     f"memory and used central differences of its forces "
+                     f"(step {correction.hessian_fd_step:g} Angstrom)")
         return text
     step = DEFAULT_FD_STEP if fd_step is None else fd_step
     return f"central differences of forces, step {step:g} Angstrom"
@@ -133,8 +141,10 @@ class FrequencyBase(JobABC):
                  omega0_cm1: float = 100.0, nu_floor_cm1: float = 1.0,
                  device: str = "cpu", batch_size: Optional[int] = None):
         super().__init__(output)
+        if isinstance(ilowfreq, bool) or int(ilowfreq) not in (0, 1, 2, 3):
+            raise ValueError(f"ilowfreq must be one of 0, 1, 2, 3; got {ilowfreq!r}")
         self.atoms, self.temperature, self.pressure_kpa = atoms, temperature, pressure_kpa
-        self.symmetry_number, self.ilowfreq, self.omega0_cm1 = symmetry_number, ilowfreq, omega0_cm1
+        self.symmetry_number, self.ilowfreq, self.omega0_cm1 = symmetry_number, int(ilowfreq), omega0_cm1
         self.Bav_amuA2: float = GRIMME_BAV_AMU_A2
         self.nu_floor_cm1 = max(float(nu_floor_cm1), 1e-6)
         self.device = self._parse_device(device)
@@ -277,13 +287,21 @@ class FrequencyBase(JobABC):
 
     def compute_thermo(self, frequencies_cm1: np.ndarray) -> ThermoResults:
         T = self.temperature
+        if self.ilowfreq not in (0, 1, 2, 3):
+            raise ValueError(f"ilowfreq must be one of 0, 1, 2, 3; got {self.ilowfreq!r}")
         vib_freqs = frequencies_cm1[frequencies_cm1 >= 5.0]
-        zpe_kjmol = 0.5 * H * C * NA * np.sum(vib_freqs) / CM_TO_M * 1e-3
         nu_eff = np.maximum(vib_freqs, self.nu_floor_cm1)
         theta_v = (H * C * (nu_eff / CM_TO_M)) / K_B
+        # MRRHO (ilowfreq=3) interpolates the full harmonic energy, including ZPE,
+        # with the free rotor (Head-Gordon / Otlyotov-Minenkov, doi:10.1002/jcc.27129).
+        energy_weights = (
+            self._headgordon_weight(nu_eff, getattr(self, "omega0_cm1", 100.0), getattr(self, "alpha", 4))
+            if self.ilowfreq == 3 else np.ones_like(vib_freqs)
+        )
+        zpe_kjmol = 0.5 * H * C * NA * np.sum(energy_weights * vib_freqs) / CM_TO_M * 1e-3
 
         s_vib_total, u_vib_total_J = 0.0, 0.0
-        for nu_e, theta_i in zip(nu_eff, theta_v):
+        for nu_e, theta_i, w_e in zip(nu_eff, theta_v, energy_weights):
             x = theta_i / max(T, 1e-12)
             s_ho = R_GAS * (x / (np.exp(x) - 1 + 1e-300) - np.log(1 - np.exp(-x) + 1e-300))
             u_ho = R_GAS * T * (x / (np.exp(x) - 1 + 1e-300))
@@ -293,10 +311,9 @@ class FrequencyBase(JobABC):
                 s_m, u_m = self._truhlar_entropy(nu_e, T, s_ho), u_ho
             elif self.ilowfreq == 2:
                 s_m, u_m = self._grimme_entropy(nu_e, T, s_ho), u_ho
-            elif self.ilowfreq == 3:
-                w = self._headgordon_weight(nu_e, getattr(self, "omega0_cm1", 100.0), getattr(self, "alpha", 4))
-                s_m = w * s_ho + (1.0 - w) * self._free_rotor_entropy(nu_e, T, getattr(self, "Bav_amuA2", GRIMME_BAV_AMU_A2))
-                u_m = w * u_ho + (1.0 - w) * (0.5 * R_GAS * T)
+            else:
+                s_m = w_e * s_ho + (1.0 - w_e) * self._free_rotor_entropy(nu_e, T, getattr(self, "Bav_amuA2", GRIMME_BAV_AMU_A2))
+                u_m = w_e * u_ho + (1.0 - w_e) * (0.5 * R_GAS * T)
             s_vib_total += s_m
             u_vib_total_J += u_m
 
@@ -545,6 +562,9 @@ class Frequency:
             raise ValueError("temperature must be > 0 K")
         if float(self.params.pressure_kpa) <= 0:
             raise ValueError("pressure_kpa must be > 0 kPa")
+        if isinstance(self.params.ilowfreq, bool) or int(self.params.ilowfreq) not in (0, 1, 2, 3):
+            raise ValueError(f"ilowfreq must be one of 0, 1, 2, 3; got {self.params.ilowfreq!r}")
+        self.params.ilowfreq = int(self.params.ilowfreq)
         if str(self.params.method).lower() not in ("mw", "nonmw", "both"):
             raise ValueError('method must be one of: "mw", "nonmw", "both"')
         if self.params.fd_step is not None:
@@ -593,15 +613,11 @@ class Frequency:
                     return idxs, res["energy"], res["hessian"]
                 _require_numerical_hessian(calc)
                 res = calculate_batch(calc, members, ["energy"], bs)
-                return idxs, res["energy"], [fd_step_hessian(calc, at, step, bs) for at in members]
+                return idxs, res["energy"], numerical_hessian_batch(calc, members, delta=step, batch_size=bs)
 
             group_list = list(groups.values())
-            if len(group_list) > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=len(group_list)) as pool:
-                    evaluated = list(pool.map(_eval_group, group_list))
-            else:
-                evaluated = [_eval_group(idxs) for idxs in group_list]
+            calculators = [atoms_list[indices[0]].calc for indices in group_list]
+            evaluated = map_calculator_groups(calculators, _eval_group, group_list)
 
             with open(self.output, "a") as fh:
                 for idxs, g_energies, hessians in evaluated:

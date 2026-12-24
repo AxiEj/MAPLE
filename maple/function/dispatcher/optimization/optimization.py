@@ -33,7 +33,9 @@ class Optimization(JobABC):
             job = SDCG(self.atoms, output=self.output, paras=self.commandcontrol)
         elif method in ('tric', 'dlc'):
             from .algorithm import TRIC
-            job = TRIC(self.atoms, output=self.output, paras=self.commandcontrol)
+            paras = dict(self.commandcontrol)
+            paras.setdefault('coord_type', method)
+            job = TRIC(self.atoms, output=self.output, paras=paras)
         else:
             raise NotImplementedError(f"Unknown opt method: {method!r}. "
                                       "Supported: lbfgs, rfo, sd, sdcg, cg, tric, dlc.")
@@ -60,6 +62,24 @@ class Optimization(JobABC):
             return result
         from .algorithm._common import member_outputs, batch_results
         outputs = member_outputs(self.output, mols.multiatoms, ('_opt', '_opt_traj'))
+        if method in ('tric', 'dlc') and len(mols.multiatoms) > 1:
+            from .algorithm.TRIC import BatchTRIC
+            paras = dict(self.commandcontrol)
+            paras.setdefault('coord_type', method)
+            batch_job = BatchTRIC(
+                mols.multiatoms,
+                outputs,
+                paras=paras,
+                batch_size=self.commandcontrol.get('batch_size'),
+            )
+            result = batch_job.run()
+            self.results = batch_job.results
+            for i in range(len(mols.multiatoms)):
+                self.log_info([f'Member {i + 1}: {method.upper()} '
+                               f'{"converged" if self.results["converged"][i] else "NOT converged"} '
+                               f'after {self.results["iterations"][i]} iterations.\n'])
+            self._write_combined_final_frames(mols.multiatoms)
+            return result
         result = []
         self.results = batch_results(mols.multiatoms)
         for i, (atoms, output) in enumerate(zip(mols.multiatoms, outputs)):

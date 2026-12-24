@@ -138,8 +138,9 @@ class MDEnsembleBase(JobABC):
             return float(res["energy"]), f * HA_PER_ANG_TO_AU, s
         return float(atoms.get_potential_energy()), atoms.get_forces() * HA_PER_ANG_TO_AU, None
 
-    def _compute_sync_thermo(self, v: np.ndarray, forces: np.ndarray, dt_au: float, pe: float, masses_au: Optional[np.ndarray] = None):
-        v_sync = lfmiddle_carried_to_standard(self.atoms, v, forces, dt_au)
+    def _compute_sync_thermo(self, v: np.ndarray, forces: np.ndarray, dt_au: float, pe: float,
+                             masses_au: Optional[np.ndarray] = None, inv_masses: Optional[np.ndarray] = None):
+        v_sync = lfmiddle_carried_to_standard(self.atoms, v, forces, dt_au, inv_masses=inv_masses)
         ke_sync = calculate_kinetic_energy(self.atoms, v_sync, masses_au=masses_au)
         t_sync = calculate_temperature(self.atoms, v_sync, n_dof=self._runtime_n_dof, kinetic_energy=ke_sync)
         return t_sync, ke_sync, ke_sync + pe

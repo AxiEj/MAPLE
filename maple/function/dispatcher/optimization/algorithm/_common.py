@@ -76,6 +76,22 @@ def store_batch_results(results, indices, atoms_list, E, F, iteration, done):
         results["converged"][idx] = bool(done_np[b])
 
 
+DEFAULT_F_MAX_TH = 2.85e-3
+DEFAULT_F_RMS_TH = 1.90e-3
+DEFAULT_DP_MAX_TH = 3.15e-3
+DEFAULT_DP_RMS_TH = 2.10e-3
+
+
+def get_opt_thresholds(atoms):
+    """Return (f_max_th, f_rms_th, dp_max_th, dp_rms_th), defaulting cleanly on plain ASE Atoms."""
+    return (
+        float(getattr(atoms, "f_max_th", DEFAULT_F_MAX_TH)),
+        float(getattr(atoms, "f_rms_th", DEFAULT_F_RMS_TH)),
+        float(getattr(atoms, "dp_max_th", DEFAULT_DP_MAX_TH)),
+        float(getattr(atoms, "dp_rms_th", DEFAULT_DP_RMS_TH)),
+    )
+
+
 def compute_metrics(atoms, step_cart, forces) -> None:
     atoms.max_dp = np.abs(step_cart).max()
     atoms.rms_dp = np.sqrt((step_cart ** 2).sum() / step_cart.size)
@@ -84,22 +100,23 @@ def compute_metrics(atoms, step_cart, forces) -> None:
 
 
 def is_converged(atoms) -> bool:
-    return (atoms.max_f <= atoms.f_max_th and atoms.rms_f <= atoms.f_rms_th
-            and atoms.max_dp <= atoms.dp_max_th and atoms.rms_dp <= atoms.dp_rms_th)
+    f_max_th, f_rms_th, dp_max_th, dp_rms_th = get_opt_thresholds(atoms)
+    return (atoms.max_f <= f_max_th and atoms.rms_f <= f_rms_th
+            and atoms.max_dp <= dp_max_th and atoms.rms_dp <= dp_rms_th)
 
 
 def format_opt_iter(atoms, title: str, energy: float, verbose: int, pad: int = 2) -> List[str]:
     info = ["\n" + "-" * 70 + "\n", f"{title.center(70)}\n\n"] if verbose == 1 else []
     info.extend([f'\n{"Coordinates".center(70)}\n', "-" * 70 + "\n"])
-    for idx, atom in enumerate(atoms):
-        x, y, z = atom.position
-        info.append(f"{idx:<4} {atom.symbol:<2} {x:>20.4f} {y:>20.4f} {z:>20.4f}\n")
+    for idx, (sym, pos) in enumerate(zip(atoms.get_chemical_symbols(), atoms.positions)):
+        info.append(f"{idx:<4} {sym:<2} {pos[0]:>20.4f} {pos[1]:>20.4f} {pos[2]:>20.4f}\n")
     sp = " " * pad
+    f_max_th, f_rms_th, dp_max_th, dp_rms_th = get_opt_thresholds(atoms)
     rows = [
-        ("Maximum Force:", atoms.max_f, atoms.f_max_th),
-        ("RMS Force:", atoms.rms_f, atoms.f_rms_th),
-        ("Maximum Displacement:", atoms.max_dp, atoms.dp_max_th),
-        ("RMS Displacement:", atoms.rms_dp, atoms.dp_rms_th),
+        ("Maximum Force:", atoms.max_f, f_max_th),
+        ("RMS Force:", atoms.rms_f, f_rms_th),
+        ("Maximum Displacement:", atoms.max_dp, dp_max_th),
+        ("RMS Displacement:", atoms.rms_dp, dp_rms_th),
     ]
     info.append(f"\n\nEnergy:                {energy:>12.6f} Convergence criteria  Is converged \n")
     for label, val, th in rows:

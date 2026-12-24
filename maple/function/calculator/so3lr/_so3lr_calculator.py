@@ -1,14 +1,19 @@
 from functools import partial
 from pathlib import Path
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 from ase.neighborlist import neighbor_list
 
-from . import _model
-from .. import _inputs, _jax
+from .. import _inputs
 from ..calculator_base import CalcABC, _convert_properties, register_calculator
+
+
+def _runtime():
+    import jax
+
+    from .. import _jax
+
+    return jax, _jax
 
 
 @register_calculator
@@ -31,6 +36,8 @@ class SO3LRCalculator(CalcABC):
 
     def __init__(self, device=None, model='so3lr',
                  implicit='none', solvent='none', dtype=None, lr='auto'):
+        _, _jax = _runtime()
+
         super().__init__()
         if model not in self.MODEL_NAMES:
             raise ValueError(f'Unknown SO3LR model: {model!r}')
@@ -78,6 +85,8 @@ class SO3LRCalculator(CalcABC):
         return super().set(**kwargs)
 
     def _build_inputs(self, atoms_list):
+        jax, _ = _runtime()
+
         _inputs._validate_geometry(atoms_list, full_pbc=True)
         periodic = any(atoms.pbc.any() for atoms in atoms_list)
         self._validate_lr()
@@ -133,6 +142,10 @@ class SO3LRCalculator(CalcABC):
         return jax.device_put(data, self.jax_device)
 
     def _functions(self, data, properties=()):
+        from . import _model
+
+        jax, _jax = _runtime()
+
         periodic = bool(np.asarray(data['pbc']).any())
         method = ('pme' if periodic else 'cutoff') if self.lr == 'auto' else self.lr
         shape = () if method == 'cutoff' else _model.grid_shape(np.asarray(data['cell'])[0], method)
@@ -160,6 +173,8 @@ class SO3LRCalculator(CalcABC):
         return self._compiled[key]
 
     def _calculate(self, atoms_list, properties):
+        jax, _jax = _runtime()
+
         needs_hessian = 'hessian' in properties
         properties = [name for name in properties if name != 'hessian']
         if needs_hessian and not properties:
@@ -171,7 +186,7 @@ class SO3LRCalculator(CalcABC):
             if not all(atoms.pbc.all() for atoms in atoms_list):
                 raise ValueError('Stress/virial requires periodic members')
             call = calls['strain_forces' if 'forces' in properties else 'strain']
-            (_, output), derivative = call(data, jnp.zeros_like(data['cell']))
+            (_, output), derivative = call(data, jax.numpy.zeros_like(data['cell']))
             if 'stress' in properties:
                 volume = [atoms.get_volume() for atoms in atoms_list]
         elif 'forces' in properties:
@@ -191,6 +206,8 @@ class SO3LRCalculator(CalcABC):
         return result
 
     def _batch_key(self, atoms):
+        from . import _model
+
         periodic = bool(atoms.pbc.any())
         method = ('pme' if periodic else 'cutoff') if self.lr == 'auto' else self.lr
         shape = _model.grid_shape(atoms.cell.array, method) if periodic and method != 'cutoff' else ()
@@ -200,6 +217,8 @@ class SO3LRCalculator(CalcABC):
         return self._calculate(atoms_list, properties)
 
     def _analytic_hessian(self, atoms):
+        _, _jax = _runtime()
+
         data = self._build_inputs([atoms])
         matrix = _jax.hessian(self._functions(data)['hvp'], data, data['positions'], len(atoms), self.jax_device)
         return _convert_properties({'hessian': matrix.astype(float)}, source_unit=self.MODEL_ENERGY_UNIT)['hessian']
@@ -207,6 +226,8 @@ class SO3LRCalculator(CalcABC):
     def get_hvp(self, atoms, n):
         if self._native_hvp_is_gas_only():
             return super().get_hvp(atoms, n)
+        jax, _ = _runtime()
+
         data = self._build_inputs([atoms])
         vector = n.detach().cpu().numpy() if hasattr(n, 'detach') else np.asarray(n)
         if vector.shape not in ((len(atoms) * 3,), (len(atoms), 3)) or not np.isfinite(vector).all():

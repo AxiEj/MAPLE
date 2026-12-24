@@ -211,48 +211,6 @@ def read_ac_names(ac_path):
     return names
 
 
-def write_residue_pdb(ac_path, out_pdb, n_ace, n_res, rn, cfg):
-    """Extract residue atoms from AC file and write a PDB with original coordinates (atom names consistent with prepin)."""
-    # Read coordinates from the residue input PDB (the original coordinates before Gaussian optimization)
-    res_file = cfg["residue_file"]
-    with open(res_file) as f:
-        res_lines = [l for l in f if l[:6].strip() in ("ATOM", "HETATM")]
-    res_coords = [parse_pdb_coord(line) for line in res_lines]
-
-    # Read atom names from AC file for the residue portion.
-    ac_atoms = []
-    with open(ac_path) as f:
-        for line in f:
-            if line.startswith("ATOM"):
-                name = line.split()[2]
-                # Element extraction from atom name: take the leading alphabetic part
-                elem = ''.join(c for c in name if c.isalpha())
-                if len(elem) > 2:
-                    elem = elem[:1]
-                ac_atoms.append((name, elem.capitalize()))
-    res_ac = ac_atoms[n_ace:n_ace + n_res]
-
-    if len(res_ac) != len(res_coords):
-        print(f"  [WARNING] AC residue atom count {len(res_ac)} != input PDB {len(res_coords)}")
-        print(f"    AC atom names: {[name for name, _ in res_ac]}")
-        print(f"    Input PDB atom names: {[line.split()[2] for line in res_lines]}")
-        return
-
-    with open(out_pdb, 'w') as f:
-        for i, ((name, elem), (x, y, z)) in enumerate(zip(res_ac, res_coords)):
-            serial = i + 1
-            if len(name) <= 3:
-                name_field = f" {name:<3s}"
-            else:
-                name_field = f"{name:<4s}"
-            f.write(f"ATOM  {serial:5d} {name_field}"
-                    f" {rn:>3s} A   1    "
-                    f"{x:8.3f}{y:8.3f}{z:8.3f}"
-                    f"{1.0:6.2f}{0.0:6.2f}"
-                    f"          {elem:>2s}  \n")
-        f.write("END\n")
-
-
 def run_antechamber(
     input_file,
     cfg,

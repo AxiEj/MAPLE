@@ -744,54 +744,6 @@ def _optimize_stage2_k_phase(
     return _stage2_project_vector_to_k_caps(problem, final_delta, k_caps)
 
 
-def _optimize_stage2_coeff_ab(
-    problem: TorsionGlobalProblem,
-    delta_init: np.ndarray,
-    *,
-    max_iter: int,
-    tol: float,
-    cache: _Stage2ObjectiveCache | None = None,
-) -> np.ndarray:
-    cache = _build_stage2_objective_cache(problem) if cache is None else cache
-    n_terms = len(problem.term_paths)
-    k_caps = _stage2_k_caps(problem, delta_init, np.ones(n_terms, dtype=bool), cache=cache)
-    x0 = _stage2_project_vector_to_k_caps(problem, np.asarray(delta_init, dtype=float).reshape(-1), k_caps)
-    best_x = x0.copy()
-    best_loss = evaluate_global_refit_objective(problem, best_x, cache=cache).total_loss
-
-    def objective_and_gradient(x):
-        nonlocal best_x, best_loss
-        raw = np.asarray(x, dtype=float).reshape(-1)
-        evaluation, gradient = _evaluate_stage2_delta_objective_with_gradient(
-            problem,
-            raw,
-            cache=cache,
-        )
-        projected = _stage2_project_vector_to_k_caps(problem, raw, k_caps)
-        projected_eval = evaluate_global_refit_objective(problem, projected, cache=cache)
-        loss = float(evaluation.total_loss)
-        if np.isfinite(projected_eval.total_loss) and projected_eval.total_loss < best_loss:
-            best_loss = float(projected_eval.total_loss)
-            best_x = projected.copy()
-        return loss, gradient
-
-    result = minimize(
-        fun=objective_and_gradient,
-        x0=x0,
-        jac=True,
-        method="L-BFGS-B",
-        bounds=_stage2_coeff_delta_bounds(problem, k_caps),
-        options={"maxiter": max(int(max_iter), 1), "ftol": float(tol)},
-    )
-    result_x = np.asarray(getattr(result, "x", best_x), dtype=float).reshape(-1)
-    if result_x.size == x0.size and np.all(np.isfinite(result_x)):
-        result_x = _stage2_project_vector_to_k_caps(problem, result_x, k_caps)
-        result_eval = evaluate_global_refit_objective(problem, result_x, cache=cache)
-        if np.isfinite(result_eval.total_loss) and result_eval.total_loss < best_loss:
-            best_x = result_x.copy()
-    return _stage2_project_vector_to_k_caps(problem, best_x, k_caps)
-
-
 # -----------------------------------------------------------------------------
 # Public algorithm entry points
 # -----------------------------------------------------------------------------

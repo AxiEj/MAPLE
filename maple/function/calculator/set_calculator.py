@@ -5,6 +5,7 @@ import importlib
 import inspect
 import os
 import shutil
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -15,6 +16,7 @@ from typing import Optional
 import ase
 from ase import Atoms
 
+from ..device import canonical_device_name as _normalize_cache_device
 from .calculator_base import (
     atoms_has_pbc,
     get_registered_calculator,
@@ -53,7 +55,6 @@ _plugins_loaded_from_env = False
 
 _CACHE_LOCK = threading.Lock()
 _CALCULATOR_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
-_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 _CACHE_MAX_SIZE = 4
 _CACHE_STATS = {"hits": 0, "misses": 0}
 
@@ -74,27 +75,15 @@ def _freeze_value(value):
     return value
 
 
-def _cached_file_sha256(path: Path) -> str:
-    from .extra_correction.anysolv import _sha256
-
-    resolved = path.expanduser().resolve()
-    st = resolved.stat()
-    key = (str(resolved), int(st.st_size), int(st.st_mtime_ns))
-    with _CACHE_LOCK:
-        digest = _FILE_SHA256_CACHE.get(key)
-    if digest is None:
-        digest = _sha256(resolved)
-        with _CACHE_LOCK:
-            _FILE_SHA256_CACHE[key] = digest
-    return digest
-
-
 def _reset_cached_calculator(calc) -> None:
     """Clear mutable per-job ASE/calculator state before reusing a cached model."""
     calc.results = {}
     calc.atoms = None
     if hasattr(calc, "hessian_fallbacks"):
         calc.hessian_fallbacks = 0
+    correction = getattr(calc, "additive_correction", None)
+    if correction is not None and hasattr(correction, "reset_job_state"):
+        correction.reset_job_state()
     if hasattr(calc, "_static_cache"):
         calc._static_cache = None
     if hasattr(calc, "_last_lr_cfg"):
@@ -116,6 +105,10 @@ def clear_calculator_cache() -> None:
         _CALCULATOR_CACHE.clear()
         _CACHE_STATS["hits"] = 0
         _CACHE_STATS["misses"] = 0
+    # Do not import an unused optional backend just to evict its cache.
+    anysolv = sys.modules.get(f"{__package__}.extra_correction.anysolv")
+    if anysolv is not None:
+        anysolv.clear_model_cache()
     gc.collect()
     try:
         import torch
@@ -201,10 +194,12 @@ class SetCalculator:
         options = {**self.model_options}
         options.setdefault("d4", self.d4)
         resolved = self._resolve_model_path(cls, name)
+        device = self.device
 
         if cls.__name__ == "UMACalculator":
             from .uma._uma_calculator import UMACalculator, UMA_DEFAULT_SIZE, UMA_FALLBACK_HF_MODELS
-            options["inference"] = self._coerce_uma_inference_for_device(options.get("inference"), UMACalculator._normalize_device(self.device))
+            device = UMACalculator._normalize_device(_normalize_cache_device(device))
+            options["inference"] = self._coerce_uma_inference_for_device(options.get("inference"), device)
             cp = options.get("checkpoint_path")
             if cp:
                 p = Path(str(cp)).expanduser()
@@ -240,7 +235,7 @@ class SetCalculator:
                     self._log_anysolv_provenance(cached_corr, gas_path)
                 return calc
 
-        calc = cls(device=self.device, model=name, implicit="none" if anysolv else self.implicit,
+        calc = cls(device=device, model=name, implicit="none" if anysolv else self.implicit,
                    solvent="none" if anysolv else self.solvent, **kwargs)
         self._apply_hessian_mode(calc)
         corr = None
@@ -274,17 +269,19 @@ class SetCalculator:
             charge, mult = _state(self.atoms)
             comp_sig = (self.atoms.numbers.tobytes(), float(charge), int(mult))
 
-        # Normalize device string so "cuda" and "cuda:0" share safely when identical.
-        dev_str = str(self.device).strip().lower()
-        if dev_str == "cuda":
-            dev_str = "cuda:0"
+        # Normalize device aliases ("cuda", "gpu", "gpu0", "cuda:0" -> "cuda:0") for cache reuse.
+        dev_str = _normalize_cache_device(self.device)
         anysolv_sig = None
         if anysolv:
             sr = str(Path(self.solvation_options["source_root"]).expanduser().resolve())
             mp = self.solvation_options.get("model_path")
             mp_s = str(Path(mp).expanduser().resolve()) if mp else None
+            from .extra_correction.anysolv import _sha256
+
+            gas_path = kwargs.get("checkpoint_path") or options.get("checkpoint_path")
             anysolv_sig = (
                 self.solvent,
+                _sha256(Path(gas_path).expanduser()) if gas_path else None,
                 sr,
                 mp_s,
                 self.solvation_options.get("hessian_chunk"),
@@ -308,11 +305,11 @@ class SetCalculator:
         )
 
     def _log_anysolv_provenance(self, corr, gas_path: Optional[str]) -> None:
-        from .extra_correction.anysolv import ANYSOLV_SOURCE_SHA256
+        from .extra_correction.anysolv import ANYSOLV_SOURCE_SHA256, _sha256
 
         gf = Path(gas_path) if gas_path else None
         gid = (
-            f"{gf} (SHA256 {_cached_file_sha256(gf)})"
+            f"{gf} (SHA256 {_sha256(gf)})"
             if (gf and gf.is_file())
             else f"{gas_path or 'resolved by the backend'}; model options {self.model_options or {}}"
         )

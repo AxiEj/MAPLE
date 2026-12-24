@@ -203,9 +203,12 @@ class IRCBase:
 
     def _energy_forces_from_mw(self, q_mw: np.ndarray) -> Tuple[float, np.ndarray]:
         cached = self._ef_cache
+        cart = self._cart_from_mw(q_mw).reshape(-1, 3)
         if cached is not None and np.array_equal(q_mw, cached[0]):
+            if not np.array_equal(self.atoms.positions, cart):
+                self.atoms.set_positions(cart)
             return cached[1], cached[2].copy()
-        self.atoms.set_positions(self._cart_from_mw(q_mw).reshape(-1, 3))
+        self.atoms.set_positions(cart)
         E, F = energy_forces_single(self.atoms.calc, self.atoms)
         F_arr = to_f64(F).reshape(-1)
         self._ef_cache = (q_mw.copy(), E, F_arr)

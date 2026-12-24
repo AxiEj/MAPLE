@@ -70,6 +70,7 @@ class NequIPCalculator(CalcABC):
                 output['total_energy'], positions, atoms_list, properties,
                 outputs=output, source_unit=self.MODEL_ENERGY_UNIT,
                 single=vector is not None, vector=vector,
+                acoustic_sum_rule=True,
             )
 
     def _calculate_batch(self, atoms_list, properties, vector=None):

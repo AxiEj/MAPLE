@@ -1,6 +1,9 @@
-from typing import Union, List, Optional
+from __future__ import annotations
+
 from dataclasses import dataclass
 
+import numpy as np
+from numpy.typing import NDArray
 from ase import Atoms
 
 from ..jobABC import JobABC
@@ -13,18 +16,19 @@ from maple.function.calculator._batch import (
 class SPParams:
     """Parameters for Single Point calculation."""
     verbose: int = 0  # 0=coordinates+energy+charge/mult, 1=+gradients
-    batch_size: Optional[int] = None
+    batch_size: int | None = None
 
 class SinglePoint(JobABC):
 
-    def __init__(self, output: str, atoms: Union[Atoms, List[Atoms]],
-                 paras: Optional[dict] = None):
+    def __init__(self, output: str, atoms: Atoms | list[Atoms],
+                 paras: dict | None = None):
         super().__init__(output)
         self.atoms = atoms
+        self.results: dict[str, float | NDArray[np.float64] | list[NDArray[np.float64] | None]]
         self.is_trajectory = isinstance(atoms, list)
 
         # Initialize params
-        self.params = self._init_params(SPParams, paras, ("sp", "SP"))
+        self.params = self._init_params(SPParams, paras or {}, ("sp", "SP"))
         self.verbose = self.params.verbose
 
     def run(self):
@@ -35,6 +39,8 @@ class SinglePoint(JobABC):
 
     def _run_single(self):
         """Original single-point calculation logic."""
+        if isinstance(self.atoms, list):
+            raise TypeError("Expected a single structure.")
         with timer("Single Point Energy Calculation"):
             forces = None
             if self.verbose >= 1:
@@ -48,6 +54,8 @@ class SinglePoint(JobABC):
 
     def _single_energy_lines(self, energy: float, forces=None) -> list:
         """Return single-structure SP result lines for the selected verbosity."""
+        if isinstance(self.atoms, list):
+            raise TypeError("Expected a single structure.")
         lines = ["\n"]
         lines.extend(self._charge_mult_lines(self.atoms))
         lines.append(f"Energy: {energy:.10f} Hartree\n")
@@ -100,30 +108,59 @@ class SinglePoint(JobABC):
     def _run_trajectory(self):
         """Evaluate structures together and retain the original output order."""
         with timer("Single Point Energy Calculation (Trajectory)"):
-            n_frames = len(self.atoms)
+            frames = self.atoms
+            if not isinstance(frames, list):
+                raise TypeError("Trajectory SP requires a list of Atoms frames.")
+            n_frames = len(frames)
             self.log_info([f"\nProcessing {n_frames} structures from trajectory...\n"])
             self.log_info(["=" * 80 + "\n"])
 
-            properties = ['energy', 'forces'] if self.verbose >= 1 else ['energy']
-            result = calculate_batch(self.atoms[0].calc, self.atoms, properties,
-                                     batch_size=self.params.batch_size)
-            energies_hartree = result['energy']
+            if not frames:
+                raise ValueError("Trajectory SP requires at least one frame.")
+            groups: dict[int, list[int]] = {}
+            for index, frame in enumerate(frames):
+                if frame.calc is None:
+                    raise ValueError(f"Trajectory frame {index + 1} has no calculator.")
+                groups.setdefault(id(frame.calc), []).append(index)
 
-            for idx, atoms_frame in enumerate(self.atoms, start=1):
-                forces = result['forces'][idx - 1] if self.verbose >= 1 else None
-                energy_hartree, forces = _apply_constraints(
-                    atoms_frame, float(energies_hartree[idx - 1]), forces)
-                energies_hartree[idx - 1] = energy_hartree
-                if forces is not None:
-                    result['forces'][idx - 1] = forces
-                self.log_info(self._trajectory_frame_lines(idx, atoms_frame, energy_hartree, forces))
+            need_forces = self.verbose >= 1
+            properties = ['energy', 'forces'] if need_forces else ['energy']
+            energies_hartree = np.empty(n_frames, dtype=np.float64)
+            forces_hartree: list[NDArray[np.float64] | None] = [None for _ in frames]
+            for indices in groups.values():
+                selected = [frames[i] for i in indices]
+                batch = calculate_batch(
+                    selected[0].calc, selected, properties, batch_size=self.params.batch_size,
+                )
+                energies = np.asarray(batch["energy"], dtype=np.float64)
+                if energies.shape != (len(indices),) or not np.isfinite(energies).all():
+                    raise RuntimeError("Trajectory batch must return one finite energy per frame.")
+                energies_hartree[indices] = energies
+                if need_forces:
+                    if len(batch["forces"]) != len(indices):
+                        raise RuntimeError("Trajectory batch must return one force array per frame.")
+                    for i, value in zip(indices, batch["forces"], strict=True):
+                        force = np.asarray(value, dtype=np.float64)
+                        if force.shape != (len(frames[i]), 3) or not np.isfinite(force).all():
+                            raise RuntimeError(f"Trajectory batch returned invalid forces for frame {i + 1}.")
+                        forces_hartree[i] = force
 
-            self.results = result
+            for i, frame in enumerate(frames):
+                energy, force = _apply_constraints(frame, float(energies_hartree[i]), forces_hartree[i])
+                energies_hartree[i] = energy
+                forces_hartree[i] = force
+                self.log_info(self._trajectory_frame_lines(i + 1, frame, energy, force))
+
+            self.results = {"energy": energies_hartree}
+            if need_forces:
+                self.results["forces"] = forces_hartree
 
             # Summary (always shown)
             self.log_info([f"\n{' SUMMARY ':=^80}\n"])
             self.log_info([f"Total frames processed: {n_frames}\n"])
-            self.log_info([f"Energy range: {min(energies_hartree):.10f} to {max(energies_hartree):.10f} Hartree\n"])
-            energy_span = max(energies_hartree) - min(energies_hartree)
+            minimum_energy = float(energies_hartree.min())
+            maximum_energy = float(energies_hartree.max())
+            self.log_info([f"Energy range: {minimum_energy:.10f} to {maximum_energy:.10f} Hartree\n"])
+            energy_span = maximum_energy - minimum_energy
             self.log_info([f"Energy span: {energy_span:.10f} Hartree ({energy_span * 627.509:.4f} kcal/mol)\n"])
             self.log_info(["=" * 80 + "\n"])

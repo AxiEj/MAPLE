@@ -136,6 +136,10 @@ class NPT(MDEnsembleBase):
         v_kin = v if is_langevin else v - (0.5 * dt) * forces * inv_m
         pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v_kin, stress_warned=False, class_name=baro_name, stress=stress, masses=masses_amu)
 
+        rst_every = int(self.params.rst_every or 0)
+        traj_every = int(self.params.traj_every or 0)
+        xyz_traj = str(self.params.traj_format).lower() != "dcd"
+
         for step in range(1, n_steps + 1):
             if is_langevin:
                 v = integrator.lfmiddle_full_kick(v, forces)
@@ -153,19 +157,24 @@ class NPT(MDEnsembleBase):
                 v = v + (0.5 * dt) * forces * inv_m
                 v, _ = self.thermostat.apply(v)
             v, _ = apply_runtime_motion_projection(self.atoms, v, step=step, remove_com_every=self.params.remove_com_every, remove_angular_every=self.params.remove_angular_every)
-            pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v if is_langevin else v_kin, stress_warned=stress_warned, class_name=baro_name, stress=stress, masses=masses_amu)
+            vol = self.atoms.get_volume()
+            pressure, stress_warned = compute_instantaneous_pressure(self.atoms, v if is_langevin else v_kin, stress_warned=stress_warned, class_name=baro_name, stress=stress, masses=masses_amu, volume=vol)
 
             abs_step = step_offset + step
             ke = calculate_kinetic_energy(self.atoms, v, masses_au=masses_au)
             t_sync = ke_sync = te_sync = None
             if write_sync:
-                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, dt, pe, masses_au=masses_au)
+                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, dt, pe, masses_au=masses_au, inv_masses=inv_m)
+            need_rng = (
+                (rst_every > 0 and abs_step % rst_every == 0)
+                or (xyz_traj and traj_every > 0 and abs_step % traj_every == 0)
+            )
             self.logger.log_step(
                 step=abs_step, time=abs_step * self.params.timestep,
                 temperature=calculate_temperature(self.atoms, v, n_dof=self._runtime_n_dof, kinetic_energy=ke),
                 kinetic_energy=ke, potential_energy=pe, total_energy=ke + pe,
-                atoms=self.atoms, velocities=v, pressure=pressure, volume=self.atoms.get_volume(),
-                rng_state=get_rng_state_hex(self._rng), rst_every=self.params.rst_every,
+                atoms=self.atoms, velocities=v, pressure=pressure, volume=vol,
+                rng_state=get_rng_state_hex(self._rng) if need_rng else None, rst_every=self.params.rst_every,
                 velocity_representation=v_repr, temperature_sync=t_sync, kinetic_energy_sync=ke_sync, total_energy_sync=te_sync,
             )
         self.logger.end_simulation(atoms=self.atoms, final_velocities=v, rng_state=get_rng_state_hex(self._rng), velocity_representation=v_repr)

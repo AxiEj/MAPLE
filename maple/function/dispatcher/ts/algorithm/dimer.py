@@ -61,10 +61,6 @@ def _proj_parallel(F, n, M=None):
     return _dot(F, n, M=M) * n
 
 
-def _proj_perp(F, n, M=None):
-    return F - _proj_parallel(F, n, M=M)
-
-
 def _normalize(n, M=None, eps=1e-20):
     dn = _norm(n, M=M)
     if dn < eps:

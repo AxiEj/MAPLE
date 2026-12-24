@@ -235,6 +235,68 @@ def test_tric_multifragment_converges_to_exact_minimum(tmp_path):
     assert _kabsch_rmsd(a_tric.positions, ref.positions) < 1e-3
 
 
+def _distorted_water_dimer(separation: float, seed: int = 0):
+    w1 = molecule("H2O")
+    w2 = molecule("H2O")
+    w2.translate([0.0, 0.0, separation])
+    ref = w1 + w2
+    start = ref.copy()
+    start.positions += np.random.default_rng(seed).normal(0.0, 0.15, size=start.positions.shape)
+    return ref, start
+
+
+@pytest.mark.parametrize("separation", [2.9, 4.5])  # H-bonded bridge / plain closest-pair bridge
+def test_dlc_fragment_bridges_span_full_internal_space(separation):
+    """Pure DLC connects fragments like ORCA / geomeTRIC: angles and dihedrals use the bridge bond."""
+    _, start = _distorted_water_dimer(separation)
+    cs = TRICCoordSystem(start, use_tric_fragments=False)
+    assert cs.fallback_note is None and not cs.use_tric_fragments
+    assert not cs.frag_trans and not cs.frag_rots
+    assert cs.dihedrals
+    _, B = cs.evaluate_primitives(start.get_positions(), need_B=True)
+    assert np.linalg.matrix_rank(B, tol=1e-8) == 3 * len(start) - 6
+    assert cs.n_dlc == 3 * len(start) - 6
+
+
+def test_dlc_water_dimer_converges_to_tric_minimum(tmp_path):
+    """Regression: pure DLC used to stall on a water dimer (8 of 12 internal DOF spanned)."""
+    ref, start = _distorted_water_dimer(2.9)
+    calc = AnalyticInternalFFCalculator(ref)
+    final = {}
+    for coord_type in ("tric", "dlc"):
+        atoms = _set_maple_thresholds(start.copy())
+        atoms.calc = calc
+        out = tmp_path / f"{coord_type}.out"
+        job = TRIC(atoms, output=str(out), paras={"coord_type": coord_type, "max_iter": 200, "verbose": 0})
+        job.run()
+        assert job.results["converged"], coord_type
+        assert job.results["energy"] < 1e-6, coord_type
+        assert "switching to TRIC" not in out.read_text()
+        final[coord_type] = atoms.positions.copy()
+    assert _kabsch_rmsd(final["dlc"], final["tric"]) < 1e-2
+
+
+def test_dlc_falls_back_to_tric_when_bridges_cannot_span_space(tmp_path):
+    """Linear O-H...O bridge: no dihedral describes donor spin about the H-bond axis -> TRIC."""
+    acceptor = Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.0, 0.759, -0.588], [0.0, -0.759, -0.588]])
+    donor = Atoms("HOH", positions=[[0.0, 0.0, 1.95], [0.0, 0.0, 2.91], [0.929, 0.0, 3.150]])
+    dimer = acceptor + donor
+    cs = TRICCoordSystem(dimer, use_tric_fragments=False)
+    assert cs.use_tric_fragments
+    assert "switching to TRIC" in cs.fallback_note
+    assert len(cs.frag_trans) == 2 and cs.n_dlc == 3 * len(dimer)
+
+    start = dimer.copy()
+    start.rattle(0.005, seed=4)
+    atoms = _set_maple_thresholds(start)
+    atoms.calc = AnalyticInternalFFCalculator(dimer)
+    out = tmp_path / "linear_dlc.out"
+    job = TRIC(atoms, output=str(out), paras={"coord_type": "dlc", "max_iter": 200, "verbose": 0})
+    job.run()
+    assert job.results["converged"]
+    assert "switching to TRIC" in out.read_text()
+
+
 def test_tric_respects_fix_atoms_exactly(tmp_path):
     ref = molecule("CH3CH2OH")
     calc = AnalyticInternalFFCalculator(ref)
@@ -304,3 +366,75 @@ def test_command_control_tric_dlc_parsing_and_default():
 
     with pytest.raises(ValueError, match="Unknown OPT parameter"):
         CommandControl.from_settings(["#model=aimnet2", "#opt(method=tric, bogus_flag=1)"])
+
+
+@pytest.mark.parametrize("coord_type", ["tric", "dlc"])
+def test_batch_tric_matches_serial_and_batches_evals(tmp_path, coord_type):
+    """BatchTRIC produces identical energies/positions to serial TRIC while batching E/F passes."""
+    from maple.function.calculator.calculator_base import CalcABC
+    from maple.function.dispatcher.optimization.algorithm.TRIC import BatchTRIC
+
+    ref = molecule("CH3CH2OH")
+    inner_ff = AnalyticInternalFFCalculator(ref)
+
+    class _BatchedFFCalc(CalcABC):
+        MODEL_NAMES = ("_test_batched_ff",)
+        MODEL_ENERGY_UNIT = "hartree"
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def __init__(self):
+            super().__init__()
+            self.device = "cpu"
+            self.batch_calls = 0
+            self.max_batch_seen = 0
+
+        def _calculate(self, atoms_list, properties):
+            self.batch_calls += 1
+            self.max_batch_seen = max(self.max_batch_seen, len(atoms_list))
+            es, fs = [], []
+            for at in atoms_list:
+                inner_ff.calculate(at, ["energy", "forces"], all_changes)
+                es.append(float(inner_ff.results["energy"]))
+                fs.append(inner_ff.results["forces"].copy())
+            return {"energy": es, "free_energy": es, "forces": fs}
+
+        def _calculate_batch(self, atoms_list, properties):
+            return self._calculate(atoms_list, properties)
+
+    starts = []
+    for seed in (10, 11, 12, 13):
+        a = _set_maple_thresholds(ref.copy())
+        a.rattle(0.10, seed=seed)
+        starts.append(a)
+
+    # Serial reference
+    serial_calc = _BatchedFFCalc()
+    serial_e, serial_pos, serial_it = [], [], []
+    for i, s in enumerate(starts):
+        a = _set_maple_thresholds(s.copy())
+        a.calc = serial_calc
+        j = TRIC(a, output=str(tmp_path / f"s_{coord_type}_{i}.out"), paras={"coord_type": coord_type, "max_iter": 100, "verbose": 0})
+        j.run()
+        assert j.results["converged"]
+        serial_e.append(float(j.results["energy"]))
+        serial_pos.append(a.positions.copy())
+        serial_it.append(int(j.results["iterations"]))
+
+    # Batched BatchTRIC
+    batch_calc = _BatchedFFCalc()
+    batch_atoms = []
+    for s in starts:
+        a = _set_maple_thresholds(s.copy())
+        a.calc = batch_calc
+        batch_atoms.append(a)
+    outs = [str(tmp_path / f"b_{coord_type}_{i}.out") for i in range(len(starts))]
+    bj = BatchTRIC(batch_atoms, outs, paras={"coord_type": coord_type, "max_iter": 100, "verbose": 0})
+    bj.run()
+
+    assert all(bj.results["converged"])
+    assert bj.results["iterations"] == serial_it
+    assert np.allclose(bj.results["energy"], serial_e, atol=1e-12)
+    for pa, pb in zip(batch_atoms, serial_pos):
+        assert np.allclose(pa.positions, pb, atol=1e-12)
+    assert batch_calc.max_batch_seen == len(starts)
+    assert batch_calc.batch_calls < serial_calc.batch_calls / 2

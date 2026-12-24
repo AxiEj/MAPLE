@@ -39,9 +39,15 @@ def project_out_rigidbody_forces(forces: np.ndarray, positions: np.ndarray, mass
     sqrtm = np.sqrt(masses).reshape(-1, 1)
     r = positions - (positions * masses.reshape(-1, 1)).sum(axis=0) / masses.sum()
     B = np.zeros((N, 3, 6), dtype=np.float64)
-    B[:, 0, 0] = B[:, 1, 1] = B[:, 2, 2] = sqrtm[:, 0]
-    for k in range(3):
-        B[:, :, 3 + k] = np.cross(r, np.eye(3)[k]) * sqrtm
+    sm = sqrtm[:, 0]
+    B[:, 0, 0] = B[:, 1, 1] = B[:, 2, 2] = sm
+    # r x e_0 = (0, r_z, -r_y), r x e_1 = (-r_z, 0, r_x), r x e_2 = (r_y, -r_x, 0)
+    B[:, 1, 3] = r[:, 2] * sm
+    B[:, 2, 3] = -r[:, 1] * sm
+    B[:, 0, 4] = -r[:, 2] * sm
+    B[:, 2, 4] = r[:, 0] * sm
+    B[:, 0, 5] = r[:, 1] * sm
+    B[:, 1, 5] = -r[:, 0] * sm
     U, S, _ = np.linalg.svd(B.reshape(3 * N, 6), full_matrices=False)
     if S.size == 0 or S.max() <= 0.0:
         return forces.copy()
@@ -125,50 +131,81 @@ class GSM(JobABC):
         return float(np.linalg.norm(to_numpy_f64(A.get_positions()) - to_numpy_f64(B.get_positions()), axis=1).mean())
 
     @staticmethod
-    def _endpoint_direct_step(at: Atoms, dir3: np.ndarray, step: float):
-        nrm = np.linalg.norm(dir3)
+    def _endpoint_direct_step(at: Atoms, dir_vec: np.ndarray, step: float):
+        d = np.asarray(dir_vec, dtype=np.float64)
+        if d.size == 3:
+            d = np.broadcast_to(d.reshape(1, 3), (len(at), 3)).copy()
+        else:
+            d = d.reshape(len(at), 3)
+        nrm = float(np.linalg.norm(d))
         if nrm >= 1e-15:
-            at.set_positions(to_numpy_f64(at.get_positions()) + (dir3 / nrm) * float(step))
+            at.set_positions(to_numpy_f64(at.get_positions()) + (d / nrm) * float(step))
 
-    def _mini_relax_perp_lbfgs(self, img: Atoms, tau3: np.ndarray, max_iter: int, gtol: float):
+    @staticmethod
+    def _normalize_tau3N(tau: np.ndarray, n_atoms: int) -> np.ndarray:
+        t = np.asarray(tau, dtype=np.float64)
+        if t.size == 3:
+            t = np.tile(t.reshape(1, 3), (n_atoms, 1)).reshape(-1)
+        else:
+            t = t.reshape(-1)
+        nrm = float(np.linalg.norm(t))
+        return np.zeros_like(t) if nrm < 1e-15 else (t / nrm)
+
+    def _mini_relax_perp_lbfgs(
+        self,
+        img: Atoms,
+        tau: np.ndarray,
+        max_iter: int,
+        gtol: float,
+        init_ef: Optional[Tuple[float, np.ndarray]] = None,
+    ) -> Tuple[float, np.ndarray]:
         masses = to_numpy_f64(img.get_masses())
-        tau3N = np.tile(tau3.reshape(1, 3), (len(img), 1)).reshape(-1)
+        tau3N = self._normalize_tau3N(tau, len(img))
         proj = lambda v: v - float(np.dot(v, tau3N)) * tau3N
 
         def eg(xv):
             img.set_positions(xv.reshape(-1, 3))
             E, F = energy_forces_single(img.calc, img)
-            return E, proj(-project_out_rigidbody_forces(F, xv.reshape(-1, 3), masses).reshape(-1))
+            return float(E), F, proj(-project_out_rigidbody_forces(F, xv.reshape(-1, 3), masses).reshape(-1))
 
         lb = LBFGSDriver(m=5, curvature=70.0, maxstep=0.1)
         x = to_numpy_f64(img.get_positions()).reshape(-1).copy()
-        _, g = eg(x)
+        if init_ef is not None:
+            E, F = float(init_ef[0]), to_numpy_f64(init_ef[1])
+            g = proj(-project_out_rigidbody_forces(F, x.reshape(-1, 3), masses).reshape(-1))
+        else:
+            E, F, g = eg(x)
         for _ in range(max_iter):
             if lb.should_stop(g, fmax_th=gtol, frms_th=gtol * 0.5):
                 break
             x_new = x + lb.step_limit(proj(lb.two_loop(g)))
-            _, g_new = eg(x_new)
+            E_new, F_new, g_new = eg(x_new)
             lb.update(x_new - x, g_new - g)
-            x, g = x_new, g_new
+            x, E, F, g = x_new, E_new, F_new, g_new
         img.set_positions(x.reshape(-1, 3))
+        img.info["_gsm_energy"] = float(E)
+        return float(E), F
 
-    def _predict_and_relax_one(self, last_img: Atoms, dir3: np.ndarray, E_last: float, label: str) -> Tuple[Atoms, float, float]:
-        p, dir3 = self.params, self._unit(dir3)
+    def _predict_and_relax_one(self, last_img: Atoms, dir_vec: np.ndarray, E_last: float, label: str) -> Tuple[Atoms, float, float]:
+        p = self.params
         masses = to_numpy_f64(last_img.get_masses())
         pos_last = to_numpy_f64(last_img.get_positions())
-        tau3N = np.tile(dir3.reshape(1, 3), (len(last_img), 1)).reshape(-1)
+        tau3N = self._normalize_tau3N(dir_vec, len(last_img))
+        dir_mat = tau3N.reshape(-1, 3)
         ds = p.grow_step
         while True:
             trial = self._copy_with_inherit(last_img)
-            trial.set_positions(pos_last + ds * dir3.reshape(1, 3))
+            trial.set_positions(pos_last + ds * dir_mat)
             E_pred, Fraw = energy_forces_single(trial.calc, trial)
             Frb = project_out_rigidbody_forces(Fraw, to_numpy_f64(trial.get_positions()), masses).reshape(-1)
             maxF_pred = float(np.max(np.abs(Frb - float(np.dot(Frb, tau3N)) * tau3N)))
             if ((E_pred - E_last) > p.grow_energy_tol or maxF_pred > 10.0 * p.grow_relax_tol) and ds > p.grow_step_min:
                 ds = max(ds * p.grow_backtrack, p.grow_step_min)
                 continue
-            self._mini_relax_perp_lbfgs(trial, dir3, max_iter=p.grow_relax_iters, gtol=p.grow_relax_tol)
-            Frb = project_out_rigidbody_forces(to_numpy_f64(trial.get_forces()).reshape(-1, 3), to_numpy_f64(trial.get_positions()), masses).reshape(-1)
+            _, F_rel = self._mini_relax_perp_lbfgs(
+                trial, tau3N, max_iter=p.grow_relax_iters, gtol=p.grow_relax_tol, init_ef=(E_pred, Fraw)
+            )
+            Frb = project_out_rigidbody_forces(to_numpy_f64(F_rel).reshape(-1, 3), to_numpy_f64(trial.get_positions()), masses).reshape(-1)
             return trial, ds, float(np.max(np.abs(Frb - float(np.dot(Frb, tau3N)) * tau3N)))
 
     def restart_run(self, images: List[Atoms], hei_idx: int, base_prefix: str):
@@ -248,11 +285,21 @@ class GSM(JobABC):
             return self._finish_path(self.input_images, base)
 
         L, R_ = [self._copy_with_inherit(self.atoms_R)], [self._copy_with_inherit(self.atoms_P)]
-        cR, cP = R.mean(axis=0), P_al.mean(axis=0)
-        newL, _, _ = self._predict_and_relax_one(L[-1], self._unit(cP - cR), float(L[-1].get_potential_energy(force_consistent=True)), "L")
+        L[0].info["_gsm_energy"] = float(ep_E[0])
+        R_[0].info["_gsm_energy"] = float(ep_E[1])
+        d_RP = self._normalize_tau3N(P_al - R, len(self.atoms_R))
+        newL, _, _ = self._predict_and_relax_one(L[-1], d_RP, float(ep_E[0]), "L")
         L.append(newL)
-        newR, _, _ = self._predict_and_relax_one(R_[-1], self._unit(cR - cP), float(R_[-1].get_potential_energy(force_consistent=True)), "R")
+        newR, _, _ = self._predict_and_relax_one(R_[-1], -d_RP, float(ep_E[1]), "R")
         R_.append(newR)
+
+        def _cached_energy(img: Atoms) -> float:
+            e = img.info.get("_gsm_energy")
+            if e is not None:
+                return float(e)
+            val = float(img.get_potential_energy(force_consistent=True))
+            img.info["_gsm_energy"] = val
+            return val
 
         log_info(["\nStarting GSM growth (two-ended, adaptive):\n",
                   "GrowIter   d_min(Ang)      thr   |L|  |R|   dsL    dsR   max|F_perp|_L  max|F_perp|_R\n"], self.output)
@@ -261,15 +308,17 @@ class GSM(JobABC):
         def ew_tan_end(chain):
             if len(chain) < 2:
                 return None
-            v = to_numpy_f64(chain[-1].get_positions()) - to_numpy_f64(chain[-2].get_positions())
-            if np.linalg.norm(v) < 1e-14:
+            v = (to_numpy_f64(chain[-1].get_positions()) - to_numpy_f64(chain[-2].get_positions())).reshape(-1)
+            nrm = float(np.linalg.norm(v))
+            if nrm < 1e-14:
                 return None
-            return self._unit((float(chain[-1].get_potential_energy(force_consistent=True)) - float(chain[-2].get_potential_energy(force_consistent=True))) * v.mean(axis=0))
+            return v / nrm
 
         def try_side(chain, other_end, dir3, label, d_old, base_step):
             p.grow_step = max(0.1 * d_old, p.grow_step_min) if d_old < near_cut else base_step
+            e_end = _cached_energy(chain[-1])
             for r in range(4):
-                cand, ds_t, fp_t = self._predict_and_relax_one(chain[-1], dir3, float(chain[-1].get_potential_energy(force_consistent=True)), label)
+                cand, ds_t, fp_t = self._predict_and_relax_one(chain[-1], dir3, e_end, label)
                 if self._min_image_distance(cand, other_end) <= d_old * (1.0 + dmin_tol) or ds_t <= p.grow_step_min or r == 3:
                     return cand, ds_t, fp_t
                 p.grow_step = max(p.grow_step * p.grow_backtrack, p.grow_step_min)
@@ -286,11 +335,14 @@ class GSM(JobABC):
                     if t3 is not None:
                         self._mini_relax_perp_lbfgs(chain[-1], t3, max_iter=p.grow_relax_iters, gtol=p.grow_relax_tol)
 
-            connL3 = self._unit((to_numpy_f64(R_[-1].get_positions()) - to_numpy_f64(L[-1].get_positions())).mean(axis=0))
+            connL3 = self._normalize_tau3N(to_numpy_f64(R_[-1].get_positions()) - to_numpy_f64(L[-1].get_positions()), len(L[-1]))
             connR3 = -connL3
-            tauL3, tauR3 = ew_tan_end(L) if ew_tan_end(L) is not None else connL3, ew_tan_end(R_) if ew_tan_end(R_) is not None else connR3
+            tL_end, tR_end = ew_tan_end(L), ew_tan_end(R_)
+            tauL3 = tL_end if tL_end is not None else connL3
+            tauR3 = tR_end if tR_end is not None else connR3
             beta = max(p.guide_conn_min, max(0.0, 1.0 - d_old / p.guide_d_switch))
-            dirL3, dirR3 = self._unit((1.0 - beta) * tauL3 + beta * connL3), self._unit((1.0 - beta) * tauR3 + beta * connR3)
+            dirL3 = self._normalize_tau3N((1.0 - beta) * tauL3 + beta * connL3, len(L[-1]))
+            dirR3 = self._normalize_tau3N((1.0 - beta) * tauR3 + beta * connR3, len(R_[-1]))
 
             saved = p.grow_step
             candL, dsL, fpL = try_side(L, R_[-1], dirL3, "L", d_old, saved) if (grow_L and len(L) >= 2) else (None, 0.0, 0.0)
@@ -313,11 +365,11 @@ class GSM(JobABC):
                 for _ in range(3):
                     p.grow_step = max(p.grow_step * 0.5, p.grow_step_min)
                     if grow_L and len(L) >= 2:
-                        tL, dL, fL = self._predict_and_relax_one(L[-1], dirL3, float(L[-1].get_potential_energy(force_consistent=True)), "L")
+                        tL, dL, fL = self._predict_and_relax_one(L[-1], dirL3, _cached_energy(L[-1]), "L")
                         if self._min_image_distance(tL, R_[-1]) <= d_old * (1.0 + dmin_tol):
                             candL, dsL, fpL = tL, dL, fL
                     if grow_R and len(R_) >= 2:
-                        tR, dR, fR = self._predict_and_relax_one(R_[-1], dirR3, float(R_[-1].get_potential_energy(force_consistent=True)), "R")
+                        tR, dR, fR = self._predict_and_relax_one(R_[-1], dirR3, _cached_energy(R_[-1]), "R")
                         if self._min_image_distance(L[-1], tR) <= d_old * (1.0 + dmin_tol):
                             candR, dsR, fpR = tR, dR, fR
                     c_try = _best_opt(candL, candR)

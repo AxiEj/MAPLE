@@ -112,12 +112,44 @@ def _shrink_value(v):
     if isinstance(v, str):
         return [v[:-1], v[1:]] if len(v) > 1 else []
     if isinstance(v, list):
-        return [v[:len(v) // 2], v[1:]] if len(v) > 1 else []
+        cands = [v[:len(v) // 2], v[1:]] if len(v) > 1 else []
+        if len(v) == 1:
+            cands.append([])
+        return cands
+    if isinstance(v, tuple):
+        out = []
+        for idx, elem in enumerate(v):
+            for cand in _shrink_value(elem)[:2]:
+                out.append(v[:idx] + (cand,) + v[idx + 1:])
+        return out
+    if isinstance(v, dict):
+        if not v:
+            return []
+        keys = list(v.keys())
+        return [{k: v[k] for k in keys if k != drop} for drop in keys[:4]]
+    if isinstance(v, np.ndarray):
+        if v.size == 0 or not np.issubdtype(v.dtype, np.number):
+            return []
+        cands = []
+        if np.any(v != 0):
+            cands.append(np.zeros_like(v))
+            if np.issubdtype(v.dtype, np.floating):
+                cands.append(v * 0.5)
+        if v.ndim >= 1 and v.shape[0] > 1:
+            cands.append(v[: v.shape[0] // 2].copy())
+        return cands
+    if isinstance(v, Atoms):
+        pos = v.get_positions()
+        if len(v) == 0 or not np.any(pos != 0):
+            return []
+        half = v.copy()
+        half.set_positions(pos * 0.5)
+        return [half]
     return []
 
 
 def run_property(gen_fn, prop_fn, *, trials: int = 40, seed: int = 20261206):
-    """Run prop_fn(*gen_fn(rng)) for `trials` seeded cases; shrink failing inputs."""
+    """Run prop_fn(*gen_fn(rng)) for `trials` seeded cases; multi-pass shrink failing inputs."""
     rng = random.Random(seed)
     np_rng = np.random.default_rng(seed)
     for t in range(trials):
@@ -128,15 +160,20 @@ def run_property(gen_fn, prop_fn, *, trials: int = 40, seed: int = 20261206):
             prop_fn(*args)
         except Exception as exc:
             best = list(args)
-            for idx in range(len(best)):
-                for cand in _shrink_value(best[idx]):
-                    trial_args = list(best)
-                    trial_args[idx] = cand
-                    try:
-                        prop_fn(*trial_args)
-                    except Exception:
-                        best = trial_args
-                        break
+            for _ in range(4):
+                improved = False
+                for idx in range(len(best)):
+                    for cand in _shrink_value(best[idx]):
+                        trial_args = list(best)
+                        trial_args[idx] = cand
+                        try:
+                            prop_fn(*trial_args)
+                        except Exception:
+                            best = trial_args
+                            improved = True
+                            break
+                if not improved:
+                    break
             raise AssertionError(
                 f"Property falsified on trial {t} (seed={seed}); shrunk counterexample={tuple(best)!r}: {exc}"
             ) from exc
@@ -202,6 +239,23 @@ HISTORICAL_BUG_COVERAGE = {
     "fa708712": "test_prop_neb_tangent_orthogonality_dynamic_k_and_kabsch",
     "87757741": "test_prop_diis_and_sdcg_matched_history",
     "e600e705": "test_prop_inline_coordinates_and_constraints_roundtrip",
+    # Post-31774c16 & Round-2/3 bug fixes
+    "09af530a": "test_prop_ce1_to_ce12_universal_invariants",
+    "beed312f": "test_stateful_md_restart_dcd_machine",
+    "cfc99fdc": "test_prop_post_31774c16_scientific_fixes",
+    "0130c54d": "test_prop_post_31774c16_scientific_fixes",
+    "0ca5bb25": "test_prop_post_31774c16_scientific_fixes",
+    "98acdb8f": "test_prop_post_31774c16_scientific_fixes",
+    "1d9ad48d": "test_prop_post_31774c16_scientific_fixes",
+    "e0c4664a": "test_prop_post_31774c16_scientific_fixes",
+    "688095d7": "test_stateful_optimizer_step_machine",
+    "ecb948e1": "test_stateful_optimizer_step_machine",
+    "9a0f9a16": "test_prop_screen_pbc_and_cache_domain_invariants",
+    "20cae27d": "test_prop_screen_pbc_and_cache_domain_invariants",
+    "9ad838db": "test_stateful_optimizer_step_machine",
+    "10401146": "test_stateful_md_restart_dcd_machine",
+    "0cebbb29": "test_stateful_calculator_cache_machine",
+    "6108e861": "test_stateful_calculator_cache_machine",
 }
 
 
@@ -501,7 +555,12 @@ def test_prop_all_native_hvp_overrides_guard_gas_only():
                 calls = {n.func.attr for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
                 assert "_native_hvp_is_gas_only" in calls, f"{py}: get_hvp missing _native_hvp_is_gas_only guard"
                 overrides.append(py.name)
-    assert len(overrides) >= 9
+    assert len(overrides) >= 7
+    from maple.function.calculator.mace._mace_calculator import MACECalculator, _MACEBaseCalculator
+    from maple.function.calculator.mace._mace_general_calculator import MACEModelCalculator
+    from maple.function.calculator.mace._macepol_calculator import MACEPolCalculator
+    for cls in (MACECalculator, MACEModelCalculator, MACEPolCalculator):
+        assert cls.get_hvp is _MACEBaseCalculator.get_hvp
 
     # Runtime property: bound additive_correction or solvent_correction always refuses native get_hvp
     calc = HarmonicDiatomicCalc()
@@ -1399,9 +1458,378 @@ def test_prop_irc_hessian_updates_symmetry_and_secant():
     run_property(gen, prop, trials=45)
 
 
+def test_prop_shrinker_supports_arrays_dicts_tuples_and_atoms():
+    """Meta-test: upgraded property shrinker simplifies ndarray, dict, tuple, and ASE Atoms."""
+    arr = np.array([[1.0, 2.0], [3.0, 4.0]])
+    cands_arr = _shrink_value(arr)
+    assert any(np.all(c == 0) for c in cands_arr) and any(c.shape[0] == 1 for c in cands_arr)
+    cands_dict = _shrink_value({"a": 1, "b": 2})
+    assert {"a": 1} in cands_dict or {"b": 2} in cands_dict
+    cands_tup = _shrink_value((4, 8))
+    assert any(t[0] < 4 for t in cands_tup)
+    at = Atoms("H2", positions=[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    cands_at = _shrink_value(at)
+    assert len(cands_at) == 1 and np.allclose(cands_at[0].positions, at.positions * 0.5)
+
+
+def test_prop_ce1_to_ce12_universal_invariants():
+    """Commit 09af530a: randomized universal invariants for CRescale Jacobian, GPU cap, and DCD layouts."""
+    from maple.function.calculator.uma._uma_calculator import UMACalculator, UMA_GPU_DEFAULT_CAP_FRACTION
+    from maple.function.dispatcher.md.barostat.crescale import CRescaleBarostat
+
+    def gen_cap(rng, _):
+        total = rng.randint(4, 80) * (1024 ** 3)
+        own = rng.randint(0, total // 2)
+        other = rng.randint(0, (total - own) // 2)
+        free = total - own - other
+        return free, total, own
+
+    def prop_cap(free, total, own):
+        cap = UMACalculator._resolve_default_gpu_cap_bytes(free, total, own)
+        assert own <= cap <= total
+        expected = min(total, own + int(UMA_GPU_DEFAULT_CAP_FRACTION * free))
+        assert abs(cap - expected) <= max(1.0, 1e-6 * total)
+
+    run_property(gen_cap, prop_cap, trials=40)
+
+    class _IsoStressCalc(Calculator):
+        implemented_properties = ["energy", "forces", "stress"]
+
+        def __init__(self, stress_val):
+            super().__init__()
+            self.stress_val = stress_val
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            self.results = {
+                "energy": 0.0,
+                "forces": np.zeros((len(atoms), 3)),
+                "stress": np.array([self.stress_val, self.stress_val, self.stress_val, 0.0, 0.0, 0.0]),
+            }
+
+    def gen_cr(rng, np_rng):
+        box = rng.uniform(6.0, 20.0)
+        stress_val = rng.uniform(-0.2, 0.2)
+        vel = np_rng.normal(scale=1e-3, size=(3, 3))
+        seed = rng.randint(0, 10000)
+        return box, stress_val, vel, seed
+
+    def prop_cr(box, stress_val, vel, seed):
+        at = Atoms("Ar3", positions=[[1, 1, 1], [3, 2, 2], [2, 4, 3]], cell=[box] * 3, pbc=True)
+        at.calc = _IsoStressCalc(stress_val)
+        baro = CRescaleBarostat(at, pressure=1.0, temperature=300.0, tau_p=50.0, timestep=0.5, rng=np.random.default_rng(seed))
+        v = vel.copy()
+        vol0 = at.get_volume()
+        baro.apply(v)
+        mu = (at.get_volume() / vol0) ** (1.0 / 3.0)
+        assert np.allclose(v, vel / mu, rtol=1e-11, atol=1e-14)
+
+    run_property(gen_cr, prop_cr, trials=30)
+
+
+def test_prop_post_31774c16_scientific_fixes(tmp_path):
+    """Commits cfc99fdc, 0130c54d, 0ca5bb25, 98acdb8f, 1d9ad48d, e0c4664a: universal randomized checks."""
+    from maple.function.dispatcher.frequency.frequency import C, CM_TO_M, H as H_P, MWFrequency, NA
+    from maple.function.dispatcher.irc.algorithm._base import IRCBase, masses_D
+    from maple.function.dispatcher.ts.algorithm.string import GSM
+    from maple.function.dispatcher.parmfit.utils.Seminario import apply_seminario
+    from maple.function.dispatcher.parmfit.utils.mSeminario import apply_mseminario
+    from maple.function.dispatcher.parmfit.utils.readparm import Angle, Bond
+
+    # 1. GSM 3N tangent unit norm + orthogonal idempotent projection (e0c4664a)
+    def gen_gsm(rng, np_rng):
+        n = rng.randint(2, 10)
+        r = np_rng.normal(size=(n, 3))
+        p = r + np_rng.normal(scale=0.5, size=(n, 3))
+        if np.linalg.norm(p - r) < 1e-4:
+            p[0, 0] += 1.0
+        v = np_rng.normal(size=(n * 3,))
+        return r, p, v
+
+    def prop_gsm(r, p, v):
+        tau = GSM._normalize_tau3N(p - r, len(r))
+        assert np.isclose(np.linalg.norm(tau), 1.0, atol=1e-12)
+        pv = v - float(np.dot(v, tau)) * tau
+        ppv = pv - float(np.dot(pv, tau)) * tau
+        assert abs(float(np.dot(pv, tau))) < 1e-11
+        assert np.allclose(ppv, pv, atol=1e-11)
+
+    run_property(gen_gsm, prop_gsm, trials=40)
+
+    # 2. MRRHO (ilowfreq=3) ZPE damping strictly equals sum_i w_i * ZPE_i (0130c54d)
+    h2o = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+    out = tmp_path / "freq_prop.out"; out.write_text("")
+    mw3 = MWFrequency(str(out), h2o, ilowfreq=3, temperature=298.15)
+
+    def gen_freqs(rng, np_rng):
+        return np_rng.uniform(5.0, 3500.0, size=rng.randint(1, 8))
+
+    def prop_mrrho(freqs):
+        th = mw3.compute_thermo(np.concatenate([np.zeros(6), freqs]))
+        w = 1.0 / (1.0 + (100.0 / freqs) ** 4)
+        zpe_each = 0.5 * H_P * C * NA * (freqs / CM_TO_M) * 1e-3
+        assert np.isclose(th.zpe_kjmol, float(np.sum(w * zpe_each)), rtol=1e-10)
+
+    run_property(gen_freqs, prop_mrrho, trials=35)
+
+    # 3. Linear-angle Seminario / mSeminario SO(3) rotation invariance & non-negative clamping (1d9ad48d)
+    def gen_rot(_, np_rng):
+        Q, _ = np.linalg.qr(np_rng.normal(size=(3, 3)))
+        if np.linalg.det(Q) < 0:
+            Q[:, 0] *= -1
+        return Q
+
+    # Build SPD 9x9 Hessian for linear A-B-C molecule
+    rng_h = np.random.default_rng(7)
+    A_m = rng_h.normal(size=(9, 9))
+    H_spd = (A_m.T @ A_m + 0.5 * np.eye(9)) * 0.01
+    pos0 = np.array([[-1.16, 0.0, 0.0], [0.0, 0.0, 0.0], [1.16, 0.0, 0.0]])
+    at0 = Atoms("OCO", positions=pos0)
+    _, angs_s0 = apply_seminario(at0, H_spd, [Bond((1, 2), ("o", "c")), Bond((2, 3), ("c", "o"))], [Angle((1, 2, 3), ("o", "c", "o"))])
+    _, angs_m0 = apply_mseminario(at0, H_spd, [Bond((1, 2), ("o", "c")), Bond((2, 3), ("c", "o"))], [Angle((1, 2, 3), ("o", "c", "o"))])
+    k_s0, k_m0 = angs_s0[0].kTheta, angs_m0[0].kTheta
+
+    def prop_sem_rot(R):
+        R_blk = np.kron(np.eye(3), R)
+        at_r = Atoms("OCO", positions=pos0 @ R.T)
+        H_r = R_blk @ H_spd @ R_blk.T
+        _, as_r = apply_seminario(at_r, H_r, [Bond((1, 2), ("o", "c")), Bond((2, 3), ("c", "o"))], [Angle((1, 2, 3), ("o", "c", "o"))])
+        _, am_r = apply_mseminario(at_r, H_r, [Bond((1, 2), ("o", "c")), Bond((2, 3), ("c", "o"))], [Angle((1, 2, 3), ("o", "c", "o"))])
+        assert abs(as_r[0].kTheta - k_s0) / max(k_s0, 1.0) < 0.005
+        assert abs(am_r[0].kTheta - k_m0) / max(k_m0, 1.0) < 0.005
+
+    run_property(gen_rot, prop_sem_rot, trials=20)
+
+    # 4. IRC cache hit always syncs atoms.positions (0ca5bb25)
+    class _ZeroCalc(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            self.results = {"energy": 0.0, "free_energy": 0.0, "forces": np.zeros((len(atoms), 3))}
+
+    class _IRCSub(IRCBase):
+        def run(self):
+            pass
+
+    def gen_irc_pos(_, np_rng):
+        return np_rng.normal(size=(3, 3)), np_rng.normal(size=(3, 3))
+
+    def prop_irc_sync(p1, p2):
+        at = Atoms("H3", positions=p1)
+        at.calc = _ZeroCalc()
+        irc = _IRCSub(at, str(tmp_path / "irc_prop.out"))
+        irc._D = masses_D(at)
+        q1 = irc._mw_from_cart(p1.reshape(-1))
+        irc._energy_forces_from_mw(q1)
+        at.set_positions(p2)
+        irc._energy_forces_from_mw(q1)
+        assert np.allclose(at.positions, p1, atol=1e-12)
+
+    run_property(gen_irc_pos, prop_irc_sync, trials=25)
+
+
+def test_prop_screen_pbc_and_cache_domain_invariants():
+    """Commits 9a0f9a16 & 20cae27d: random PBC metric volume, Boltzmann shift/ordering, device cache keys."""
+    from ase.geometry import cellpar_to_cell
+    from maple.function.calculator.set_calculator import _normalize_cache_device
+    from maple.function.dispatcher.conformer_screen import _boltzmann_weights, deduplicate_conformers
+
+    # 1. PBC validation matches ASE cellpar_to_cell validity without crashing
+    def gen_cell(rng, _):
+        a, b, c = rng.uniform(5.0, 20.0), rng.uniform(5.0, 20.0), rng.uniform(5.0, 20.0)
+        al, be, ga = rng.uniform(10.0, 170.0), rng.uniform(10.0, 170.0), rng.uniform(10.0, 170.0)
+        return a, b, c, al, be, ga
+
+    def prop_pbc(a, b, c, al, be, ga):
+        cmd = f"#pbc({a:.3f},{b:.3f},{c:.3f},{al:.3f},{be:.3f},{ga:.3f})"
+        ca, cb, cg = math.cos(math.radians(al)), math.cos(math.radians(be)), math.cos(math.radians(ga))
+        valid_geom = (
+            al + be + ga < 360.0
+            and al + be > ga and be + ga > al and ga + al > be
+            and (1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg) > 1e-12
+        )
+        if valid_geom:
+            cc = CommandControl.from_settings(["#model=aimnet2", cmd, "#sp"])
+            cell = cellpar_to_cell(cc.get("pbc"))
+            assert abs(np.linalg.det(cell)) > 1e-6
+        else:
+            with pytest.raises(ValueError, match="PBC"):
+                CommandControl.from_settings(["#model=aimnet2", cmd, "#sp"])
+
+    run_property(gen_cell, prop_pbc, trials=60)
+
+    # 2. Boltzmann weights: shift-invariant, sum == 100, monotone decreasing in energy
+    def gen_boltz(rng, np_rng):
+        n = rng.randint(2, 10)
+        es = np_rng.uniform(-500.0, -499.98, size=n)
+        shift = rng.uniform(-1000.0, 1000.0)
+        temp = rng.uniform(50.0, 1000.0)
+        return es, shift, temp
+
+    def prop_boltz(es, shift, temp):
+        w1 = _boltzmann_weights(es, temp)
+        w2 = _boltzmann_weights(es + shift, temp)
+        assert np.allclose(w1, w2, rtol=1e-8, atol=1e-8)
+        assert np.isclose(np.sum(w1), 100.0, atol=1e-10)
+        order = np.argsort(es)
+        assert np.all(np.diff(w1[order]) <= 1e-12)
+
+    run_property(gen_boltz, prop_boltz, trials=40)
+
+    # 3. Device alias cache normalization
+    for idx in range(4):
+        expected = f"cuda:{idx}"
+        for alias in (f"cuda:{idx}", f"cuda{idx}", f"gpu:{idx}", f"gpu{idx}", f" GPU{idx} "):
+            assert _normalize_cache_device(alias) == expected
+
+
+def test_stateful_calculator_cache_machine(tmp_path):
+    """Stateful machine (0cebbb29, 6108e861, 20cae27d): random cache reuse & isolation across device aliases."""
+    from maple.function.calculator.set_calculator import (
+        SetCalculator,
+        clear_calculator_cache,
+        get_calculator_cache_stats,
+    )
+
+    class _MockCalc(CalcABC):
+        MODEL_NAMES = ("_mock_stateful",)
+        MODEL_ENERGY_UNIT = "hartree"
+        SUPPORTED_HESSIAN_MODES = ("analytic", "numerical")
+        OPTION_KEYS = ("hessian",)
+        build_calls = 0
+
+        def __init__(self, device="cpu", model="_mock_stateful", implicit="none", solvent="none", **_kw):
+            super().__init__()
+            type(self).build_calls += 1
+            self.device = device
+            self.model = model
+            self.hessian = "analytic"
+            self.results = {"energy": -42.0}
+
+        @classmethod
+        def build_kwargs_from_options(cls, model_name, options, resolved_model_path=None):
+            return {}
+
+        def _calculate(self, atoms_list, properties):
+            return {"energy": [-1.0 for _ in atoms_list]}
+
+    clear_calculator_cache()
+    rng = random.Random(20261213)
+    dev_groups = [("cuda", "cuda:0", "gpu", "gpu0", "gpu:0"), ("cuda:1", "gpu1", "gpu:1"), ("cpu", "cpu:0")]
+    seen_groups = set()
+    with patch.object(SetCalculator, "_discover_calculator_class", return_value=_MockCalc):
+        for step in range(30):
+            g_idx = rng.randrange(len(dev_groups))
+            dev = rng.choice(dev_groups[g_idx])
+            sc = SetCalculator(device=dev, model="_mock_stateful", output=str(tmp_path / f"c{step}.out"), reuse_cache=True)
+            calc = sc.set_calculator()
+            # Dirty per-job state must be cleared on every cache hit
+            if g_idx in seen_groups:
+                assert calc.results == {} and calc.atoms is None
+            seen_groups.add(g_idx)
+            calc.results = {"stale": step}
+            calc.atoms = Atoms("H")
+    stats = get_calculator_cache_stats()
+    assert _MockCalc.build_calls == len(seen_groups)
+    assert stats["misses"] == len(seen_groups)
+    assert stats["hits"] == 30 - len(seen_groups)
+    clear_calculator_cache()
+
+
+def test_stateful_md_restart_dcd_machine(tmp_path):
+    """Stateful machine (beed312f, 10401146): randomized multi-segment DCD write/append & header invariants."""
+    import struct
+    from maple.function.dispatcher.md.dcd_writer import DCDWriter
+
+    mda_dcd = pytest.importorskip("MDAnalysis.coordinates.DCD")
+
+    def gen(rng, _):
+        is_pbc = rng.choice([False, True])
+        dt = rng.choice([0.25, 0.5, 1.0, 2.0])
+        save_every = rng.choice([1, 2, 5, 10])
+        seg_lens = [rng.randint(1, 4) for _ in range(rng.randint(2, 4))]
+        return is_pbc, dt, save_every, seg_lens
+
+    def prop(is_pbc, dt, save_every, seg_lens):
+        path = tmp_path / f"sm_{is_pbc}_{dt}_{save_every}_{len(seg_lens)}.dcd"
+        at = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]],
+                   cell=[11.0, 12.0, 13.0] if is_pbc else None, pbc=is_pbc)
+        expected_pos = []
+        step = 0
+        for s_idx, n_fr in enumerate(seg_lens):
+            ctx = (
+                DCDWriter(path, natoms=3, timestep=dt, is_periodic=is_pbc, first_step=0, save_interval=save_every)
+                if s_idx == 0
+                else DCDWriter.open_for_append(path)
+            )
+            with ctx as w:
+                for _ in range(n_fr):
+                    step += save_every
+                    at.positions = at.positions + 0.01
+                    expected_pos.append(at.positions.copy())
+                    w.write_frame(at, step=step)
+        hdr = path.read_bytes()[4:88]
+        assert struct.unpack_from("<i", hdr, 36)[0] == 0  # NAMNF == 0
+        reader = mda_dcd.DCDReader(str(path))
+        assert reader.n_frames == len(expected_pos)
+        for idx, ts in enumerate(reader):
+            assert np.isclose(ts.time, (idx + 1) * save_every * dt / 1000.0, rtol=1e-4)
+            assert np.allclose(ts.positions, expected_pos[idx], atol=1e-4)
+        reader.close()
+
+    run_property(gen, prop, trials=12)
+
+
+def test_stateful_optimizer_step_machine(tmp_path):
+    """Stateful machine (688095d7, ecb948e1, 9ad838db): random molecules/cliffs/FixAtoms/coord_types."""
+    from maple.function.dispatcher.optimization.algorithm.TRIC import TRIC, TRICCoordSystem
+
+    def gen(rng, np_rng):
+        coord_type = rng.choice(["tric", "dlc"])
+        fix_first = rng.choice([False, True])
+        rattle = np_rng.normal(scale=0.06, size=(3, 3))
+        return coord_type, fix_first, rattle
+
+    ref = Atoms("H2O", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]])
+
+    class _HarmonicWater(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            p = atoms.get_positions()
+            pairs = [(0, 1, 0.96, 0.35), (0, 2, 0.96, 0.35), (1, 2, float(np.linalg.norm(ref.positions[2] - ref.positions[1])), 0.15)]
+            e = 0.0
+            f = np.zeros_like(p)
+            for i, j, r0, k in pairs:
+                d = p[j] - p[i]
+                r = float(np.linalg.norm(d))
+                e += 0.5 * k * (r - r0) ** 2
+                fv = k * (r - r0) * (d / max(r, 1e-12))
+                f[i] += fv
+                f[j] -= fv
+            self.results = {"energy": e, "free_energy": e, "forces": f}
+
+    def prop(coord_type, fix_first, rattle):
+        at = ref.copy()
+        at.positions += rattle
+        pos0 = at.positions.copy()
+        if fix_first:
+            at.set_constraint(FixAtoms(indices=[0]))
+        at.calc = _HarmonicWater()
+        e0 = at.get_potential_energy()
+        out = tmp_path / f"opt_{coord_type}_{fix_first}.out"
+        out.write_text("")
+        job = TRIC(at, str(out), paras={"coord_type": coord_type, "max_iter": 40, "verbose": 0})
+        job.run()
+        assert job.results["energy"] <= e0 + 1e-8
+        if fix_first:
+            assert np.max(np.abs(at.positions[0] - pos0[0])) == 0.0
+
+    run_property(gen, prop, trials=16)
+
+
 def test_historical_bug_manifest_completeness():
     """Every commit recorded in HISTORICAL_BUG_COVERAGE maps to an executable test in this module."""
     g = globals()
-    assert len(HISTORICAL_BUG_COVERAGE) >= 50
+    assert len(HISTORICAL_BUG_COVERAGE) >= 65
     for sha, fn_name in HISTORICAL_BUG_COVERAGE.items():
         assert fn_name in g and callable(g[fn_name]), f"Missing test {fn_name} for commit {sha}"

@@ -5,7 +5,9 @@ import hashlib
 import importlib
 import os
 import tempfile
+import threading
 import warnings
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Literal
@@ -21,6 +23,7 @@ try:
     from fairchem.core import pretrained_mlip
     from fairchem.core._config import CACHE_DIR
     from fairchem.core.calculate.ase_calculator import AtomicData, FAIRChemCalculator, UMATask
+    from fairchem.core.common.distutils import CURRENT_DEVICE_TYPE_STR
     from fairchem.core.datasets.atomic_data import atomicdata_list_to_batch
     from fairchem.core.units.mlip_unit import load_predict_unit
     from fairchem.core.units.mlip_unit.api.inference import InferenceSettings as FairChemInferenceSettings
@@ -29,6 +32,7 @@ try:
 except ImportError:
     raise ImportError("fairchem-core is not installed. Please install it first.")
 
+from ...device import checked_cuda_name
 from .._batch import _oom
 from ..calculator_base import (
     EV2HARTREE,
@@ -52,6 +56,7 @@ SUPPORTED_UMA_TASKS = {"omol", "omat", "oc20", "odac", "omc", "oc22", "oc25"}
 PERIODIC_UMA_TASKS = SUPPORTED_UMA_TASKS - {"omol"}
 SUPPORTED_UMA_INFERENCE = {"default", "turbo", "fp32_fast", "fp32_gpu", "fp32_turbo"}
 CUDA_ONLY_UMA_INFERENCE = {"turbo", "fp32_gpu", "fp32_turbo"}
+_FAIRCHEM_DEVICE_BINDING_LOCK = threading.RLock()
 
 # GPU default and CPU fallback for FAIR Chemistry's inference path. "default"
 # is the general-purpose backend; "turbo" speeds up fixed-composition workloads
@@ -145,13 +150,10 @@ class UMACalculator(FAIRChemCalculator):
 
     @staticmethod
     def _normalize_device(device):
-        # FAIR Chemistry's MLIP unit accepts only "cpu" or "cuda".
-        # Keep UMA's historical behavior: CUDA-like requests use the CUDA
-        # backend token, while other strings fall back to CPU.
-        device_name = str(device).lower()
-        if device_name.startswith("cuda") and torch.cuda.is_available():
-            return "cuda"
-        return "cpu"
+        device_name = str(device).strip().lower()
+        if device_name == "cpu":
+            return device_name
+        return checked_cuda_name(device_name)
 
     @staticmethod
     def _resolve_inference_settings(inference_settings, device: str):
@@ -211,31 +213,41 @@ class UMACalculator(FAIRChemCalculator):
         device = UMACalculator._normalize_device(device)
         inference_settings = UMACalculator._resolve_inference_settings(inference_settings, device)
 
+        # FAIR-Chem accepts a backend type and resolves the ordinal from the
+        # current CUDA context. Its device-type override is process-wide.
+        requested = torch.device(device)
+
+        def construct(loader, *args, **kwargs):
+            with _FAIRCHEM_DEVICE_BINDING_LOCK:
+                previous = os.environ.get(CURRENT_DEVICE_TYPE_STR)
+                try:
+                    os.environ[CURRENT_DEVICE_TYPE_STR] = requested.type
+                    context = torch.cuda.device(requested.index) if requested.type == "cuda" else nullcontext()
+                    with context:
+                        predictor = loader(
+                            *args, device=requested.type, inference_settings=inference_settings,
+                            overrides=overrides, **kwargs,
+                        )
+                        actual = torch.device(str(predictor.device))
+                finally:
+                    if previous is None:
+                        os.environ.pop(CURRENT_DEVICE_TYPE_STR, None)
+                    else:
+                        os.environ[CURRENT_DEVICE_TYPE_STR] = previous
+            if actual != requested:
+                raise RuntimeError(
+                    f"FAIR-Chem did not honor the requested UMA device: requested {requested}, constructed {actual}."
+                )
+            return predictor
+
         if checkpoint_path and os.path.isfile(checkpoint_path):
-            return UMACalculator._load_checkpoint_file(
-                checkpoint,
-                checkpoint_path,
-                inference_settings=inference_settings,
-                overrides=overrides,
-                device=device,
-            )
+            return construct(UMACalculator._load_checkpoint_file, checkpoint, checkpoint_path)
 
         if checkpoint in pretrained_mlip.available_models:
-            return pretrained_mlip.get_predict_unit(
-                checkpoint,
-                inference_settings=inference_settings,
-                overrides=overrides,
-                device=device,
-            )
+            return construct(pretrained_mlip.get_predict_unit, checkpoint)
 
         if os.path.isfile(checkpoint):
-            return UMACalculator._load_checkpoint_file(
-                Path(checkpoint).stem,
-                checkpoint,
-                inference_settings=inference_settings,
-                overrides=overrides,
-                device=device,
-            )
+            return construct(UMACalculator._load_checkpoint_file, Path(checkpoint).stem, checkpoint)
 
         if checkpoint in UMA_FALLBACK_HF_MODELS:
             checkpoint_file = hf_hub_download(
@@ -260,14 +272,9 @@ class UMACalculator(FAIRChemCalculator):
                     cache_dir=CACHE_DIR,
                 )
             )["refs"]
-            return UMACalculator._load_checkpoint_file(
-                checkpoint,
-                checkpoint_file,
-                inference_settings=inference_settings,
-                overrides=overrides,
-                device=device,
-                atom_refs=atom_refs,
-                form_elem_refs=form_elem_refs,
+            return construct(
+                UMACalculator._load_checkpoint_file, checkpoint, checkpoint_file,
+                atom_refs=atom_refs, form_elem_refs=form_elem_refs,
             )
 
         raise ValueError(
@@ -390,6 +397,10 @@ class UMACalculator(FAIRChemCalculator):
         if not importlib.util.find_spec("fairchem"):
             raise ImportError("fairchem-core is not installed. Please install it first.")
 
+        if inference_settings in {"turbo", "fp32_turbo"}:
+            cache_dir = Path(os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(Path.home() / ".cache" / "maple" / "torchinductor")))
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
         predictor = self._build_predictor(
             checkpoint,
             overrides,
@@ -412,9 +423,7 @@ class UMACalculator(FAIRChemCalculator):
         self._bytes_per_row_unit = None
         self._max_hessian_units = 0
         self._max_gpu_bytes = None
-        # FAIR-Chem runs on the current CUDA device; torch.cuda memory queries
-        # need its explicit index.
-        self._cuda_index = torch.cuda.current_device() if self.device.type == "cuda" else None
+        self._cuda_index = self.device.index if self.device.type == "cuda" else None
         if self._cuda_index is not None and not gpu_cap_off:
             total = torch.cuda.get_device_properties(self._cuda_index).total_memory
             if max_gpu_memory is None:
@@ -564,6 +573,8 @@ class UMACalculator(FAIRChemCalculator):
 
     # _calculate_batch adds a bound additive correction itself (see _batch.py).
     ADDITIVE_BATCH_COMPOSES = True
+    # _calculate_batch handles multi-structure analytic Hessians in a single block-diagonal graph.
+    BATCH_HESSIAN = True
     additive_correction = None
     # Analytic Hessians that ran out of memory and used central differences.
     hessian_fallbacks = 0
@@ -668,7 +679,7 @@ class UMACalculator(FAIRChemCalculator):
         return len(atoms) == 1 and not np.any(atoms.pbc)
 
     def _calculate_batch(self, atoms_list, properties):
-        """Energies (Hartree) and forces (Hartree/Å) of many structures per forward pass.
+        """Energies (Hartree), forces (Hartree/Å), and block-diagonal analytic Hessians (Hartree/Å²).
 
         Members go through the same `a2g` conversion and `predict()` call as
         calculate(); FAIR-Chem concatenates them into one graph with no
@@ -677,12 +688,14 @@ class UMACalculator(FAIRChemCalculator):
         sizes follow measured memory use; see `_members_per_pass`.
         """
         requested = set(properties)
-        if requested - {"energy", "free_energy", "forces"} or self.solvent_correction is not None:
+        if requested - {"energy", "free_energy", "forces", "hessian"} or self.solvent_correction is not None:
             return NotImplemented
         if self._predictor_unit.inference_settings.merge_mole:
             # Merged MOLE experts (inference=turbo) accept one system of the
             # merged composition per prediction; keep per-structure evaluation.
             return NotImplemented
+        if "hessian" in requested:
+            return self._calculate_batch_hessian(atoms_list, requested)
         members = [self._member_atoms(atoms) for atoms in atoms_list]
         units = [self._graph_units(member) for member in members]
         need_forces = "forces" in requested
@@ -853,14 +866,25 @@ class UMACalculator(FAIRChemCalculator):
             # An isolated atom's energy does not depend on its position.
             hessian = np.zeros((3, 3))
         else:
-            rows = [3 * i + k for i in range(len(member)) if i not in fixed for k in range(3)]
+            use_acoustic_sum_rule = not fixed and len(member) >= 2
+            if use_acoustic_sum_rule:
+                rows = list(range(n_coord - 3))
+            else:
+                rows = [3 * i + k for i in range(len(member)) if i not in fixed for k in range(3)]
             gradient = positions = None
+            failed = False
             try:
                 gradient, positions = self._energy_gradient_graph(member)
                 hessian = self._hessian_rows(gradient, positions, n_coord, self._graph_units(member), rows)
+            except Exception:
+                failed = True
+                raise
             finally:
                 del gradient, positions
-                self._release_memory()
+                if failed:
+                    self._release_memory()
+            if use_acoustic_sum_rule:
+                hessian[n_coord - 3:] = -hessian[:n_coord - 3].reshape(len(member) - 1, 3, n_coord).sum(axis=0)
             hessian = 0.5 * (hessian + hessian.T) * EV2HARTREE
         for index in fixed:
             # Same convention as the finite-difference helper in _batch.py.
@@ -987,13 +1011,339 @@ class UMACalculator(FAIRChemCalculator):
             return min(UMA_GPU_PROBE_ROWS, n_rows)  # probe block for an unseen graph size
         return int(min(n_rows, max(1, self._gpu_budget() // (self._bytes_per_row_unit * units))))
 
+    def _hessian_members_per_pass(self, members, units, start: int, cap: int) -> int:
+        """Select a memory-safe sub-batch of conformers for block-diagonal analytic Hessian."""
+        if self._isolated_atom(members[start]):
+            return 1
+        max_k = min(cap, 16)
+        if self.device.type == "cuda":
+            if self._bytes_per_row_unit is not None:
+                # Keep enough headroom for at least 4 vmapped rows in addition to the forward graph.
+                unit_limit = max(
+                    float(units[start]),
+                    min(2400.0, self._gpu_budget() / (4.0 * self._bytes_per_row_unit)),
+                )
+            else:
+                unit_limit = 1600.0
+        else:
+            unit_limit = 1600.0
+        size, used = 0, 0
+        for idx in range(start, min(start + max_k, len(members))):
+            if size and (used + units[idx] > unit_limit or self._isolated_atom(members[idx])):
+                break
+            size += 1
+            used += units[idx]
+        return max(size, 1)
+
+    def _energy_gradient_graph_batch(self, members: list[Atoms]):
+        """Batched (energy_eV, flat_gradient_eV_per_A, positions) with retained autograd graph."""
+        unit = self._predictor_unit
+        data = atomicdata_list_to_batch([self.a2g(member) for member in members])
+        if not unit.lazy_model_intialized:  # FAIR-Chem attribute name
+            unit.predict(self.a2g(members[0]))
+        device_data = data.to(unit.device).clone()
+        dtype = unit.inference_settings.base_precision_dtype
+        for key, value in device_data:
+            if torch.is_tensor(value) and value.is_floating_point():
+                device_data[key] = value.to(dtype)
+        positions = device_data.pos.detach().requires_grad_(True)
+        device_data.pos = positions
+        unit.model.module.on_predict_check(device_data)
+
+        config = unit.model.module.backbone.regress_config
+        saved = (config.forces, config.stress, config.hessian)
+        checkpointed = [
+            (module, module.activation_checkpoint_chunk_size)
+            for module in unit.model.modules()
+            if getattr(module, "activation_checkpoint_chunk_size", None) is not None
+        ]
+        config.forces = config.stress = config.hessian = False
+        for module, _chunk in checkpointed:
+            module.activation_checkpoint_chunk_size = None
+        try:
+            with torch.enable_grad():
+                output = unit.model(device_data)
+        finally:
+            config.forces, config.stress, config.hessian = saved
+            for module, chunk in checkpointed:
+                module.activation_checkpoint_chunk_size = chunk
+
+        task = next(t for t in unit.dataset_to_tasks[self.task_name] if t.property == "energy")
+        energy = task.normalizer.denorm(output[task.name][task.property])
+        if task.element_references is not None:
+            energy = task.element_references.undo_refs(device_data, energy)
+        (gradient,) = torch.autograd.grad(energy.sum(), positions, create_graph=True)
+        return energy, gradient.reshape(-1), positions
+
+    def _hessian_rows_batch(self, gradient, positions, total_units: int, specs) -> list[np.ndarray]:
+        """Block-diagonal batched analytic Hessian rows (eV/Å²) for K disjoint structures.
+
+        Each spec is (offset_coord, n_coord, local_rows). Because disjoint molecules in one
+        batched graph satisfy d^2 E / (dX_m dX_m') == 0 for m != m', differentiating the sum
+        of row r across all K conformers extracts row r of every conformer simultaneously.
+        """
+        hessians = [np.zeros((n_c, n_c), dtype=np.float64) for _, n_c, _ in specs]
+        max_rows = max((len(lr) for _, _, lr in specs), default=0)
+        if max_rows == 0:
+            return hessians
+        cuda = self.device.type == "cuda"
+        vmapped = True
+        done = 0
+        block = self._hessian_block_size(max_rows, total_units)
+        total_coords = int(gradient.numel())
+        while done < max_rows:
+            size = min(block, max_rows - done)
+            failure = None
+            try:
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats(self._cuda_index)
+                    baseline = torch.cuda.memory_allocated(self._cuda_index)
+                if vmapped:
+                    r_idx, c_idx = [], []
+                    for slot in range(size):
+                        r = done + slot
+                        for off_c, _, lrows in specs:
+                            if r < len(lrows):
+                                r_idx.append(slot)
+                                c_idx.append(off_c + lrows[r])
+                    basis = torch.zeros((size, total_coords), dtype=gradient.dtype, device=gradient.device)
+                    basis[
+                        torch.as_tensor(r_idx, dtype=torch.long, device=gradient.device),
+                        torch.as_tensor(c_idx, dtype=torch.long, device=gradient.device),
+                    ] = 1.0
+                    (values_t,) = torch.autograd.grad(
+                        gradient, positions, grad_outputs=basis, retain_graph=True, is_grads_batched=True
+                    )
+                else:
+                    r = done
+                    acc = None
+                    for off_c, _, lrows in specs:
+                        if r < len(lrows):
+                            term = gradient[off_c + lrows[r]]
+                            acc = term if acc is None else (acc + term)
+                    (values_t,) = torch.autograd.grad(acc, positions, retain_graph=True)
+                values = values_t.reshape(size, total_coords).detach().cpu().numpy().astype(np.float64)
+            except Exception as error:
+                if _oom(error):
+                    if size == 1:
+                        raise
+                    failure = "out of memory"
+                elif vmapped and isinstance(error, RuntimeError):
+                    failure = f"{type(error).__name__}: {error}"
+                else:
+                    raise
+            if failure == "out of memory":
+                self._release_memory()
+                block = max(1, size // 2)
+                if self._hessian_chunk is not None:
+                    warnings.warn(
+                        f"UMA hessian_chunk={self._hessian_chunk} does not fit in memory; using {block}.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    self._hessian_chunk = block
+                elif cuda:
+                    self._bytes_per_row_unit = max(
+                        self._bytes_per_row_unit or 0.0, self._gpu_budget() / ((size - 1) * total_units)
+                    )
+                continue
+            if failure is not None:
+                warnings.warn(
+                    f"UMA analytic Hessian falls back to row-by-row autograd: {failure}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                vmapped, block = False, 1
+                continue
+            for slot in range(size):
+                r = done + slot
+                vrow = values[slot]
+                for m_idx, (off_c, n_c, lrows) in enumerate(specs):
+                    if r < len(lrows):
+                        hessians[m_idx][lrows[r]] = vrow[off_c:off_c + n_c]
+            done += size
+            if cuda and vmapped and self._hessian_chunk is None:
+                peak = torch.cuda.max_memory_allocated(self._cuda_index) - baseline
+                self._bytes_per_row_unit = max(self._bytes_per_row_unit or 0.0, peak / (size * total_units))
+                self._max_hessian_units = max(self._max_hessian_units, total_units)
+                block = self._hessian_block_size(max_rows, total_units)
+        return hessians
+
+    def _calculate_batch_hessian(self, atoms_list, requested: set):
+        """Exact block-diagonal batched analytic Hessian (+ optional E/F from the same forward)."""
+        unit = self._predictor_unit
+        settings = unit.inference_settings
+        if (
+            self.hessian != "analytic"
+            or settings.compile
+            or settings.tf32
+            or settings.merge_mole
+            or unit.direct_forces
+        ):
+            return NotImplemented
+        members = [self._member_atoms(atoms) for atoms in atoms_list]
+        units = [self._graph_units(member) for member in members]
+        need_energy = bool(requested & {"energy", "free_energy"})
+        need_forces = "forces" in requested
+        n_total = len(members)
+        energies = [None] * n_total
+        forces = [None] * n_total
+        hessians = [None] * n_total
+
+        start, cap = 0, n_total
+        while start < n_total:
+            size = self._hessian_members_per_pass(members, units, start, cap)
+            chunk_atoms = atoms_list[start:start + size]
+            chunk_members = members[start:start + size]
+            chunk_units = units[start:start + size]
+
+            if size == 1 and len(chunk_members[0]) == 1:
+                # Isolated single atom: exact zero Hessian; evaluate E/F only if requested.
+                hessians[start] = np.zeros((3, 3), dtype=np.float64)
+                if need_energy or need_forces:
+                    prev_nf = getattr(self, "_batch_need_forces", True)
+                    self._batch_need_forces = need_forces
+                    try:
+                        ce, cf = self._predict_members(chunk_members, chunk_units)
+                    finally:
+                        self._batch_need_forces = prev_nf
+                    energies[start], forces[start] = ce[0], cf[0]
+                start += 1
+                continue
+
+            out_of_memory = False
+            energy_t = gradient = positions = None
+            failed = False
+            try:
+                energy_t, gradient, positions = self._energy_gradient_graph_batch(chunk_members)
+                if need_energy:
+                    e_arr = energy_t.detach().cpu().numpy().astype(np.float64) * EV2HARTREE
+                if need_forces:
+                    f_all = -gradient.detach().cpu().numpy().astype(np.float64).reshape(-1, 3) * EV2HARTREE
+                specs = []
+                meta = []
+                off_c = 0
+                for at, mem in zip(chunk_atoms, chunk_members):
+                    n_at = len(mem)
+                    n_c = 3 * n_at
+                    fixed = {
+                        int(index)
+                        for constraint in at.constraints
+                        if isinstance(constraint, FixAtoms)
+                        for index in constraint.get_indices()
+                    }
+                    use_asr = (not fixed) and n_at >= 2
+                    if use_asr:
+                        lrows = list(range(n_c - 3))
+                    else:
+                        lrows = [3 * i + k for i in range(n_at) if i not in fixed for k in range(3)]
+                    specs.append((off_c, n_c, lrows))
+                    meta.append((n_at, n_c, fixed, use_asr))
+                    off_c += n_c
+                raw_hs = self._hessian_rows_batch(gradient, positions, sum(chunk_units), specs)
+            except Exception as error:
+                failed = True
+                if not _oom(error):
+                    raise
+                out_of_memory = True
+            finally:
+                del energy_t, gradient, positions
+                if failed:
+                    self._release_memory()
+
+            if out_of_memory:
+                if size > 1:
+                    cap = max(1, size // 2)
+                    continue
+                # Single-structure OOM: delegate to get_hessian (numerical FD fallback + warning).
+                at = chunk_atoms[0]
+                if need_energy or need_forces:
+                    prev_nf = getattr(self, "_batch_need_forces", True)
+                    self._batch_need_forces = need_forces
+                    try:
+                        ce, cf = self._predict_members(chunk_members, chunk_units)
+                    finally:
+                        self._batch_need_forces = prev_nf
+                    energies[start], forces[start] = ce[0], cf[0]
+                # Compute UMA-only numerical fallback here so additive correction is added once below.
+                warnings.warn(
+                    "UMA analytic Hessian ran out of memory (forward pass or one-row block); "
+                    "using numerical central differences (delta=0.002 Å) for this structure.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                self.hessian_fallbacks += 1
+                saved_corr = self.additive_correction
+                self.additive_correction = None
+                try:
+                    hessians[start] = numerical_hessian_from_atoms(self, at, 0.002)
+                finally:
+                    self.additive_correction = saved_corr
+                start += 1
+                continue
+
+            atom_off = 0
+            for slot, ((n_at, n_c, fixed, use_asr), h_ev) in enumerate(zip(meta, raw_hs)):
+                if use_asr:
+                    h_ev[n_c - 3:] = -h_ev[:n_c - 3].reshape(n_at - 1, 3, n_c).sum(axis=0)
+                h_ha = 0.5 * (h_ev + h_ev.T) * EV2HARTREE
+                for index in fixed:
+                    h_ha[3 * index:3 * index + 3] = 0.0
+                    h_ha[:, 3 * index:3 * index + 3] = 0.0
+                hessians[start + slot] = h_ha
+                if need_energy:
+                    energies[start + slot] = float(e_arr[slot])
+                if need_forces:
+                    forces[start + slot] = f_all[atom_off:atom_off + n_at].copy()
+                atom_off += n_at
+            start += size
+
+        if self.additive_correction is not None:
+            corr = self.additive_correction
+            if need_energy or need_forces:
+                if hasattr(corr, "evaluate_batch"):
+                    delta_es, delta_fs = corr.evaluate_batch(atoms_list, need_forces=need_forces)
+                else:
+                    pairs = [corr.evaluate(at, need_forces=need_forces) for at in atoms_list]
+                    delta_es = [p[0] for p in pairs]
+                    delta_fs = [p[1] for p in pairs]
+                for idx in range(n_total):
+                    if need_energy:
+                        energies[idx] = float(energies[idx]) + delta_es[idx]
+                    if need_forces:
+                        forces[idx] = np.asarray(forces[idx], dtype=np.float64) + delta_fs[idx]
+            if hasattr(corr, "evaluate_hessian_batch"):
+                delta_hs = corr.evaluate_hessian_batch(atoms_list)
+            else:
+                delta_hs = [corr.evaluate_hessian(at) for at in atoms_list]
+            for idx, (at, dh) in enumerate(zip(atoms_list, delta_hs)):
+                h = np.asarray(hessians[idx], dtype=np.float64) + dh
+                for constraint in at.constraints:
+                    if isinstance(constraint, FixAtoms):
+                        for fi in constraint.get_indices():
+                            h[3 * fi:3 * fi + 3] = 0.0
+                            h[:, 3 * fi:3 * fi + 3] = 0.0
+                hessians[idx] = h
+
+        result = {"hessian": hessians}
+        if "energy" in requested:
+            result["energy"] = energies
+        if "free_energy" in requested:
+            result["free_energy"] = list(energies)
+        if "forces" in requested:
+            result["forces"] = forces
+        return result
+
     @staticmethod
     def _hessian_block(gradient, positions, index, vmapped: bool) -> np.ndarray:
         """Hessian rows `index` (eV/Å²) as float64, one vmapped reverse pass or one row."""
         size = len(index)
         if vmapped:
             basis = torch.zeros((size, gradient.numel()), dtype=gradient.dtype, device=gradient.device)
-            basis[torch.arange(size), torch.as_tensor(index)] = 1.0
+            basis[
+                torch.arange(size, device=gradient.device),
+                torch.as_tensor(index, dtype=torch.long, device=gradient.device),
+            ] = 1.0
             (values,) = torch.autograd.grad(
                 gradient, positions, grad_outputs=basis, retain_graph=True, is_grads_batched=True)
         else:

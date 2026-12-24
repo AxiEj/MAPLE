@@ -1,3 +1,4 @@
+import math
 import re
 from difflib import get_close_matches
 from typing import Any, Dict, List, Optional
@@ -520,19 +521,39 @@ class CommandControl:
             if ens not in allowed:
                 cls._fail(output_path, f"MD ensemble '{ens}' not supported. Choose from: {sorted(allowed)}",
                           f"MD ensemble '{ens}' not supported.")
+            cls._validate_md_domains(params, ens, output_path)
         elif "ensemble" in params:
             cls._fail(output_path, f"'ensemble' is only valid for MD tasks, not '{task}'.")
+        if task == "screen":
+            cls._validate_screen_domains(params, output_path)
         if "pbc" in params:
             pv = params["pbc"]
             if not isinstance(pv, list) or len(pv) != 6:
                 cls._fail(output_path, "PBC must be a list of 6 values.",
                           "PBC must be a list of 6 values [a, b, c, alpha, beta, gamma].")
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in pv):
+                cls._fail(output_path, "PBC parameters must be finite numbers.")
             if any(pv[i] <= 0 for i in range(3)):
                 cls._fail(output_path, "PBC lattice parameters must be positive.",
                           "PBC lattice parameters (a, b, c) must be positive.")
             if any(pv[i] <= 0 or pv[i] >= 180 for i in range(3, 6)):
                 cls._fail(output_path, "PBC angles must be in range (0, 180).",
                           "PBC angles (alpha, beta, gamma) must be in range (0, 180).")
+            alpha, beta, gamma = float(pv[3]), float(pv[4]), float(pv[5])
+            ca, cb, cg = math.cos(math.radians(alpha)), math.cos(math.radians(beta)), math.cos(math.radians(gamma))
+            gram_det = 1.0 - ca * ca - cb * cb - cg * cg + 2.0 * ca * cb * cg
+            if (
+                alpha + beta + gamma >= 360.0
+                or alpha + beta <= gamma
+                or beta + gamma <= alpha
+                or gamma + alpha <= beta
+                or gram_det <= 1e-12
+            ):
+                cls._fail(
+                    output_path,
+                    f"Invalid PBC angles ({alpha}, {beta}, {gamma}): must satisfy alpha+beta+gamma < 360 "
+                    "and spherical triangle inequalities for positive triclinic cell volume.",
+                )
 
         mo = params.get("model_options", {})
         if model == "uma":
@@ -552,6 +573,58 @@ class CommandControl:
         hm = mo.get("hessian")
         if hm is not None and hm not in cls.SUPPORTED_HESSIAN_MODES:
             cls._fail(output_path, f"Unsupported Hessian mode: '{hm}'. Supported: {sorted(cls.SUPPORTED_HESSIAN_MODES)}")
+
+    @classmethod
+    def _validate_md_domains(cls, params: Dict[str, Any], ensemble: str, output_path: Optional[str]) -> None:
+        def _is_num(v) -> bool:
+            return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+        def _is_int(v) -> bool:
+            return not isinstance(v, bool) and isinstance(v, int)
+
+        for k in ("timestep", "tau_t", "tau_p", "compressibility"):
+            if k in params and (not _is_num(params[k]) or params[k] <= 0):
+                cls._fail(output_path, f"MD {k} must be finite and > 0; got {params[k]!r}.")
+        if "friction" in params and (not _is_num(params["friction"]) or params["friction"] < 0):
+            cls._fail(output_path, f"MD friction must be finite and >= 0; got {params['friction']!r}.")
+        if "temperature" in params:
+            t = params["temperature"]
+            min_t_ok = _is_num(t) and (t > 0 if ensemble in {"nvt", "npt"} else t >= 0)
+            if not min_t_ok:
+                op = "> 0" if ensemble in {"nvt", "npt"} else ">= 0"
+                cls._fail(output_path, f"MD temperature must be finite and {op}; got {t!r}.")
+        if "pressure" in params and not _is_num(params["pressure"]):
+            cls._fail(output_path, f"MD pressure must be a finite number; got {params['pressure']!r}.")
+        for k in ("steps", "traj_every", "log_every", "rst_every", "remove_com_every", "remove_angular_every"):
+            if k in params and (not _is_int(params[k]) or params[k] < 0):
+                cls._fail(output_path, f"MD {k} must be an integer >= 0; got {params[k]!r}.")
+
+    @classmethod
+    def _validate_screen_domains(cls, params: Dict[str, Any], output_path: Optional[str]) -> None:
+        def _is_num(v) -> bool:
+            return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+        def _is_int(v) -> bool:
+            return not isinstance(v, bool) and isinstance(v, int)
+
+        for k in ("temp", "temperature", "stage1_f_max_th", "stage1_f_rms_th",
+                  "stage3_f_max_th", "stage3_f_rms_th", "stage3_dp_max_th", "stage3_dp_rms_th"):
+            if k in params and params[k] is not None and (not _is_num(params[k]) or params[k] <= 0):
+                cls._fail(output_path, f"Screen {k} must be finite and > 0; got {params[k]!r}.")
+        for k in ("window", "energy_window_kcal", "rmsd", "rmsd_tol",
+                  "energy_tol", "energy_tol_kcal", "freq_window", "freq_window_kcal"):
+            if k in params and params[k] is not None and (not _is_num(params[k]) or params[k] < 0):
+                cls._fail(output_path, f"Screen {k} must be finite and >= 0; got {params[k]!r}.")
+        if "min_keep" in params and (not _is_int(params["min_keep"]) or params["min_keep"] < 1):
+            cls._fail(output_path, f"Screen min_keep must be an integer >= 1; got {params['min_keep']!r}.")
+        for k in ("coarse_max_iter", "stage1_max_iter"):
+            if k in params and (not _is_int(params[k]) or params[k] < 0):
+                cls._fail(output_path, f"Screen {k} must be an integer >= 0; got {params[k]!r}.")
+        for k in ("max_iter", "stage3_max_iter"):
+            if k in params and (not _is_int(params[k]) or params[k] < 1):
+                cls._fail(output_path, f"Screen {k} must be an integer >= 1; got {params[k]!r}.")
+        if "ilowfreq" in params and (not _is_int(params["ilowfreq"]) or params["ilowfreq"] not in {0, 1, 2, 3}):
+            cls._fail(output_path, f"Screen ilowfreq must be one of 0, 1, 2, 3; got {params['ilowfreq']!r}.")
 
     @staticmethod
     def _log_info(output_path: Optional[str], lines: List[str]) -> None:

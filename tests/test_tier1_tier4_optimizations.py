@@ -270,3 +270,58 @@ def test_hierarchical_conformer_screen_pipeline_end_to_end(tmp_path):
     # Final conformer relaxed to exact accurate_calc minimum (E == 0.0 Ha)!
     assert abs(res["final_energies_ha"][0]) < 1e-6
     assert res["freq_results"] is not None
+
+
+def test_numerical_hessian_batch_matches_single_and_batches_across_conformers():
+    """Cross-conformer numerical_hessian_batch matches single numerical_hessian exactly in fewer passes."""
+    from ase.constraints import FixAtoms
+    from maple.function.calculator._batch import numerical_hessian, numerical_hessian_batch
+
+    m1 = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.05, 0.02, 0.0], [2.10, -0.04, 0.0]])
+    m2 = Atoms("H3", positions=[[0.0, 0.0, 0.0], [0.96, -0.03, 0.01], [1.95, 0.05, -0.02]])
+    m2.set_constraint(FixAtoms(indices=[0]))
+
+    class _BatchedAnharmonic(_AnharmonicDiatomicCalc):
+        def __init__(self):
+            super().__init__()
+            self.batch_calls = 0
+
+        def _calculate_batch(self, atoms_list, properties):
+            self.batch_calls += 1
+            fs = []
+            for at in atoms_list:
+                self.calculate(at, ["forces"])
+                fs.append(np.array(self.results["forces"], copy=True))
+            return {"forces": fs}
+
+    c_single = _BatchedAnharmonic()
+    h_ref = [numerical_hessian(c_single, m, delta=0.002) for m in (m1, m2)]
+
+    c_batch = _BatchedAnharmonic()
+    h_bat = numerical_hessian_batch(c_batch, [m1, m2], delta=0.002)
+
+    assert len(h_bat) == 2
+    for hb, hr in zip(h_bat, h_ref):
+        assert np.allclose(hb, hr, atol=1e-12)
+        assert np.array_equal(hb, hb.T)
+    assert not h_bat[1][:3].any() and not h_bat[1][:, :3].any()
+    # Both conformers' displacements (9 + 6 = 15 pairs = 30 structures) run in ONE batch call!
+    assert c_batch.batch_calls == 1 and c_single.batch_calls == 2
+
+
+def test_gsm_mini_relax_reuses_initial_and_final_forces(tmp_path):
+    """GSM _predict_and_relax_one reuses initial (E,F) and final F without duplicate evaluations."""
+    from maple.function.dispatcher.ts.algorithm.string import GSM
+
+    r_at = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.02, 0.0, 0.0], [2.05, 0.0, 0.0]])
+    p_at = Atoms("H3", positions=[[0.0, 0.0, 0.0], [1.05, 0.25, 0.0], [2.00, -0.10, 0.0]])
+    calc = _AnharmonicDiatomicCalc()
+    r_at.calc = calc
+    p_at.calc = calc
+    gsm = GSM(str(tmp_path / "gsm.out"), r_at, p_at, paras={"grow_relax_iters": 0, "grow_step": 0.05})
+    calls_before = calc.ef_calls
+    trial, _, fp = gsm._predict_and_relax_one(r_at, p_at.positions - r_at.positions, 0.0, "L")
+    # With grow_relax_iters=0, exactly ONE evaluation at trial (not 3!).
+    assert calc.ef_calls - calls_before == 1
+    assert np.isfinite(fp)
+    assert "_gsm_energy" in trial.info

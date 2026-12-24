@@ -1,6 +1,8 @@
 """Common system validation and native tensor input preparation."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
 from typing import TYPE_CHECKING, Tuple
 import numpy as np
 from ase.neighborlist import neighbor_list
@@ -70,7 +72,68 @@ def _nv_neighbors_multi(coord: Tensor, cell: Tensor, unique_r: list[float]) -> d
     return {unique_r[0]: _pad(res[0], res[1], res[2]), unique_r[1]: _pad(res[3], res[4], res[5])}
 
 
-def make_neighbors_multi(coord: Tensor, cell: Tensor, radii, *, cell_np: np.ndarray | None = None) -> dict[float, Tuple[Tensor, Tensor]]:
+_VERLET_LOCK = threading.Lock()
+_VERLET_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_VERLET_CACHE_MAX = 8
+_VERLET_SKIN = 0.6
+
+
+def clear_verlet_cache() -> None:
+    """Drop cached periodic Verlet skin neighbor lists."""
+    with _VERLET_LOCK:
+        _VERLET_CACHE.clear()
+
+
+def _brute_periodic_pairs(pos_d: Tensor, cell_d: Tensor, cutoff: float, cell_np: np.ndarray | None):
+    import torch
+    n = pos_d.shape[0]
+    disp = pos_d.unsqueeze(0) - pos_d.unsqueeze(1)
+    center_shift = -torch.round(disp @ torch.linalg.inv(cell_d))
+    base_disp = disp + center_shift @ cell_d
+    shifts = lattice_shifts(cell_d, cutoff, cell_np=cell_np)
+    shift_cart = shifts @ cell_d
+    s_total, chunk_s = shifts.shape[0], max(1, min(shifts.shape[0], 8_000_000 // max(1, n * n * 3)))
+    src_p, dst_p, sh_p, sq_p = [], [], [], []
+    cut2 = cutoff * cutoff
+    for s0 in range(0, s_total, chunk_s):
+        r = base_disp.unsqueeze(2) + shift_cart[s0:s0 + chunk_s].view(1, 1, -1, 3)
+        sq = (r * r).sum(-1)
+        idx = torch.nonzero((sq > 1.e-14) & (sq <= cut2), as_tuple=False)
+        if idx.numel():
+            i0, i1, i2 = idx[:, 0], idx[:, 1], idx[:, 2]
+            src_p.append(i0); dst_p.append(i1); sh_p.append(center_shift[i0, i1] + shifts[s0 + i2])
+            sq_p.append(sq[i0, i1, i2])
+    if not src_p:
+        dev = pos_d.device
+        return (
+            torch.empty(0, dtype=torch.long, device=dev),
+            torch.empty(0, dtype=torch.long, device=dev),
+            pos_d.new_empty((0, 3)),
+            pos_d.new_empty(0),
+        )
+    if len(src_p) == 1:
+        return src_p[0], dst_p[0], sh_p[0], sq_p[0]
+    src, dst, sh, sq_all = torch.cat(src_p), torch.cat(dst_p), torch.cat(sh_p, dim=0), torch.cat(sq_p)
+    order = torch.argsort(src, stable=True)
+    return src[order], dst[order], sh[order], sq_all[order]
+
+
+def _pack_multi_radii(src: Tensor, dst: Tensor, sh: Tensor, sq_all: Tensor, unique_r: list[float], n: int, coord: Tensor):
+    if src.numel() == 0:
+        empty = (torch.full((n + 1, 1), n, dtype=torch.long, device=coord.device), coord.new_zeros((n + 1, 1, 3)))
+        return {r: empty for r in unique_r}
+    max_r = unique_r[-1]
+    out = {}
+    for rad in unique_r:
+        if rad == max_r and float(sq_all.max().item()) <= max_r * max_r:
+            out[rad] = _pack_neighbors(src, dst, sh, n, coord)
+        else:
+            m = (sq_all > 1.e-14) & (sq_all <= rad * rad)
+            out[rad] = _pack_neighbors(src[m], dst[m], sh[m], n, coord)
+    return out
+
+
+def make_neighbors_multi(coord: Tensor, cell: Tensor, radii, *, cell_np: np.ndarray | None = None, use_verlet: bool = True) -> dict[float, Tuple[Tensor, Tensor]]:
     import torch
     unique_r, n, dev = sorted({float(r) for r in radii}), coord.shape[0], coord.device
     if n == 0:
@@ -83,39 +146,55 @@ def make_neighbors_multi(coord: Tensor, cell: Tensor, radii, *, cell_np: np.ndar
                 return nv_out
         except Exception:
             pass
-    max_r, multi = unique_r[-1], len(unique_r) > 1
+    max_r = unique_r[-1]
     pos_d, cell_d = coord.detach(), cell.detach()
-    disp = pos_d.unsqueeze(0) - pos_d.unsqueeze(1)
-    center_shift = -torch.round(disp @ torch.linalg.inv(cell_d))
-    base_disp = disp + center_shift @ cell_d
-    shifts = lattice_shifts(cell_d, max_r, cell_np=cell_np)
-    shift_cart = shifts @ cell_d
-    s_total, chunk_s = shifts.shape[0], max(1, min(shifts.shape[0], 8_000_000 // max(1, n * n * 3)))
-    src_p, dst_p, sh_p, sq_p = [], [], [], []
-    for s0 in range(0, s_total, chunk_s):
-        r = base_disp.unsqueeze(2) + shift_cart[s0:s0 + chunk_s].view(1, 1, -1, 3)
-        sq = (r * r).sum(-1)
-        idx = torch.nonzero((sq > 1.e-14) & (sq <= max_r * max_r), as_tuple=False)
-        if idx.numel():
-            i0, i1, i2 = idx[:, 0], idx[:, 1], idx[:, 2]
-            src_p.append(i0); dst_p.append(i1); sh_p.append(center_shift[i0, i1] + shifts[s0 + i2])
-            if multi:
-                sq_p.append(sq[i0, i1, i2])
-    if not src_p:
-        empty = (torch.full((n + 1, 1), n, dtype=torch.long, device=dev), coord.new_zeros((n + 1, 1, 3)))
-        return {r: empty for r in unique_r}
-    if len(src_p) == 1:
-        src, dst, sh, sq_all = src_p[0], dst_p[0], sh_p[0], (sq_p[0] if multi else None)
-    else:
-        src, dst, sh = torch.cat(src_p), torch.cat(dst_p), torch.cat(sh_p, dim=0)
-        order = torch.argsort(src, stable=True)
-        src, dst, sh = src[order], dst[order], sh[order]
-        sq_all = torch.cat(sq_p)[order] if multi else None
-    out = {max_r: _pack_neighbors(src, dst, sh, n, coord)}
-    for rad in unique_r[:-1]:
-        m = sq_all <= (rad * rad)
-        out[rad] = _pack_neighbors(src[m], dst[m], sh[m], n, coord)
-    return out
+
+    if use_verlet and n >= 24:
+        cache_key = (str(dev), str(pos_d.dtype), n, tuple(unique_r))
+        with _VERLET_LOCK:
+            entry = _VERLET_CACHE.get(cache_key)
+            if entry is not None:
+                _VERLET_CACHE.move_to_end(cache_key)
+        if entry is not None:
+            mode = entry[0]
+            if mode == "skin":
+                _, pos_ref, cell_ref, src_b, dst_b, sh_b, sh_cart_b, skin = entry
+                if torch.equal(cell_d, cell_ref):
+                    max_disp = float(torch.linalg.vector_norm(pos_d - pos_ref, dim=-1).max().item())
+                    if 2.0 * max_disp < skin:
+                        r_cur = pos_d[dst_b] - pos_d[src_b] + sh_cart_b
+                        sq_cur = (r_cur * r_cur).sum(-1)
+                        return _pack_multi_radii(src_b, dst_b, sh_b, sq_cur, unique_r, n, coord)
+                # Trajectory moved past skin or cell changed: rebuild skin list if cell still close
+                if torch.equal(cell_d, cell_ref):
+                    src_b, dst_b, sh_b, sq_b = _brute_periodic_pairs(pos_d, cell_d, max_r + _VERLET_SKIN, cell_np)
+                    sh_cart_b = sh_b @ cell_d
+                    with _VERLET_LOCK:
+                        _VERLET_CACHE[cache_key] = ("skin", pos_d.clone(), cell_d.clone(), src_b, dst_b, sh_b, sh_cart_b, _VERLET_SKIN)
+                        _VERLET_CACHE.move_to_end(cache_key)
+                    return _pack_multi_radii(src_b, dst_b, sh_b, sq_b, unique_r, n, coord)
+            elif mode == "probe":
+                _, pos_prev, cell_prev = entry
+                if torch.equal(cell_d, cell_prev):
+                    max_disp = float(torch.linalg.vector_norm(pos_d - pos_prev, dim=-1).max().item())
+                    if max_disp < 0.25:
+                        src_b, dst_b, sh_b, sq_b = _brute_periodic_pairs(pos_d, cell_d, max_r + _VERLET_SKIN, cell_np)
+                        sh_cart_b = sh_b @ cell_d
+                        with _VERLET_LOCK:
+                            _VERLET_CACHE[cache_key] = ("skin", pos_d.clone(), cell_d.clone(), src_b, dst_b, sh_b, sh_cart_b, _VERLET_SKIN)
+                            _VERLET_CACHE.move_to_end(cache_key)
+                        return _pack_multi_radii(src_b, dst_b, sh_b, sq_b, unique_r, n, coord)
+
+        src, dst, sh, sq_all = _brute_periodic_pairs(pos_d, cell_d, max_r, cell_np)
+        with _VERLET_LOCK:
+            _VERLET_CACHE[cache_key] = ("probe", pos_d.clone(), cell_d.clone())
+            _VERLET_CACHE.move_to_end(cache_key)
+            while len(_VERLET_CACHE) > _VERLET_CACHE_MAX:
+                _VERLET_CACHE.popitem(last=False)
+        return _pack_multi_radii(src, dst, sh, sq_all, unique_r, n, coord)
+
+    src, dst, sh, sq_all = _brute_periodic_pairs(pos_d, cell_d, max_r, cell_np)
+    return _pack_multi_radii(src, dst, sh, sq_all, unique_r, n, coord)
 
 
 def make_neighbors(coord: Tensor, cell: Tensor, periodic: bool, cutoff: float) -> Tuple[Tensor, Tensor]:
@@ -231,10 +310,11 @@ def prepare_ani(systems, *, device="cpu", dtype=None, supported_elements=None):
     dtype = torch.float32 if dtype is None else dtype
     _validate_geometry(systems)
     size, count = max(map(len, systems)), len(systems)
-    numbers = torch.full((count, size), -1, dtype=torch.long, device=device)
-    positions = torch.zeros((count, size, 3), dtype=dtype, device=device)
-    cells = torch.zeros((count, 3, 3), dtype=dtype, device=device)
-    pbc = torch.zeros((count, 3), dtype=torch.bool, device=device)
+    np_dtype = np.float32 if dtype == torch.float32 else np.float64
+    numbers_np = np.full((count, size), -1, dtype=np.int64)
+    positions_np = np.zeros((count, size, 3), dtype=np_dtype)
+    cells_np = np.zeros((count, 3, 3), dtype=np_dtype)
+    pbc_np = np.zeros((count, 3), dtype=bool)
     for i, atoms in enumerate(systems):
         charge, spin = _state(atoms)
         if charge != 0 or any(float(atoms.info[k]) != 0 for k in ("charge", "total_charge") if k in atoms.info):
@@ -242,15 +322,21 @@ def prepare_ani(systems, *, device="cpu", dtype=None, supported_elements=None):
         if spin != 1 or any(float(atoms.info[k]) != 1 for k in ("mult", "multiplicity") if k in atoms.info):
             raise ValueError("ANI has no multiplicity conditioning; multiplicity must be 1")
         _elements(atoms, supported_elements)
-        numbers[i, :len(atoms)] = torch.as_tensor(atoms.numbers, dtype=torch.long, device=device)
-        positions[i, :len(atoms)] = torch.as_tensor(atoms.positions, dtype=dtype, device=device)
-        cells[i] = torch.as_tensor(atoms.cell.array, dtype=dtype, device=device)
-        pbc[i] = torch.as_tensor(atoms.pbc, dtype=torch.bool, device=device)
+        na = len(atoms)
+        numbers_np[i, :na] = atoms.numbers
+        positions_np[i, :na] = atoms.positions
+        cells_np[i] = atoms.cell.array
+        pbc_np[i] = atoms.pbc
+    numbers = torch.from_numpy(numbers_np).to(device=device, dtype=torch.long)
+    positions = torch.from_numpy(positions_np).to(device=device, dtype=dtype)
     result = {"numbers": numbers, "positions": positions,
               "total_charge": torch.zeros(count, dtype=dtype, device=device),
               "multiplicity": torch.ones(count, dtype=torch.long, device=device)}
-    if bool(pbc.any()):
-        result.update(cell=cells, pbc=pbc)
+    if bool(pbc_np.any()):
+        result.update(
+            cell=torch.from_numpy(cells_np).to(device=device, dtype=dtype),
+            pbc=torch.from_numpy(pbc_np).to(device=device, dtype=torch.bool),
+        )
     return result
 
 def prepare_aimnet(systems, *, device="cpu", dtype=None, supported_species=None,
@@ -287,12 +373,24 @@ def prepare_aimnet(systems, *, device="cpu", dtype=None, supported_species=None,
     result = {"charge": torch.tensor(charges, dtype=dtype, device=device),
               "mult": torch.tensor(mults, dtype=dtype, device=device)}
     if not periodic:
-        width = max(map(len, systems))
-        coord = torch.zeros((len(systems), width, 3), dtype=dtype, device=device)
-        numbers = torch.zeros((len(systems), width), dtype=torch.long, device=device)
-        for i, atoms in enumerate(systems):
-            coord[i, :len(atoms)] = torch.as_tensor(atoms.positions, dtype=dtype, device=device)
-            numbers[i, :len(atoms)] = torch.as_tensor(atoms.numbers, dtype=torch.long, device=device)
+        lengths = [len(a) for a in systems]
+        width = max(lengths)
+        np_dtype = np.float32 if dtype == torch.float32 else np.float64
+        if len(systems) == 1:
+            coord_np = np.asarray(systems[0].positions, dtype=np_dtype)[None, :, :]
+            numbers_np = np.asarray(systems[0].numbers, dtype=np.int64)[None, :]
+        elif min(lengths) == width:
+            coord_np = np.stack([a.positions for a in systems], axis=0).astype(np_dtype, copy=False)
+            numbers_np = np.stack([a.numbers for a in systems], axis=0).astype(np.int64, copy=False)
+        else:
+            coord_np = np.zeros((len(systems), width, 3), dtype=np_dtype)
+            numbers_np = np.zeros((len(systems), width), dtype=np.int64)
+            for i, atoms in enumerate(systems):
+                na = lengths[i]
+                coord_np[i, :na] = atoms.positions
+                numbers_np[i, :na] = atoms.numbers
+        coord = torch.from_numpy(np.ascontiguousarray(coord_np)).to(device=device, dtype=dtype)
+        numbers = torch.from_numpy(np.ascontiguousarray(numbers_np)).to(device=device, dtype=torch.long)
         result.update(coord=coord, numbers=numbers)
         return result
     # Neighbor membership is setup state. Integer image coefficients remain

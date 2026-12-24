@@ -126,17 +126,6 @@ def numerical_hessian_from_atoms(calc, atoms, delta=0.002):
     return numerical_hessian(calc, atoms, delta)
 
 
-def hessian_via_double_autograd(energy_fn, leaf):
-    import torch
-    energy = energy_fn()
-    n = leaf.numel()
-    hess = torch.zeros((n, n), dtype=leaf.dtype, device=leaf.device)
-    grad = torch.autograd.grad(energy, leaf, create_graph=True)[0].reshape(-1)
-    for i in range(n):
-        hess[i, :] = torch.autograd.grad(grad[i], leaf, retain_graph=True)[0].reshape(-1)
-    return hess.detach().cpu().numpy()
-
-
 def _state_value(value):
     if isinstance(value, np.ndarray):
         return (value.shape, value.dtype.str, value.tobytes())

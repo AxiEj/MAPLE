@@ -177,10 +177,13 @@ class MDLogger:
                  rng_state: Optional[str] = None, rst_every: Optional[int] = None, conserved_energy: Optional[float] = None,
                  velocity_representation: Optional[str] = None, temperature_sync: Optional[float] = None,
                  kinetic_energy_sync: Optional[float] = None, total_energy_sync: Optional[float] = None):
-        v_repr = normalize_velocity_representation(velocity_representation or self.velocity_representation)
-        if v_repr != self.velocity_representation:
-            self.velocity_representation = v_repr
-            set_atoms_velocity_representation(atoms, v_repr)
+        if velocity_representation is None or velocity_representation == self.velocity_representation:
+            v_repr = self.velocity_representation
+        else:
+            v_repr = normalize_velocity_representation(velocity_representation)
+            if v_repr != self.velocity_representation:
+                self.velocity_representation = v_repr
+                set_atoms_velocity_representation(atoms, v_repr)
         ke, pe = kinetic_energy, potential_energy
         te = ke + pe
         has_sync = temperature_sync is not None and kinetic_energy_sync is not None and total_energy_sync is not None

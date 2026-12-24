@@ -349,44 +349,6 @@ def _prepare_conformer(
     return minimized_atoms
 
 
-def minimize_conformer(
-    model: dict,
-    *,
-    label: str,
-    phi_deg: float,
-    psi_deg: float,
-    source_atoms,
-    output: str,
-    max_iter: int = 256,
-    max_step: float = 0.2,
-) -> NCAAConformer:
-    minimized_atoms = _prepare_conformer(
-        model, label=label, phi_deg=phi_deg, psi_deg=psi_deg,
-        source_atoms=source_atoms, output=output,
-    )
-    try:
-        optimize_atoms_geometry(
-            minimized_atoms,
-            output=f"{os.path.splitext(output)[0]}_opt.out",
-            max_iter=max_iter,
-            max_step=max_step,
-            failure_message=f"NCAA {label} conformer optimization did not converge.",
-        )
-    finally:
-        if hasattr(minimized_atoms, "set_constraint"):
-            minimized_atoms.set_constraint(None)
-        else:  # pragma: no cover - test stub fallback
-            minimized_atoms.constraints = []
-    minimized = update_model_from_atoms(model, minimized_atoms)
-    return NCAAConformer(
-        label=label,
-        phi_deg=phi_deg,
-        psi_deg=psi_deg,
-        energy=float(get_potential_energy(minimized_atoms)),
-        model=minimized,
-    )
-
-
 def build_charge_conformers(
     reference_model: dict,
     *,

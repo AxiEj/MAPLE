@@ -1,6 +1,7 @@
 """NVT (canonical) ensemble supporting Langevin (LFMiddle) and V-rescale (Bussi 2007)."""
 from dataclasses import dataclass
 from typing import Optional
+import warnings
 
 import numpy as np
 from ase import Atoms
@@ -15,6 +16,7 @@ from ..utils import (
     calculate_kinetic_energy,
     calculate_temperature,
     initialize_velocities,
+    is_linear_molecule,
     set_atoms_velocity_representation,
 )
 from ._base import MDEnsembleBase
@@ -50,6 +52,30 @@ class NVT(MDEnsembleBase):
     def __init__(self, output: str, atoms: Atoms, paras: Optional[dict] = None):
         self._init_common(output, atoms, NVTParams, paras, ("md", "MD", "nvt", "NVT"))
         self._init_thermostat_and_dof(paras)
+        if self.params.thermostat == "v-rescale" and not any(atoms.pbc):
+            self._warn_unremoved_rotation_for_vrescale()
+
+    def _warn_unremoved_rotation_for_vrescale(self) -> None:
+        """Warn when v-rescale on an isolated system keeps rigid-body rotation."""
+        if int(self.params.remove_angular_every) > 0 or len(self.atoms) <= 1:
+            return
+        n_atoms = len(self.atoms)
+        linear = is_linear_molecule(self.atoms)
+        internal = max(3 * n_atoms - (5 if linear else 6), 1)
+        dof_formula = "3N-5" if linear else "3N-6"
+        factor = self._runtime_n_dof / internal
+        message = (
+            "v-rescale on an isolated (non-periodic) system without runtime rotation "
+            "removal (remove_angular_every = 0). Global velocity scaling cannot exchange "
+            "energy with the conserved rigid-body rotation, so the target kinetic energy "
+            f"of N_f = {self._runtime_n_dof} degrees of freedom goes into {internal} "
+            f"internal ones: the internal temperature can reach {factor:.3f} x "
+            f"{self.params.temperature:.1f} K = {factor * self.params.temperature:.1f} K "
+            "while the logged temperature shows the target. Set remove_angular_every = 1 "
+            f"and remove_angular = yes (N_f = {dof_formula}), or use thermostat = langevin."
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        self.log_info([f"\n*** WARNING (tumbling and flying ice-cubes): {message}\n\n"])
 
     def run(self):
         with timer("MD Simulation (NVT)"):
@@ -107,6 +133,10 @@ class NVT(MDEnsembleBase):
             _, forces, _ = self._eval_md_state(reuse_cache=True)
         w_bath = 0.0
 
+        rst_every = int(self.params.rst_every or 0)
+        traj_every = int(self.params.traj_every or 0)
+        xyz_traj = str(self.params.traj_format).lower() != "dcd"
+
         for step in range(1, n_steps + 1):
             if is_vrescale:
                 v = v + (0.5 * dt) * forces * inv_m
@@ -130,12 +160,16 @@ class NVT(MDEnsembleBase):
             abs_step = step_offset + step
             t_sync = ke_sync = te_sync = None
             if write_sync:
-                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, dt, pe, masses_au=masses_au)
+                t_sync, ke_sync, te_sync = self._compute_sync_thermo(v, forces, dt, pe, masses_au=masses_au, inv_masses=inv_m)
+            need_rng = (
+                (rst_every > 0 and abs_step % rst_every == 0)
+                or (xyz_traj and traj_every > 0 and abs_step % traj_every == 0)
+            )
             self.logger.log_step(
                 step=abs_step, time=abs_step * self.params.timestep,
                 temperature=calculate_temperature(self.atoms, v, n_dof=self._runtime_n_dof, kinetic_energy=ke),
                 kinetic_energy=ke, potential_energy=pe, total_energy=ke + pe,
-                atoms=self.atoms, velocities=v, rng_state=get_rng_state_hex(self._rng),
+                atoms=self.atoms, velocities=v, rng_state=get_rng_state_hex(self._rng) if need_rng else None,
                 rst_every=self.params.rst_every, conserved_energy=(ke + pe - w_bath) if is_vrescale else None,
                 velocity_representation=v_repr, temperature_sync=t_sync, kinetic_energy_sync=ke_sync, total_energy_sync=te_sync,
             )

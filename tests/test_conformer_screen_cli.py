@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
-from ase import Atoms
 from ase.build import molecule
 from ase.calculators.calculator import Calculator, all_changes
 
-from maple.function.dispatcher.conformer_screen import ConformerScreen, ConformerScreenParams, screen_conformers
 from maple.function.engine import engine
 from maple.function.read.command_control import CommandControl
 from maple.function.dispatcher._shared import write_xyz
@@ -146,16 +143,12 @@ def test_single_model_screen_cli_end_to_end_lbfgs_and_tric(tmp_path, monkeypatch
         assert float(rows[0]["boltzmann_g_pct"]) == pytest.approx(100.0, abs=1e-2)
 
 
-_UMA_CKPT = Path("/home/axie/.cache/fairchem/native/uma-s-1p2p1.pt")
-_ANYSOLV_SRC = Path("/home/axie/.cache/maple/anysolv-quaternion-fp32/anysolv")
-_ANYSOLV_CKPT = Path("/home/axie/MAPLE/MAPLE-fork/maple/function/calculator/model/anysolv/model_moe.pt")
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and _UMA_CKPT.is_file() and _ANYSOLV_SRC.is_dir() and _ANYSOLV_CKPT.is_file()),
-    reason="CUDA + real UMA and AnySolv checkpoints required",
-)
-def test_real_uma_anysolv_screen_cli_gpu(tmp_path):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("mode,options", [
+    ("general", "method=tric, coarse_opt=true, coarse_max_iter=10"),
+    ("fast_pt_fp32", "method=lbfgs, coarse_opt=false"),
+])
+def test_real_uma_anysolv_screen_cli_gpu(tmp_path, mode, options, uma_checkpoint, anysolv_assets):
     """Real end-to-end `#screen` `.inp` using strictly UMA + AnySolv (methanol) on GPU."""
     w = molecule("H2O")
     c1 = w.copy(); c1.rattle(0.05, seed=10)
@@ -164,14 +157,15 @@ def test_real_uma_anysolv_screen_cli_gpu(tmp_path):
     traj = tmp_path / "h2o_confs.xyz"
     write_xyz(str(traj), [c1, c2, c3])
 
+    source, checkpoint = anysolv_assets
     inp = tmp_path / "uma_screen.inp"
     out = tmp_path / "uma_screen.out"
     inp.write_text(
-        f"#model=uma(task=omol,checkpoint_path={_UMA_CKPT})\n"
+        f"#model=uma(task=omol,checkpoint_path={uma_checkpoint})\n"
         "#device=gpu0\n"
-        f"#solv(method=anysolv,implicit=methanol,experimental=true,source_root={_ANYSOLV_SRC},model_path={_ANYSOLV_CKPT})\n"
+        f"#solv(method=anysolv,implicit=methanol,experimental=true,source_root={source},model_path={checkpoint},execution_mode={mode})\n"
         "#level=medium\n"
-        "#screen(method=tric, coarse_opt=true, coarse_max_iter=10, window=8.0, rmsd=0.15, freq=true)\n\n"
+        f"#screen({options}, window=8.0, rmsd=0.15, freq=true)\n\n"
         f"XYZTRAJ 0 1 {traj.name}\n",
         encoding="utf-8",
     )

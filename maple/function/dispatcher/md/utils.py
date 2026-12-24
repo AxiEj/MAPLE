@@ -95,7 +95,7 @@ def describe_dof_policy(policy: Dict[str, object]) -> str:
 
 def calculate_kinetic_energy(atoms: Atoms, velocities: np.ndarray, masses_au: Optional[np.ndarray] = None) -> float:
     masses = atoms.get_masses() * AMU_TO_AU if masses_au is None else masses_au
-    return float(0.5 * np.sum(masses[:, None] * (velocities * velocities)))
+    return float(0.5 * np.einsum("i,ij,ij->", masses, velocities, velocities))
 
 
 def calculate_temperature(atoms: Atoms, velocities: np.ndarray, n_dof: Optional[int] = None,
@@ -112,17 +112,18 @@ _V_AU_SQ_TO_EV = 0.5 * (BOHR_TO_ANGSTROM / AU_TO_FS) ** 2 * AMU_ANG2_PER_FS2_TO_
 
 def compute_instantaneous_pressure(atoms: Atoms, velocities: np.ndarray, stress_warned: bool = False,
                                    class_name: str = "Barostat", *, stress: Optional[np.ndarray] = None,
-                                   masses: Optional[np.ndarray] = None) -> Tuple[float, bool]:
-    volume = atoms.get_volume()
+                                   masses: Optional[np.ndarray] = None,
+                                   volume: Optional[float] = None) -> Tuple[float, bool]:
+    vol = atoms.get_volume() if volume is None else float(volume)
     m = atoms.get_masses() if masses is None else masses
-    ke_ev = float(np.sum(m[:, None] * (velocities * velocities))) * _V_AU_SQ_TO_EV
+    ke_ev = float(np.einsum("i,ij,ij->", m, velocities, velocities)) * _V_AU_SQ_TO_EV
     virial_ev, new_warned = 0.0, stress_warned
     if stress is not None:
-        virial_ev = -volume * float(stress[0] + stress[1] + stress[2])
+        virial_ev = -vol * float(stress[0] + stress[1] + stress[2])
     else:
         try:
             s = atoms.get_stress(voigt=True)
-            virial_ev = -volume * float(s[0] + s[1] + s[2])
+            virial_ev = -vol * float(s[0] + s[1] + s[2])
         except (PropertyNotImplementedError, NotImplementedError, RuntimeError):
             if not stress_warned:
                 warnings.warn(
@@ -130,7 +131,7 @@ def compute_instantaneous_pressure(atoms: Atoms, velocities: np.ndarray, stress_
                     UserWarning, stacklevel=2,
                 )
                 new_warned = True
-    return float(((2.0 * ke_ev + virial_ev) / (3.0 * volume)) * EV_PER_ANG3_TO_BAR), new_warned
+    return float(((2.0 * ke_ev + virial_ev) / (3.0 * vol)) * EV_PER_ANG3_TO_BAR), new_warned
 
 
 def remove_center_of_mass_motion(atoms: Atoms, velocities: np.ndarray) -> np.ndarray:
@@ -219,15 +220,17 @@ def write_xyz_trajectory(filename: str, atoms_list: list, energies: list, append
 
 
 def apply_runtime_motion_projection(atoms: Atoms, velocities: np.ndarray, step: int, remove_com_every: int = 0, remove_angular_every: int = 0) -> tuple[np.ndarray, str]:
+    do_com = bool(remove_com_every and step % remove_com_every == 0)
+    do_ang = bool(remove_angular_every and step % remove_angular_every == 0)
+    if not (do_com or do_ang):
+        return velocities, "none"
     if any(atoms.pbc):
-        if remove_com_every and step % remove_com_every == 0:
+        if do_com:
             return remove_center_of_mass_motion(atoms, velocities), "com"
         return velocities, "none"
-    if remove_angular_every and step % remove_angular_every == 0:
+    if do_ang:
         return remove_rigid_body_rotation(atoms, remove_center_of_mass_motion(atoms, velocities)), "angular"
-    if remove_com_every and step % remove_com_every == 0:
-        return remove_center_of_mass_motion(atoms, velocities), "com"
-    return velocities, "none"
+    return remove_center_of_mass_motion(atoms, velocities), "com"
 
 
 def normalize_velocity_representation(representation: Optional[str]) -> str:
@@ -249,7 +252,10 @@ def standard_to_lfmiddle_carried(atoms: Atoms, velocities: np.ndarray, forces: n
     return velocities - 0.5 * timestep_au * forces / masses[:, None]
 
 
-def lfmiddle_carried_to_standard(atoms: Atoms, velocities: np.ndarray, forces: np.ndarray, timestep_au: float) -> np.ndarray:
+def lfmiddle_carried_to_standard(atoms: Atoms, velocities: np.ndarray, forces: np.ndarray, timestep_au: float,
+                                 inv_masses: Optional[np.ndarray] = None) -> np.ndarray:
+    if inv_masses is not None:
+        return velocities + (0.5 * timestep_au) * forces * inv_masses
     masses = atoms.get_masses() * AMU_TO_AU
     return velocities + 0.5 * timestep_au * forces / masses[:, None]
 

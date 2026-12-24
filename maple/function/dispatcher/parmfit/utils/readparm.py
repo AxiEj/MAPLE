@@ -401,14 +401,6 @@ def _match_improper_entry(
     return best_terms, best_key
 
 
-def _match_improper(
-    atom_types: tuple[str, str, str, str],
-    templates: dict[tuple[str, str, str, str], list[FourierTerm]],
-) -> list[FourierTerm]:
-    terms, _ = _match_improper_entry(atom_types, templates)
-    return terms
-
-
 # Improper refit/scan/fit is disabled for now: the +/-90 deg improper scan is
 # not mature -- on transition-state geometries the relaxed scan collapses to
 # products/dissociation and the fitted force constants run into the frcmod

@@ -5,9 +5,7 @@ from __future__ import annotations
 import io
 import re
 from pathlib import Path
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import molecule
@@ -277,3 +275,119 @@ def test_worker_batch_exact_match_and_error_isolation(tmp_path):
     assert lines[5] == "BYE"
     assert _extract_energy(tmp_path / "stream1.out") == pytest.approx(ref_e["m1"], abs=1e-10)
     worker.close()
+
+
+def test_anysolv_rechecks_replaced_files_at_same_path(tmp_path, monkeypatch):
+    """No real models: stop just after validation and replace each pinned input."""
+    from maple.function.calculator.extra_correction import anysolv as module
+
+    src = tmp_path / "__init__.py"
+    ckpt = tmp_path / "model.pt"
+    src.write_bytes(b"source")
+    ckpt.write_bytes(b"weights")
+    monkeypatch.setattr(module, "ANYSOLV_SOURCE_SHA256", {src.name: module._sha256(src)})
+    monkeypatch.setattr(module, "ANYSOLV_CHECKPOINT_SHA256", module._sha256(ckpt))
+
+    def stop(root):
+        raise ImportError("validated")
+
+    monkeypatch.setattr(module, "_import_source", stop)
+    with pytest.raises(ImportError, match="validated"):
+        module.AnySolvCorrection("water", tmp_path, ckpt)
+    for path in [ckpt, src]:
+        original = path.read_bytes()
+        path.write_bytes(b"x" * len(original))
+        with pytest.raises(ValueError, match="does not match"):
+            module.AnySolvCorrection("water", tmp_path, ckpt)
+        path.write_bytes(original)
+
+
+def test_old_unchanged_checkpoint_is_not_read_twice(tmp_path, monkeypatch):
+    import time
+    from maple.function.calculator.extra_correction import anysolv as module
+
+    asset = tmp_path / "weights"
+    asset.write_bytes(b"pinned")
+    later = time.time_ns() + 10_000_000_000
+    monkeypatch.setattr(time, "time_ns", lambda: later)
+    digest = module._sha256(asset)
+    original = Path.open
+
+    def no_read(path, *args, **kwargs):
+        if path == asset:
+            pytest.fail("reread an unchanged checkpoint")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", no_read)
+        assert module._sha256(asset) == digest
+    other = tmp_path / "new"
+    other.write_bytes(b"edited")
+    other.replace(asset)
+    assert module._sha256(asset) != digest
+
+
+def test_anysolv_gas_checkpoint_bytes_participate_in_cache_identity(tmp_path):
+    gas = tmp_path / "uma.pt"
+    gas.write_bytes(b"checkpoint-one")
+    owner = SetCalculator(
+        "cpu", "uma", str(tmp_path / "job.out"), atoms=molecule("H2O"),
+        implicit="anysolv", solvent="water", solvation_options={"source_root": str(tmp_path)},
+    )
+
+    def key():
+        return owner._make_cache_key(
+            Atoms, "uma", {"checkpoint_path": str(gas)}, {"checkpoint_path": str(gas)}, True
+        )
+
+    before = key()
+    gas.write_bytes(b"checkpoint-two")
+    assert before != key()
+
+
+def test_anysolv_provenance_rejects_replaced_assets(tmp_path, monkeypatch):
+    from maple.function.calculator.extra_correction import anysolv
+
+    checkpoint = tmp_path / "checkpoint.pt"
+    checkpoint.write_bytes(b"model")
+    monkeypatch.setattr(anysolv, "ANYSOLV_SOURCE_SHA256", {})
+    monkeypatch.setattr(anysolv, "ANYSOLV_CHECKPOINT_SHA256", anysolv._sha256(checkpoint))
+    correction = object.__new__(anysolv.AnySolvCorrection)
+    correction.source_root = tmp_path
+    correction.checkpoint = checkpoint
+    correction.device = "cpu"
+    correction.tf32 = False
+    correction.hessian_chunk = 1
+    correction.execution_mode = "general"
+    correction.solvent = "water"
+    correction.reset_job_state()
+    assert correction.provenance["anysolv_checkpoint_sha256"] == anysolv._sha256(checkpoint)
+    checkpoint.write_bytes(b"drift")
+    with pytest.raises(ValueError, match="checkpoint SHA256"):
+        _ = correction.provenance
+
+
+def test_multicalculator_batches_isolate_process_precision(monkeypatch):
+    import numpy as np
+    import threading
+    from types import SimpleNamespace
+    from maple.function.calculator import _batch
+    from maple.function.calculator.extra_correction.anysolv import AnySolvCorrection
+
+    owner = threading.get_ident()
+    workers = []
+    gas = SimpleNamespace(additive_correction=None)
+    solvent = SimpleNamespace(additive_correction=object.__new__(AnySolvCorrection))
+
+    def evaluate(calc, members, properties, batch_size):
+        workers.append(threading.get_ident())
+        return {"energy": np.asarray([float(len(member)) for member in members])}
+
+    monkeypatch.setattr(_batch, "calculate_batch", evaluate)
+    atoms = [molecule("H2O"), molecule("CH4")]
+    result = _batch.calculate_batch_multi_gpu([gas, solvent], atoms)
+    assert result["energy"].tolist() == [3.0, 5.0]
+    assert workers == [owner, owner]
+    workers.clear()
+    _batch.calculate_batch_multi_gpu([gas, SimpleNamespace(additive_correction=None)], atoms)
+    assert len(workers) == 2 and owner not in workers

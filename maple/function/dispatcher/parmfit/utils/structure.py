@@ -134,30 +134,6 @@ def _pair_is_bonded(structure: dict, atom1: dict, atom2: dict, bond_policy: str 
     return pair in structure.get("explicit_pairs", set()) or covalent
 
 
-def find_external_partners(structure: dict, atom: dict, selected_serials: set[int], bond_policy: str = "auto") -> list[dict]:
-    pairs = structure.get("explicit_pairs", set()) if bond_policy == "record" else None
-    if bond_policy == "auto":
-        pairs = structure.get("bond_pairs") or None
-    if pairs is None:
-        pairs = {
-            _bond_pair(atom["serial"], other["serial"])
-            for other in structure["serial_to_atom"].values()
-            if other["serial"] != atom["serial"] and _pair_is_bonded(structure, atom, other, bond_policy=bond_policy)
-        }
-    partner_serials = {
-        right if left == atom["serial"] else left
-        for left, right in pairs
-        if left == atom["serial"] or right == atom["serial"]
-    }
-    partners = [
-        structure["serial_to_atom"][serial]
-        for serial in partner_serials
-        if serial not in selected_serials
-    ]
-    partners.sort(key=lambda item: item["serial"])
-    return partners
-
-
 def peptide_link(prev_residue: dict, curr_residue: dict, structure: dict, bond_policy: str = "auto") -> bool:
     if not is_peptide_like(prev_residue) or not is_peptide_like(curr_residue):
         return False
@@ -215,30 +191,6 @@ def tetrahedral_h_dirs(anchor_dir: np.ndarray, hint_vec: Optional[np.ndarray] = 
         plane = basis1 * float(np.cos(phi)) + basis2 * float(np.sin(phi))
         directions.append(_norm(axis * coeff_axis + plane * coeff_plane))
     return directions
-
-
-def boundary_h_length(atom: dict) -> float:
-    return BOUNDARY_H_BOND_LENGTH.get(atom["element"], BOUNDARY_H_BOND_LENGTH["C"])
-
-
-def make_h_name(residue: dict, attached_atom: dict) -> str:
-    prefix = {
-        "C": "HC",
-        "N": "HN",
-        "O": "HO",
-        "S": "HS",
-        "P": "HP",
-    }.get(attached_atom["element"], "H")
-    used = {atom["name"] for atom in residue["atoms"]}
-    for idx in range(1, 100):
-        name = f"{prefix}{idx}"
-        if len(name) <= 4 and name not in used:
-            return name
-    for idx in range(1, 1000):
-        name = f"H{idx:03d}"
-        if name not in used:
-            return name
-    raise ValueError(f"Failed to allocate hydrogen name for {get_resid_label(residue)}.")
 
 
 def get_atom_xyz(atom: dict) -> np.ndarray:

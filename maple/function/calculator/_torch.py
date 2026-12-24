@@ -152,7 +152,7 @@ def prepare_derivatives(coordinates, members, properties, *, batch=None):
 @torch.enable_grad()
 def tensor_properties(energy, positions, members, properties, *, outputs=None,
                       source_unit="eV", strain=None, volume=None, single=False, vector=None,
-                      dipole_from_charges=False):
+                      dipole_from_charges=False, acoustic_sum_rule=False):
     """Resolve physical properties from an existing forward; E/F/H/Hv use Hartree."""
     outputs = {} if outputs is None else outputs
     second = derivative_order(properties) == 2
@@ -226,8 +226,13 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
         indices = list(_coordinate_indices(positions, members))
         gflat = gradient.reshape(-1)
         entries = [gflat.index_select(0, index) for index in indices]
-        max_rows = max(entry.numel() for entry in entries)
-        rows = [[] for _ in members]
+        use_asr = [bool(acoustic_sum_rule and len(m) >= 2) for m in members]
+        row_limits = [
+            (entry.numel() - 3 if asr else entry.numel())
+            for entry, asr in zip(entries, use_asr)
+        ]
+        max_rows = max(row_limits, default=0)
+        row_chunks = [[] for _ in members]
         # Native members are independent: one vmapped reverse pass supplies a block
         # of matching rows across all members. Falls back to row-by-row if an op
         # lacks a vmap rule (e.g. scripted MACE custom ops) or halves on OOM.
@@ -238,13 +243,16 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
             size = min(block, max_rows - row) if vmapped else 1
             if vmapped and size > 1:
                 basis = torch.zeros((size, gflat.numel()), dtype=gflat.dtype, device=gflat.device)
-                active_by_slot = []
-                for slot in range(size):
-                    r = row + slot
-                    active = [i for i, entry in enumerate(entries) if r < entry.numel()]
-                    active_by_slot.append(active)
-                    for i in active:
-                        basis[slot, indices[i][r]] = 1.0
+                active_counts = []
+                r_parts, c_parts = [], []
+                for i, lim in enumerate(row_limits):
+                    k_i = min(size, max(0, lim - row))
+                    if k_i > 0:
+                        active_counts.append((i, k_i))
+                        r_parts.append(torch.arange(k_i, dtype=torch.long, device=gflat.device))
+                        c_parts.append(indices[i][row:row + k_i])
+                if r_parts:
+                    basis[torch.cat(r_parts), torch.cat(c_parts)] = 1.0
                 oom_hit, vmap_err = False, False
                 try:
                     if not gradient.requires_grad:
@@ -274,21 +282,29 @@ def tensor_properties(energy, positions, members, properties, *, outputs=None,
                 if vmap_err:
                     vmapped, block = False, 1
                     continue
-                for slot, active in enumerate(active_by_slot):
-                    d_row = derivs[slot]
-                    for i in active:
-                        rows[i].append(d_row.index_select(0, indices[i]))
+                for i, k_i in active_counts:
+                    row_chunks[i].append(derivs[:k_i].index_select(1, indices[i]))
                 row += size
                 continue
-            active = [i for i, entry in enumerate(entries) if row < entry.numel()]
+            active = [i for i, lim in enumerate(row_limits) if row < lim]
             value = entries[active[0]][row]
             for i in active[1:]:
                 value = value + entries[i][row]
             derivative = _grad(value, (positions,), retain_graph=(row + 1 < max_rows))[0].flatten()
             for i in active:
-                rows[i].append(derivative.index_select(0, indices[i]))
+                row_chunks[i].append(derivative.index_select(0, indices[i]).unsqueeze(0))
             row += 1
-        matrices = [_numpy(torch.stack(member)) for member in rows]
+        matrices = []
+        for i, (chunks, asr, m) in enumerate(zip(row_chunks, use_asr, members)):
+            n_c = 3 * len(m)
+            sub = _numpy(torch.cat(chunks, dim=0)) if chunks else np.zeros((0, n_c), dtype=np.float64)
+            if asr:
+                mat = np.empty((n_c, n_c), dtype=np.float64)
+                mat[:n_c - 3] = sub
+                mat[n_c - 3:] = -sub.reshape(len(m) - 1, 3, n_c).sum(axis=0)
+                matrices.append(mat)
+            else:
+                matrices.append(sub)
         results["hessian"] = matrices[0] if single else matrices
     if "hvp" in properties:
         packed_vector = _pack_vector(vector, positions, members, single)

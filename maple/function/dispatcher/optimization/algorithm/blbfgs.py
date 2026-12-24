@@ -74,6 +74,39 @@ class BatchLBFGS:
                     for atoms, r in zip(atoms_list, r_old):
                         atoms.set_positions(r)
                     raise
+                # Guard against catastrophic uphill energy blowups (e.g. atomic clashes / cliff jumps):
+                # backtrack only the affected members up to 4 times, else restore r_old and reset history.
+                bad_mask = (~torch.isfinite(E_new)) | ((E_new - E_old) > 0.1)
+                if bool(bad_mask.any()):
+                    bad_ids = bad_mask.nonzero(as_tuple=False).flatten().cpu().tolist()
+                    for scale_bt in (0.5, 0.25, 0.125, 0.0625):
+                        if not bad_ids:
+                            break
+                        sub_atoms = []
+                        for b in bad_ids:
+                            atoms = atoms_list[b]
+                            delta = scale_bt * step_np[b, :3 * len(atoms)].reshape(-1, 3)
+                            atoms.set_positions(r_old[b] + delta)
+                            sub_atoms.append(atoms)
+                        E_bt, F_bt = self._get_ef(calc, sub_atoms)
+                        still_bad = []
+                        for slot, b in enumerate(bad_ids):
+                            eb = E_bt[slot]
+                            if bool(torch.isfinite(eb)) and float(eb - E_old[b]) <= 0.1:
+                                E_new[b] = eb
+                                F_new[b] = F_bt[slot]
+                                step_cart[b] = scale_bt * step_cart[b]
+                                step_np[b] *= scale_bt
+                            else:
+                                still_bad.append(b)
+                        bad_ids = still_bad
+                    for b in bad_ids:
+                        atoms_list[b].set_positions(r_old[b])
+                        E_new[b] = E_old[b]
+                        F_new[b] = F_old[b]
+                        step_cart[b].zero_()
+                        step_np[b] = 0.0
+                        self.history_valid[b] = False
                 g_new = -F_new * real_mask.to(DTYPE)
                 if has_constraints:
                     s_np = np.zeros_like(step_np)

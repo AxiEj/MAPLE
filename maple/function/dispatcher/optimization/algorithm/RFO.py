@@ -55,6 +55,7 @@ class RFO(JobABC):
 
         cached_H = cached_X = None
         reject_streak = 0
+        min_rad_rejects = 0
         while iteration < self.params.max_iter:
             X = atoms.get_positions().reshape(-1, 3)
             E_old, F_cart = float(E), to_numpy_f64(F)
@@ -83,7 +84,7 @@ class RFO(JobABC):
             actual_change = float(E_new - E_old)
             rho = actual_change / model_change if abs(model_change) > 1e-16 and np.isfinite(model_change) else None
 
-            if self._accept_or_reject(rho, on_boundary):
+            if self._accept_or_reject(rho, on_boundary, actual_change=actual_change):
                 if rho is not None and rho > self.params.eta_expand and on_boundary:
                     self.trust_radius = min(self.params.trust_radius_max, 2.0 * self.trust_radius)
                 compute_metrics(atoms, s_cart, F_new)
@@ -100,6 +101,7 @@ class RFO(JobABC):
                 E, F = E_new, F_new
                 iteration += 1
                 reject_streak = 0
+                min_rad_rejects = 0
                 if self.params.hessian_update != "exact":
                     recalc = self.params.hessian_recalc > 0 and (iteration % self.params.hessian_recalc == 0)
                     if recalc:
@@ -111,6 +113,7 @@ class RFO(JobABC):
                         cached_X = atoms.get_positions().copy()
             else:
                 atoms.set_positions(X)
+                at_min = self.trust_radius <= self.params.trust_radius_min * (1.0 + 1e-12)
                 self.trust_radius = max(self.params.trust_radius_min, 0.5 * self.trust_radius)
                 E, F = E_old, F_cart
                 reject_streak += 1
@@ -118,6 +121,14 @@ class RFO(JobABC):
                     # Updated Hessian drifted on curved surface: refresh exact Hessian cleanly
                     cached_H = cached_X = None
                     reject_streak = 0
+                if at_min:
+                    min_rad_rejects += 1
+                    if min_rad_rejects >= 2:
+                        self.log_info([
+                            f"\nRFO rejected uphill step (dE = {actual_change:+.6e} Ha) at minimum trust radius "
+                            f"{self.trust_radius:.3e}; stopping at best geometry.\n"
+                        ])
+                        break
 
         self._finalize_run(float(E), f"RFO optimization reached max iterations ({self.params.max_iter}).",
                            opt_traj_file, final_path_label="Last optimized structure written to:", forces=F)
@@ -201,8 +212,15 @@ class RFO(JobABC):
             s *= trust_radius / nrm
         return s, True, float(g_mw.dot(s) + 0.5 * s.dot(H_mw @ s))
 
-    def _accept_or_reject(self, rho: Optional[float], on_boundary: bool) -> bool:
+    def _accept_or_reject(self, rho: Optional[float], on_boundary: bool, actual_change: Optional[float] = None) -> bool:
         p = self.params
+        if actual_change is not None:
+            if not np.isfinite(actual_change):
+                return False
+            if actual_change > 1e-4 and (rho is None or not np.isfinite(rho) or rho < p.eta_shrink):
+                return False
+        elif rho is not None and (not np.isfinite(rho) or rho < 0.0):
+            return False
         bad = rho is None or not np.isfinite(rho) or rho < p.eta_shrink
         return not (bad and self.trust_radius > p.trust_radius_min * (1.0 + 1e-12))
 

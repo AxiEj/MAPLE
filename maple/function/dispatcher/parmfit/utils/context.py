@@ -143,31 +143,3 @@ def collect_environment_residues(
         if get_resid_mindist(target_residue, residue) <= cutoff:
             environment.append(residue)
     return environment
-
-
-def extract_cluster(
-    pdb_path: str,
-    target: str,
-    cutoff: float = 4.0,
-    keep: str = "",
-    keep_altloc: str = "A",
-    bond_policy: str = "auto",
-) -> dict:
-    selectors = [target, *keep.split()]
-    structure = read_pdb(pdb_path, keep_altloc=keep_altloc, altloc_selectors=selectors)
-    context = locate_context(structure, target=target, keep=keep.split(), bond_policy=bond_policy)
-    target_residue = context["target"]
-    keep_residues = context["keep_residues"]
-    environment = collect_environment_residues(
-        structure,
-        target_residue,
-        cutoff=cutoff,
-        excluded_keys={get_resid_key(residue) for residue in keep_residues},
-    )
-
-    return {
-        "target": get_resid_info(target_residue),
-        "environment_residues": [get_resid_info(residue) for residue in environment],
-        "keep_residues": [get_resid_info(residue) for residue in keep_residues],
-        "cutoff": float(cutoff),
-    }

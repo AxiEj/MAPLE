@@ -9,7 +9,6 @@ fixed on this branch.
 """
 from __future__ import annotations
 
-import importlib
 import math
 import struct
 from unittest.mock import patch
@@ -22,7 +21,6 @@ from ase.calculators.calculator import Calculator
 from ase.constraints import FixAtoms
 
 from maple.function.calculator.calculator_base import CalcABC, EV2HARTREE
-from maple.function.dispatcher._shared import bfgs_update, bofill_update
 from maple.function.dispatcher.frequency import frequency as freq_mod
 from maple.function.dispatcher.frequency.frequency import (
     AMU,
@@ -863,3 +861,385 @@ def test_invariant_18_npt_dcd_output_tracks_frames_time_and_box(tmp_path):
         assert np.isclose(ts.time, step * 0.5 / 1000.0)
         assert np.allclose(ts.dimensions[:3], boxes[step], atol=1e-3)
     reader.close()
+
+
+# =============================================================================
+# PART 3: ADDITIONAL SYMBOLIC PROOFS (N1..N7) & ROUND-2/3 COUNTEREXAMPLE GUARDS
+# =============================================================================
+
+def test_proof_11_tric_horn_quaternion_exp_map_and_taylor():
+    """Proof N1: TRIC Horn quaternion exp-map d(omega)/dq0 = -2v and O(r^4) Taylor continuity."""
+    r = sp.Symbol("r", positive=True)
+    q0 = sp.sqrt(1 - r ** 2)
+    alpha = 2 * sp.atan2(r, q0) / r
+    beta = (2 * q0 - alpha) / r ** 2
+    alpha_ser = sp.series(alpha, r, 0, 6).removeO()
+    beta_ser = sp.series(beta, r, 0, 4).removeO()
+    assert sp.simplify(alpha_ser - 2 * (1 + r ** 2 / 6 + 3 * r ** 4 / 40)) == 0
+    assert sp.simplify(beta_ser - (-sp.Rational(4, 3) - sp.Rational(2, 5) * r ** 2)) == 0
+
+    q0s, v1, v2, v3 = sp.symbols("q0 v1 v2 v3", positive=True)
+    rn = sp.sqrt(v1 ** 2 + v2 ** 2 + v3 ** 2)
+    om = (2 * sp.atan(rn / q0s) / rn) * sp.Matrix([v1, v2, v3])
+    dom_dq0 = sp.simplify(sp.diff(om, q0s).subs(q0s ** 2, 1 - v1 ** 2 - v2 ** 2 - v3 ** 2))
+    assert sp.simplify(dom_dq0 - (-2 * sp.Matrix([v1, v2, v3]))) == sp.zeros(3, 1)
+
+
+def test_proof_12_tric_bond_angle_se3_invariance():
+    """Proof N2: Bond and angle gradients satisfy exact SE(3) translation & rotation invariance."""
+    xi, yi, zi, xj, yj, zj, xk, yk, zk = sp.symbols("xi yi zi xj yj zj xk yk zk", real=True)
+    ri = sp.Matrix([xi, yi, zi])
+    rj = sp.Matrix([xj, yj, zj])
+    rk = sp.Matrix([xk, yk, zk])
+
+    rb = sp.sqrt((ri - rj).dot(ri - rj))
+    gi = sp.Matrix([sp.diff(rb, v) for v in (xi, yi, zi)])
+    gj = sp.Matrix([sp.diff(rb, v) for v in (xj, yj, zj)])
+    assert sp.simplify(gi + gj) == sp.zeros(3, 1)
+    assert sp.simplify(ri.cross(gi) + rj.cross(gj)) == sp.zeros(3, 1)
+
+    u = ri - rj
+    v = rk - rj
+    cos_t = u.dot(v) / sp.sqrt(u.dot(u) * v.dot(v))
+    ga_i = sp.Matrix([sp.diff(cos_t, s) for s in (xi, yi, zi)])
+    ga_j = sp.Matrix([sp.diff(cos_t, s) for s in (xj, yj, zj)])
+    ga_k = sp.Matrix([sp.diff(cos_t, s) for s in (xk, yk, zk)])
+    assert sp.simplify(ga_i + ga_j + ga_k) == sp.zeros(3, 1)
+    assert sp.simplify(ri.cross(ga_i) + rj.cross(ga_j) + rk.cross(ga_k)) == sp.zeros(3, 1)
+
+
+def test_proof_13_crescale_canonical_jacobian_unit_det():
+    """Proof N3: C-rescale scaling (r -> mu*r, p -> p/mu) is phase-space volume-preserving (det J = 1)."""
+    mu = sp.Symbol("mu", positive=True)
+    J_cr = sp.diag(mu, mu, mu, 1 / mu, 1 / mu, 1 / mu)
+    assert sp.simplify(J_cr.det() - 1) == 0
+
+
+def test_proof_14_discrete_vv_virial_and_full_step_gap():
+    """Proof N4: Discrete VV virial theorem 2<KE(v_half)> == -<W> and exact full-step deficit (dt^2/4)<F^2>/m."""
+    w, dt, m, A = sp.symbols("w dt m A", positive=True)
+    cO = 1 - w ** 2 * dt ** 2 / 2
+    c2O = 2 * cO ** 2 - 1
+    q2 = A ** 2 / 2
+    two_KE_half = m * (2 * q2 - 2 * q2 * cO) / dt ** 2
+    two_KE_full = m * (2 * q2 - 2 * q2 * c2O) / (4 * dt ** 2)
+    neg_virial = m * w ** 2 * q2
+    gap_formula = (dt ** 2 / 4) * (m ** 2 * w ** 4 * q2) / m
+    assert sp.simplify(two_KE_half - neg_virial) == 0
+    assert sp.simplify((neg_virial - two_KE_full) - gap_formula) == 0
+
+
+def test_proof_15_torsionfit_fourier_bijection_and_radial_cap():
+    """Proof N5: TorsionFit Fourier (a, b) <-> (k, gamma) bijection & radial k-cap phase invariance."""
+    a, b, phi, n = sp.symbols("a b phi n", real=True)
+    c = sp.Symbol("c", positive=True)
+    k = sp.sqrt(a ** 2 + b ** 2)
+    lhs = a * sp.cos(n * phi) + b * sp.sin(n * phi)
+    rhs = k * (sp.cos(n * phi) * (a / k) + sp.sin(n * phi) * (b / k))
+    assert sp.simplify(lhs - rhs) == 0
+    assert sp.simplify((c * b) / (c * a) - b / a) == 0
+
+
+def test_proof_16_boltzmann_shift_invariance_and_simplex():
+    """Proof N6: Boltzmann weights are strictly invariant to arbitrary energy zero-point shifts."""
+    e1, e2, shift, beta_T = sp.symbols("e1 e2 shift beta_T", real=True)
+    w1 = sp.exp(-beta_T * e1) / (sp.exp(-beta_T * e1) + sp.exp(-beta_T * e2))
+    w1_s = sp.exp(-beta_T * (e1 + shift)) / (sp.exp(-beta_T * (e1 + shift)) + sp.exp(-beta_T * (e2 + shift)))
+    assert sp.simplify(w1 - w1_s) == 0
+
+
+def test_proof_17_triclinic_metric_det_spherical_triangle_identity():
+    """Proof N7: Metric determinant equals 4*sin(s)*sin(s-a)*sin(s-b)*sin(s-c) for s=(a+b+c)/2."""
+    a, b, c = sp.symbols("a b c", real=True)
+    s = (a + b + c) / 2
+    gram_det = 1 - sp.cos(a) ** 2 - sp.cos(b) ** 2 - sp.cos(c) ** 2 + 2 * sp.cos(a) * sp.cos(b) * sp.cos(c)
+    factored = 4 * sp.sin(s) * sp.sin(s - a) * sp.sin(s - b) * sp.sin(s - c)
+    assert sp.simplify((gram_det - factored).rewrite(sp.exp)) == 0
+
+
+def test_invariant_19_gsm_full_3n_tangent_projector():
+    """CE-H1 fixed: GSM tangent has unit 3N norm and perpendicular projector is idempotent & orthogonal."""
+    from maple.function.dispatcher.ts.algorithm.string import GSM
+
+    R = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    P = np.array([[0.0, 0.0, 0.0], [1.5, 0.2, 0.1], [-0.2, 1.2, 0.3], [0.1, -0.2, 0.8]])
+    tau = GSM._normalize_tau3N(P - R, len(R))
+    assert tau.shape == (12,)
+    assert np.isclose(np.linalg.norm(tau), 1.0, atol=1e-12)
+    # Also normalizes 3-vector broadcast cleanly to unit 3N norm
+    tau_3 = GSM._normalize_tau3N(np.array([1.0, 0.0, 0.0]), len(R))
+    assert np.isclose(np.linalg.norm(tau_3), 1.0, atol=1e-12)
+    v = np.arange(1.0, 13.0)
+    pv = v - float(np.dot(v, tau)) * tau
+    ppv = pv - float(np.dot(pv, tau)) * tau
+    assert abs(float(np.dot(pv, tau))) < 1e-12
+    assert float(np.linalg.norm(ppv - pv)) < 1e-12
+
+
+def test_invariant_20_nvt_vrescale_isolated_rotation_warning(tmp_path):
+    """CE-H2 fixed: isolated v-rescale without remove_angular_every warns with correct linear/nonlinear DOF."""
+    from maple.function.dispatcher.md.ensemble.nvt import NVT
+
+    class _ZeroCalc(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            self.results = {"energy": 0.0, "free_energy": 0.0, "forces": np.zeros((len(atoms), 3))}
+
+    for sym, pos, expected_formula in [
+        ("H2", [[0, 0, 0], [0.74, 0, 0]], "3N-5"),
+        ("H2O", [[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]], "3N-6"),
+    ]:
+        at = Atoms(sym, positions=pos)
+        at.calc = _ZeroCalc()
+        out = tmp_path / f"nvt_{sym}.out"; out.write_text("")
+        with pytest.warns(RuntimeWarning, match=expected_formula):
+            NVT(str(out), at, paras={"thermostat": "v-rescale", "temperature": 300.0, "remove_angular_every": 0})
+
+
+def test_invariant_21_frequency_mrrho_zpe_damping_and_ilowfreq_validation(tmp_path):
+    """CE-H3 & CE-H13 fixed: ilowfreq=3 damps ZPE by Head-Gordon weight and invalid ilowfreq fails closed."""
+    from maple.function.dispatcher.frequency.frequency import C, CM_TO_M, Frequency, H, MWFrequency, NA
+
+    h2o = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+    out = tmp_path / "freq.out"; out.write_text("")
+    mw3 = MWFrequency(str(out), h2o, ilowfreq=3, temperature=298.15)
+    nu = 20.0
+    th = mw3.compute_thermo(np.array([0.0] * 6 + [nu]))
+    zpe_raw = 0.5 * H * C * NA * (nu / CM_TO_M) * 1e-3
+    w = 1.0 / (1.0 + (100.0 / nu) ** 4)
+    assert np.isclose(th.zpe_kjmol, w * zpe_raw, rtol=1e-10)
+    for bad in (-1, 4, 99, True):
+        with pytest.raises(ValueError, match="ilowfreq"):
+            MWFrequency(str(out), h2o, ilowfreq=bad)
+        with pytest.raises(ValueError, match="ilowfreq"):
+            Frequency(str(out), h2o, paras={"ilowfreq": bad})
+
+
+def test_invariant_22_tric_linear_rebuild_cliff_guard_and_dimer_rank(tmp_path):
+    """CE-H6, CE-H7, CE-H15, CE-H17 fixed: linear bend rebuild, cliff rejection, plain Atoms, full dimer rank."""
+    from maple.function.dispatcher.optimization.algorithm.RFO import RFO
+    from maple.function.dispatcher.optimization.algorithm.TRIC import TRIC, TRICCoordSystem
+    from maple.function.dispatcher.optimization.algorithm.blbfgs import BatchLBFGS
+    from maple.function.utility import Molecules
+
+    # 1. CE-H6: 170 -> 180 deg rebuilds linear bends & bumps _prim_version
+    rad = np.deg2rad(170.0)
+    co2 = Atoms("OCO", positions=[[-1.16, 0.0, 0.0], [0.0, 0.0, 0.0], [-1.16 * np.cos(rad), 1.16 * np.sin(rad), 0.0]])
+    cs = TRICCoordSystem(co2)
+    v0 = cs._prim_version
+    assert len(cs.angles) == 1 and len(cs.linear_bends) == 0 and cs.n_dlc == 3
+    X_lin = np.array([[-1.16, 0.0, 0.0], [0.0, 0.0, 0.0], [1.16, 0.0, 0.0]])
+    cs.rebuild_dlc_basis(X_lin)
+    assert cs._prim_version > v0
+    assert len(cs.linear_bends) == 2 and cs.n_dlc == 4
+
+    # 2. CE-H7 & CE-H15: Cliff step rejected on plain ASE Atoms (no f_max_th pre-attached)
+    class _CliffCalc(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            p = atoms.get_positions()
+            r = float(np.linalg.norm(p[1] - p[0]))
+            if r > 1.00001:
+                e, f = 500.0, np.zeros_like(p)
+                f[1, 0], f[0, 0] = -1.0, 1.0
+            else:
+                e, f = 0.0, np.zeros_like(p)
+                f[1, 0], f[0, 0] = 0.5, -0.5
+            self.results = {"energy": e, "free_energy": e, "forces": f}
+
+    h2o = Atoms("H2O", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    h2o.calc = _CliffCalc()
+    out_t = tmp_path / "tric_cliff.out"; out_t.write_text("")
+    job_t = TRIC(h2o, str(out_t), paras={"max_iter": 3, "trust_radius_init": 1e-3, "trust_radius_min": 1e-3, "verbose": 0})
+    job_t.run()
+    assert job_t.results["energy"] <= 0.01
+
+    import torch
+
+    for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+        h2o_b = Atoms("H2O", positions=[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+        h2o_b.calc = _CliffCalc()
+        out_b = tmp_path / f"blbfgs_cliff_{device}.out"
+        out_b.write_text("")
+        bl = BatchLBFGS(output=str(out_b), maxiter=3, verbose=0, device=device)
+        bl.run(Molecules([h2o_b]))
+        assert float(bl.results["energy"][0]) <= 0.1
+
+    out_r = tmp_path / "rfo.out"; out_r.write_text("")
+    rfo = RFO(Atoms("H2O", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]]), str(out_r), paras={"verbose": 0})
+    assert rfo._accept_or_reject(-1000.0, True, actual_change=500.0) is False
+
+    # 3. CE-H17: Linear & coplanar dimers attain full internal rank in BOTH TRIC and DLC
+    dimers = [
+        (Atoms("H4", positions=[[0, 0, 0], [0.74, 0, 0], [0, 3.0, 0], [0.74, 3.0, 0]]), 6),
+        (Atoms("H4", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 3.5], [0, 0, 4.24]]), 7),
+        (Atoms("CO2CO2", positions=[[0, 0, 0], [-1.16, 0, 0], [1.16, 0, 0], [0, 3.5, 0], [-1.16, 3.5, 0], [1.16, 3.5, 0]]), 12),
+        (Atoms("CO2CO2", positions=[[0, 0, 0], [-1.16, 0, 0], [1.16, 0, 0], [0, 3.5, 0], [0, 2.34, 0], [0, 4.66, 0]]), 12),
+        (Atoms("HFOH2", positions=[[0, 0, 0], [0.92, 0, 0], [2.7, 0, 0], [3.2, 0.76, 0], [3.2, -0.76, 0]]), 9),
+    ]
+    for at, expected_rank in dimers:
+        X = at.positions
+        c = X - X.mean(0)
+        T = np.zeros((3 * len(at), 6))
+        for a in range(3):
+            T[a::3, a] = 1.0
+            ax = np.zeros(3); ax[a] = 1.0
+            T[:, 3 + a] = np.cross(ax, c).reshape(-1)
+        Qr, sr, _ = np.linalg.svd(T, full_matrices=False)
+        P_int = np.eye(3 * len(at)) - Qr[:, sr > 1e-8] @ Qr[:, sr > 1e-8].T
+        for use_tric in (True, False):
+            cs_d = TRICCoordSystem(at, use_tric_fragments=use_tric)
+            _, B = cs_d.evaluate_primitives(X, need_B=True)
+            assert int(np.linalg.matrix_rank(B @ P_int, tol=1e-7)) == expected_rank
+
+
+def test_invariant_23_irc_cache_hit_syncs_atoms_positions(tmp_path):
+    """CE-H8 fixed: IRC _energy_forces_from_mw keeps self.atoms.positions synchronized on cache hit."""
+    from maple.function.dispatcher.irc.algorithm._base import IRCBase, masses_D
+
+    class _DummyCalc(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            self.results = {"energy": -1.0, "free_energy": -1.0, "forces": np.zeros((len(atoms), 3))}
+
+    class _ConcreteIRC(IRCBase):
+        def run(self):
+            pass
+
+    at = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    at.calc = _DummyCalc()
+    out = tmp_path / "irc.out"; out.write_text("")
+    irc = _ConcreteIRC(at, str(out))
+    irc._D = masses_D(at)
+    q1 = irc._mw_from_cart(at.positions.reshape(-1).copy())
+    irc._energy_forces_from_mw(q1)
+    at.set_positions([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    irc._energy_forces_from_mw(q1)
+    assert np.isclose(at.positions[1, 0], 1.0, atol=1e-12)
+
+
+def test_invariant_24_conformer_screen_nan_domain_and_dlc_guards(tmp_path):
+    """CE-H10, CE-H12, CE-H16a fixed: NaN non-merge, T>0 Boltzmann, unknown-key rejection, DLC forwarding."""
+    from maple.function.dispatcher.conformer_screen import (
+        ConformerScreen,
+        ConformerScreenParams,
+        _boltzmann_weights,
+        deduplicate_conformers,
+        screen_conformers,
+    )
+
+    a1 = Atoms("H2O", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+    a2 = a1.copy()
+    kept, dup = deduplicate_conformers([a1, a2], [float("nan"), -10.0], rmsd_tol=0.15, energy_tol_kcal=0.15)
+    assert 0 in kept and 1 in kept and not dup
+
+    with pytest.raises(ValueError, match="finite"):
+        _boltzmann_weights([float("nan"), -10.0], 298.15)
+    for bad_t in (-300.0, 0.0, float("nan")):
+        with pytest.raises(ValueError, match="temperature"):
+            _boltzmann_weights([-10.0, -9.99], bad_t)
+
+    with pytest.raises(ValueError, match="windwo"):
+        ConformerScreen._build_params({"windwo": 1.0})
+
+    seen_coord_types = []
+    from maple.function.dispatcher import conformer_screen as cs_mod
+
+    orig_init = cs_mod.TRIC.__init__
+
+    def spy_init(self, *args, **kwargs):
+        seen_coord_types.append((kwargs.get("paras") or {}).get("coord_type"))
+        return orig_init(self, *args, **kwargs)
+
+    class _QuadH2O(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            diff = atoms.positions - a1.positions
+            self.results = {"energy": 0.5 * float(np.sum(diff ** 2)), "free_energy": 0.5 * float(np.sum(diff ** 2)), "forces": -diff}
+
+    with patch.object(cs_mod.TRIC, "__init__", spy_init):
+        screen_conformers(
+            [a1.copy()],
+            calc=_QuadH2O(),
+            output=str(tmp_path / "scr.out"),
+            params=ConformerScreenParams(opt_method="dlc", coarse_opt=False, stage3_max_iter=5, verbose=0),
+        )
+    assert seen_coord_types == ["dlc"]
+
+
+def test_invariant_25_pbc_spherical_triangle_md_screen_domains_and_gpu_cache_key():
+    """CE-H11, CE-H12, CE-H16b fixed: PBC volume/triangle check, MD/screen domains, gpuN==cuda:N cache key."""
+    from maple.function.calculator.set_calculator import SetCalculator, _normalize_cache_device
+    from maple.function.read.command_control import CommandControl
+
+    # CE-H11: invalid triclinic angles rejected before ASE AssertionError
+    for bad_pbc in ("#pbc(10,10,10,120,120,130)", "#pbc(10,10,10,30,40,100)", "#pbc(10,10,10,120,120,120)"):
+        with pytest.raises(ValueError, match="PBC"):
+            CommandControl.from_settings(["#model=aimnet2", bad_pbc, "#sp"])
+    # Valid triclinic cell passes
+    cc_ok = CommandControl.from_settings(["#model=aimnet2", "#pbc(10,10,10,80,85,95)", "#sp"])
+    assert cc_ok.get("pbc") == [10.0, 10.0, 10.0, 80.0, 85.0, 95.0]
+
+    # CE-H12: invalid screen and MD numeric domains rejected
+    for bad_cmd in (
+        "#screen(temp=-100)",
+        "#screen(window=-5)",
+        "#screen(rmsd=-1)",
+        "#screen(min_keep=0)",
+        "#md(ensemble=npt,timestep=-1)",
+        "#md(ensemble=npt,tau_p=0)",
+        "#md(ensemble=nvt,temperature=-50)",
+        "#md(ensemble=npt,compressibility=0)",
+    ):
+        with pytest.raises(ValueError):
+            CommandControl.from_settings(["#model=aimnet2", bad_cmd])
+
+    # CE-H16b: gpu0 / gpu:0 / cuda / cuda:0 normalize to identical cache key
+    for dev in ("cuda", "cuda:0", "cuda0", "gpu", "gpu0", "gpu:0"):
+        assert _normalize_cache_device(dev) == "cuda:0"
+    assert _normalize_cache_device("gpu2") == "cuda:2"
+    sc1 = SetCalculator(device="cuda:0", model="aimnet2", output="a.out")
+    sc2 = SetCalculator(device="gpu0", model="aimnet2", output="b.out")
+
+    class _DummyCls:
+        pass
+
+    k1 = sc1._make_cache_key(_DummyCls, "aimnet2", {}, {}, False)
+    k2 = sc2._make_cache_key(_DummyCls, "aimnet2", {}, {}, False)
+    assert k1 == k2
+
+
+def test_invariant_26_verlet_skin_cache_matches_exact_neighbors():
+    """Verlet skin neighbor cache produces exact same periodic neighbor pairs & vectors across MD steps."""
+    import torch
+    from ase.build import bulk
+    from maple.function.calculator._inputs import clear_verlet_cache, make_neighbors_multi
+
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))  # 32 atoms
+    cell_np = cu.cell.array.copy()
+    rng = np.random.default_rng(99)
+    pos = cu.positions.copy()
+    clear_verlet_cache()
+
+    def _pair_set(nb, sh, n):
+        nb_np, sh_np = nb[:n].cpu().numpy(), sh[:n].cpu().numpy()
+        pairs = set()
+        for i in range(n):
+            for j, s in zip(nb_np[i], sh_np[i]):
+                if j < n:
+                    pairs.add((int(i), int(j), int(round(s[0])), int(round(s[1])), int(round(s[2]))))
+        return pairs
+
+    cell_t = torch.tensor(cell_np, dtype=torch.float64)
+    for step in range(20):
+        pos = pos + rng.normal(scale=0.04, size=pos.shape)
+        coord_t = torch.tensor(pos, dtype=torch.float64)
+        cached = make_neighbors_multi(coord_t, cell_t, [4.2, 6.5], cell_np=cell_np, use_verlet=True)
+        exact = make_neighbors_multi(coord_t, cell_t, [4.2, 6.5], cell_np=cell_np, use_verlet=False)
+        for rad in (4.2, 6.5):
+            assert _pair_set(*cached[rad], len(cu)) == _pair_set(*exact[rad], len(cu))
+    clear_verlet_cache()

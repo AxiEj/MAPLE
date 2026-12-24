@@ -18,9 +18,10 @@ has been chemically validated by MAPLE. Non-periodic systems only.
 
 Process-level side effects: the pinned tree is imported as the top-level
 package ``anysolv`` (a different ``anysolv`` already imported is refused), the
-loaded model is cached per (source, checkpoint, device), and each evaluation
-sets the global TF32 flags (off by default) and restores them. Not thread-safe; MAPLE
-evaluates one structure at a time.
+general model is cached per (source, checkpoint SHA256, device), and each
+evaluation sets and restores the process-global TF32 flags. MAPLE serializes
+these evaluations, including retries, to protect shared model and precision
+state. External code changing PyTorch precision must not run concurrently.
 """
 
 from __future__ import annotations
@@ -29,7 +30,9 @@ import hashlib
 import importlib.util
 import sys
 import threading
-from contextlib import contextmanager
+import time
+from functools import lru_cache
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -92,13 +95,41 @@ ANYSOLV_SOURCE_SHA256 = {
 }
 
 _MODELS: dict = {}
-_VALIDATED_SOURCES: set = set()
-_VALIDATED_CHECKPOINTS: set = set()
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 SUPPORTED_ANYSOLV_EXECUTION_MODES = ("general", "fast_pt_fp32", "fast_gpu_fp32")
 
 
+@contextmanager
+def _model_access():
+    # TF32 is process-wide, even for different models. A batch or an OOM
+    # fallback can re-enter the single-structure path on the owning thread.
+    with _LOCK:
+        yield
+
+
+def clear_model_cache() -> None:
+    with _LOCK:
+        _MODELS.clear()
+
+
 def _sha256(path: Path) -> str:
+    """Reuse hashes for stable files, not just stable pathnames."""
+    path = Path(path)
+    stat = path.stat()
+    # WSL can assign identical ctime/mtime to same-tick in-place writes.
+    # Never cache a file still within the filesystem timestamp window.
+    if time.time_ns() - stat.st_ctime_ns < 1_000_000_000:
+        return _hash_contents(path)
+    return _stable_digest(path, stat.st_dev, stat.st_ino, stat.st_size,
+                          stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@lru_cache(maxsize=256)
+def _stable_digest(path: Path, *identity: int) -> str:
+    return _hash_contents(path)
+
+
+def _hash_contents(path: Path) -> str:
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 * 2**20), b""):
@@ -118,6 +149,24 @@ def _validate_source(root: Path) -> None:
             )
 
 
+def _validate_assets(root: Path, checkpoint: Path) -> None:
+    _validate_source(root)
+    actual = _sha256(checkpoint)
+    if actual != ANYSOLV_CHECKPOINT_SHA256:
+        raise ValueError(
+            f"AnySolv checkpoint SHA256 {actual} does not match {ANYSOLV_CHECKPOINT_SHA256}."
+        )
+
+
+def _general_model(package, key, checkpoint, device):
+    if key not in _MODELS:
+        _MODELS[key] = package.load_model(
+            checkpoint, device=device, dtype=torch.float32,
+            inference_settings=package.InferenceSettings(),
+        )
+    return _MODELS[key]
+
+
 def _import_source(root: Path):
     module = sys.modules.get("anysolv")
     if module is None:
@@ -135,9 +184,10 @@ def _import_source(root: Path):
                 if name == "anysolv" or name.startswith("anysolv."):
                     sys.modules.pop(name, None)
             raise
-    if Path(module.__file__).resolve().parent != root:
+    location = getattr(module, "__file__", None)
+    if not location or Path(location).resolve().parent != root:
         raise ImportError(
-            f"An AnySolv package from {Path(module.__file__).parent} is already "
+            f"An AnySolv package from {location!r} is already "
             f"imported; expected the pinned source {root}."
         )
     return module
@@ -184,7 +234,15 @@ def _rows_vmapped(gradient, positions, index):
     return list(values.reshape(size, -1))
 
 
-def hessian_rows(gradient, positions, chunk=None):
+# eSCN edge-block size of the upstream activation checkpointing
+# (fairchem/AnySolv ``ESCNMD_DEFAULT_EDGE_ACTIVATION_CHECKPOINT_CHUNK_SIZE``).
+_CHECKPOINT_EDGE_CHUNK = 1024 * 128
+# Central-difference step (Angstrom) of the out-of-memory Hessian fallback,
+# the same step as the UMA fallback so a composite FD Hessian is consistent.
+_FD_HESSIAN_STEP = 0.002
+
+
+def hessian_rows(gradient, positions, chunk=None, row_indices=None):
     """Jacobian of `gradient` (built with create_graph=True) w.r.t. `positions`, row by row.
 
     chunk None or 1: one reverse pass per row. chunk > 1: `chunk` rows per
@@ -199,12 +257,13 @@ def hessian_rows(gradient, positions, chunk=None):
 
     from .._batch import _oom
 
-    count = gradient.numel()
+    all_indices = list(range(gradient.numel())) if row_indices is None else list(row_indices)
+    count = len(all_indices)
     if chunk is None or int(chunk) <= 1:
-        return torch.stack(_rows_loop(gradient, positions, range(count)))
+        return torch.stack(_rows_loop(gradient, positions, all_indices))
     rows, done, block, vmapped = [], 0, int(chunk), True
     while done < count:
-        index = list(range(done, min(count, done + block)))
+        index = all_indices[done:min(count, done + block)]
         failure = None
         try:
             values = (_rows_vmapped if vmapped else _rows_loop)(gradient, positions, index)
@@ -233,11 +292,103 @@ def hessian_rows(gradient, positions, chunk=None):
     return torch.stack(rows)
 
 
+def _dense_edges(positions, cutoff, max_neighbors):
+    """(B, N, 3) positions -> global (source, target) indices and B edge counts."""
+    n = positions.shape[1]
+    if positions.is_cuda:
+        # Direct differences avoid cancellation from the quadratic expansion
+        # in the default large-N cdist, and do not use reduced-precision GEMMs.
+        squared = torch.cdist(
+            positions, positions, compute_mode="donot_use_mm_for_euclid_dist"
+        ).square_()
+        squared.diagonal(dim1=1, dim2=2).fill_(float("inf"))
+        mask = squared <= cutoff * cutoff
+        if n - 1 <= max_neighbors or not bool((mask.sum(-1) > max_neighbors).any()):
+            member, dst, src = torch.nonzero(mask, as_tuple=True)
+            offset = member * n
+            return torch.stack((src + offset, dst + offset)), mask.sum(dim=(1, 2))
+        squared_np = squared.cpu().numpy()
+    else:
+        xyz = positions.cpu().numpy()
+        # Accumulate x², y², z² in the same FP32 order without allocating
+        # two B x N x N x 3 arrays of coordinate differences.
+        squared_np = np.subtract(xyz[:, :, None, 0], xyz[:, None, :, 0])
+        np.square(squared_np, out=squared_np)
+        axis_diff = np.empty_like(squared_np)
+        for axis in (1, 2):
+            np.subtract(xyz[:, :, None, axis], xyz[:, None, :, axis], out=axis_diff)
+            np.square(axis_diff, out=axis_diff)
+            squared_np += axis_diff
+        diagonal = np.arange(n)
+        squared_np[:, diagonal, diagonal] = np.inf
+        mask = squared_np <= cutoff * cutoff
+        if n - 1 <= max_neighbors or not (mask.sum(-1) > max_neighbors).any():
+            member, dst, src = np.nonzero(mask)
+            offset = member * n
+            edges = np.stack((src + offset, dst + offset))
+            return (torch.from_numpy(edges).to(positions.device),
+                    torch.from_numpy(mask.sum(axis=(1, 2))).to(positions.device))
+
+    # Preserve the pinned non-strict cap: the (max_neighbors + 1)th nearest
+    # distance plus 0.01 Angstrom includes ties. Sort only overflowing rows.
+    edges, counts = [], []
+    for member, matrix in enumerate(np.sqrt(squared_np)):
+        count = 0
+        for dst, row in enumerate(matrix):
+            src = np.flatnonzero(row <= cutoff)
+            if src.size > max_neighbors:
+                src = src[np.argsort(row[src])]
+                src = src[row[src] <= row[src[max_neighbors]] + 0.01]
+            if src.size:
+                edges.append(np.stack((src, np.full_like(src, dst))) + member * n)
+                count += len(src)
+        counts.append(count)
+    indices = torch.as_tensor(np.concatenate(edges, axis=1), dtype=torch.long, device=positions.device)
+    return indices, torch.tensor(counts, dtype=torch.long, device=positions.device)
+
+
+def _batch_edges(positions, counts, cutoff, max_neighbors):
+    # Match the pinned build_atomic_data threshold. Larger systems already
+    # have device-resident indices, so no CPU round trip is necessary.
+    if len(set(counts)) == 1 and counts[0] <= 2000:
+        return _dense_edges(positions.view(len(counts), counts[0], 3), cutoff, max_neighbors)
+
+    blocks = []
+    offset = 0
+    for member in positions.split(counts):
+        if len(member) > 2000:
+            edges = importlib.import_module("anysolv.data").radius_graph_cell_list(member, cutoff)
+        else:
+            edges, _ = _dense_edges(member.unsqueeze(0), cutoff, max_neighbors)
+        blocks.append(edges + offset)
+        offset += len(member)
+    counts = torch.tensor([block.shape[1] for block in blocks], dtype=torch.long, device=positions.device)
+    return torch.cat(blocks, dim=1), counts
+
+
+def _chunk_size(members, start, cap, budget):
+    """Estimate an edge workload; admit at least one molecule for the retry path."""
+    size = used = 0
+    for i in range(start, min(start + cap, len(members))):
+        n = len(members[i])
+        cost = max(n, n * min(n, 40))
+        if size and used + cost > budget:
+            break
+        size += 1
+        used += cost
+    return size
+
+
 class AnySolvCorrection:
     """Additive AnySolv correction in Hartree units (float64 outputs)."""
 
     supports_pbc = False
+    changes_process_precision = True
+    hessian_fd_step = _FD_HESSIAN_STEP
+    _checkpoint_blocks = ()
 
+    # The resident model and lazy merged weights outlive the caller's SP context.
+    @torch.inference_mode(False)
     def __init__(self, solvent: str, source_root, model_path=None, device="cpu",
                  hessian_chunk=None, tf32: bool = False, execution_mode: str = "general"):
         import warnings
@@ -270,32 +421,14 @@ class AnySolvCorrection:
             )
             exec_mode = "general"
 
-        key = (str(root), str(checkpoint), device)
+        key = (str(root), ANYSOLV_CHECKPOINT_SHA256, device)
         with _LOCK:
-            if str(root) not in _VALIDATED_SOURCES:
-                _validate_source(root)
-                _VALIDATED_SOURCES.add(str(root))
-            if str(checkpoint) not in _VALIDATED_CHECKPOINTS:
-                actual = _sha256(checkpoint)
-                if actual != ANYSOLV_CHECKPOINT_SHA256:
-                    raise ValueError(
-                        f"AnySolv checkpoint SHA256 {actual} does not match "
-                        f"{ANYSOLV_CHECKPOINT_SHA256}."
-                    )
-                _VALIDATED_CHECKPOINTS.add(str(checkpoint))
+            _validate_assets(root, checkpoint)
             package = _import_source(root)
             data_module = importlib.import_module("anysolv.data")
             solvent_module = importlib.import_module("anysolv.solvent")
             if exec_mode == "general":
-                if key not in _MODELS:
-                    model = package.load_model(
-                        checkpoint,
-                        device=device,
-                        dtype=torch.float32,
-                        inference_settings=package.InferenceSettings(),
-                    )
-                    _MODELS[key] = (model, data_module.build_atomic_data, solvent_module.get_solvent_vector)
-                self._model, self._build_data, get_vector = _MODELS[key]
+                self._model = _general_model(package, key, checkpoint, device)
             else:
                 # Composition/solvent-locked strict-FP32 accelerated MoE-merged instance (never shared across compositions)
                 inf_settings = package.InferenceSettings(
@@ -311,13 +444,11 @@ class AnySolvCorrection:
                     dtype=torch.float32,
                     inference_settings=inf_settings,
                 )
-                self._build_data = data_module.build_atomic_data
-                get_vector = solvent_module.get_solvent_vector
 
         self._general_cache_key = key
         self.execution_mode = exec_mode
         self.solvent = str(solvent).strip().lower()
-        self._solvent_vector = get_vector(
+        self._solvent_vector = solvent_module.get_solvent_vector(
             self.solvent, eps_transform=getattr(self._model, "eps_transform", None)
         )
         self.device = device
@@ -327,14 +458,20 @@ class AnySolvCorrection:
         self.tf32 = tf32
         self._rmsd = self._model.norm["energy"]["rmsd"]
         self._mean = self._model.norm["energy"]["mean"]
-        self._default_build_data = self._build_data
-        self._atomic_data_cls = getattr(
-            sys.modules.get("anysolv.data"), "AtomicData", dict
-        )
+        self._atomic_data_cls = data_module.AtomicData
+        self._merged_state = None
+        self.reset_job_state()
+
+    @_model_access()
+    def reset_job_state(self):
         self._batch_cap = 64
+        self._checkpoint_blocks = ()
+        # Analytic Hessians that ran out of memory and used central differences.
+        self.hessian_fallbacks = 0
 
     @property
     def provenance(self) -> dict:
+        _validate_assets(self.source_root, self.checkpoint)
         return {
             "correction": "anysolv-quaternion-fp32",
             "solvent": self.solvent,
@@ -348,8 +485,11 @@ class AnySolvCorrection:
                             else "float32 (TF32 off)"),
             "hessian_rows": (f"vmapped blocks of {self.hessian_chunk} rows"
                              if self.hessian_chunk and self.hessian_chunk > 1
+                             else "auto (graph-dependent)" if self.hessian_chunk is None and self.device.startswith("cuda")
                              else "one reverse pass per row"),
             "composition_dtype": "float64",
+            "activation_checkpoint_chunk": _CHECKPOINT_EDGE_CHUNK if self._checkpoint_blocks else None,
+            "hessian_fallbacks": self.hessian_fallbacks,
         }
 
     # ------------------------------------------------------------------ inputs
@@ -365,101 +505,58 @@ class AnySolvCorrection:
             raise ValueError("AnySolv charge/multiplicity outside the model embedding range.")
         return int(charge), int(mult)
 
-    def _data(self, atoms):
+    def _validated_inputs(self, atoms):
         if np.any(atoms.pbc):
             raise NotImplementedError("AnySolv is non-periodic; remove #pbc.")
-        numbers = np.asarray(atoms.get_atomic_numbers())
-        if numbers.size == 0 or numbers.min() < 1 or numbers.max() > 99:
+        numbers = np.asarray(atoms.get_atomic_numbers(), dtype=np.int64)
+        if not numbers.size or numbers.min() < 1 or numbers.max() > 99:
             raise ValueError("AnySolv atomic numbers must lie in 1..99.")
-        charge, mult = self._state(atoms)
-        return self._build_data(
-            (numbers, np.asarray(atoms.get_positions(), dtype=np.float32)),
-            charge=charge,
-            spin=mult,
-            solvent=self._solvent_vector,
-            dtype=torch.float32,
-            device=self.device,
-        )
+        positions = np.asarray(atoms.get_positions(), dtype=np.float32)
+        if not np.isfinite(positions).all():
+            raise ValueError("AnySolv coordinates must be finite in FP32.")
+        return numbers, positions, self._state(atoms)
+
+    def _check_fast_state(self, members):
+        """Check the entire request before the first, composition-locked MoE merge."""
+        if self.execution_mode == "general":
+            return
+        expected = self._merged_state
+        for atoms in members:
+            # The pinned model compares fractional composition, not atom order.
+            elements, _, electronic_state = self._validated_inputs(atoms)
+            numbers, counts = np.unique(elements, return_counts=True)
+            ratio = counts // np.gcd.reduce(counts)
+            state = (tuple(zip(numbers, ratio)), *electronic_state, self.solvent)
+            if expected is not None and expected != state:
+                raise ValueError(
+                    "Fast AnySolv requires a fixed composition, charge, spin and solvent; "
+                    "use execution_mode='general' for a mixed batch."
+                )
+            expected = state
+        return expected
 
     def _build_batch_data(self, atoms_list, cutoff: float = 6.0, max_neighbors: int = 300):
-        """Assemble one batched AtomicData without per-atom CUDA synchronizations."""
+        """Assemble one disjoint AtomicData graph, retaining member order."""
+        numbers, coordinates, states = zip(*(self._validated_inputs(a) for a in atoms_list))
+        charges, spins = zip(*states)
+        counts = [len(z) for z in numbers]
+        batch_size = len(counts)
         device = self.device
-        dtype = torch.float32
-        pos_list, z_list, batch_list, natoms_list, chg_list, spin_list = [], [], [], [], [], []
-        src_list, dst_list, nedges_list = [], [], []
-        offset = 0
-        cut2 = cutoff * cutoff
-        for idx, atoms in enumerate(atoms_list):
-            if np.any(atoms.pbc):
-                raise NotImplementedError("AnySolv is non-periodic; remove #pbc.")
-            numbers = np.asarray(atoms.get_atomic_numbers(), dtype=np.int64)
-            n = numbers.size
-            if n == 0 or numbers.min() < 1 or numbers.max() > 99:
-                raise ValueError("AnySolv atomic numbers must lie in 1..99.")
-            charge, mult = self._state(atoms)
-            pos_np = np.asarray(atoms.get_positions(), dtype=np.float32)
-            pos_list.append(pos_np)
-            z_list.append(numbers)
-            batch_list.append(np.full(n, idx, dtype=np.int64))
-            natoms_list.append(n)
-            chg_list.append(charge)
-            spin_list.append(mult)
-            if n >= 2:
-                if n > 2000:
-                    data_mod = sys.modules.get("anysolv.data")
-                    pos_t = torch.from_numpy(pos_np).to(device=device, dtype=dtype)
-                    ei = data_mod.radius_graph_cell_list(pos_t, cutoff).cpu().numpy()
-                    src_i, dst_i = ei[0], ei[1]
-                else:
-                    diff = pos_np[:, None, :] - pos_np[None, :, :]
-                    d2 = (diff * diff).sum(axis=-1)
-                    np.fill_diagonal(d2, np.inf)
-                    dst_i, src_i = np.nonzero(d2 <= cut2)
-                    if n - 1 > max_neighbors and src_i.size:
-                        counts = np.bincount(dst_i, minlength=n)
-                        if counts.max() > max_neighbors:
-                            d = np.sqrt(d2)
-                            keep_s, keep_d = [], []
-                            for a in range(n):
-                                nbr = np.flatnonzero(d[a] <= cutoff)
-                                if nbr.size > max_neighbors:
-                                    dd = d[a, nbr]
-                                    order = np.argsort(dd)
-                                    nbr, dd = nbr[order], dd[order]
-                                    nbr = nbr[dd <= dd[max_neighbors] + 0.01]
-                                if nbr.size:
-                                    keep_s.append(nbr)
-                                    keep_d.append(np.full(nbr.size, a, dtype=np.int64))
-                            src_i = np.concatenate(keep_s) if keep_s else np.empty(0, dtype=np.int64)
-                            dst_i = np.concatenate(keep_d) if keep_d else np.empty(0, dtype=np.int64)
-                if src_i.size:
-                    src_list.append(src_i + offset)
-                    dst_list.append(dst_i + offset)
-                nedges_list.append(int(src_i.size))
-            else:
-                nedges_list.append(0)
-            offset += n
-        B = len(atoms_list)
-        total_edges = sum(nedges_list)
-        if total_edges > 0:
-            edge_index = torch.from_numpy(
-                np.vstack([np.concatenate(src_list), np.concatenate(dst_list)])
-            ).to(device=device, dtype=torch.long)
-        else:
-            edge_index = torch.zeros(2, 0, dtype=torch.long, device=device)
+        pos = torch.as_tensor(np.concatenate(coordinates), dtype=torch.float32, device=device)
+        edges, nedges = _batch_edges(pos, counts, cutoff, max_neighbors)
         return self._atomic_data_cls(
-            pos=torch.from_numpy(np.concatenate(pos_list, axis=0)).to(device=device, dtype=dtype),
-            atomic_numbers=torch.from_numpy(np.concatenate(z_list, axis=0)).to(device=device, dtype=torch.long),
-            batch=torch.from_numpy(np.concatenate(batch_list, axis=0)).to(device=device, dtype=torch.long),
-            natoms=torch.tensor(natoms_list, dtype=torch.long, device=device),
-            charge=torch.tensor(chg_list, dtype=torch.long, device=device),
-            spin=torch.tensor(spin_list, dtype=torch.long, device=device),
-            dataset=["omol"] * B,
-            edge_index=edge_index,
-            cell=torch.zeros(B, 3, 3, dtype=dtype, device=device),
-            cell_offsets=torch.zeros(total_edges, 3, dtype=dtype, device=device),
-            nedges=torch.tensor(nedges_list, dtype=torch.long, device=device),
-            solvent=self._solvent_vector.to(dtype=dtype, device=device).expand(B, -1).contiguous(),
+            pos=pos,
+            atomic_numbers=torch.as_tensor(np.concatenate(numbers), dtype=torch.long, device=device),
+            batch=torch.as_tensor(np.repeat(np.arange(batch_size), counts), dtype=torch.long, device=device),
+            natoms=torch.tensor(counts, dtype=torch.long, device=device),
+            charge=torch.tensor(charges, dtype=torch.long, device=device),
+            spin=torch.tensor(spins, dtype=torch.long, device=device),
+            dataset=["omol"] * batch_size,
+            edge_index=edges,
+            cell=pos.new_zeros((batch_size, 3, 3)),
+            cell_offsets=pos.new_zeros((edges.shape[1], 3)),
+            nedges=nedges,
+            solvent=self._solvent_vector.to(pos).expand(batch_size, -1).contiguous(),
         )
 
     @staticmethod
@@ -467,11 +564,10 @@ class AnySolvCorrection:
         return value[key] if isinstance(value, dict) else value
 
     @contextmanager
-    def _energy_only_heads(self):
+    def _energy_only_heads(self, model):
         """Temporarily disable force/hessian regression on backbone and EFS head."""
         from dataclasses import replace
 
-        model = self._model
         heads = [model.backbone, model.output_heads["efs"]]
         saved = [head.regress_config for head in heads]
         no_forces = replace(saved[0], forces=False, hessian=False)
@@ -480,28 +576,91 @@ class AnySolvCorrection:
         try:
             yield
         finally:
-            for head, config in zip(heads, saved):
+            for head, config in zip((model.backbone, model.output_heads["efs"]), saved):
                 head.regress_config = config
 
+    # ------------------------------------------------------- memory recovery
+    def _release_memory(self) -> None:
+        if str(self.device).startswith("cuda"):
+            torch.cuda.empty_cache()
+
+    def _with_checkpointing_retry(self, run):
+        """Retry E/F once and remember the smaller activation budget for this job.
+
+        The general model is shared. Change only eSCN blocks with checkpointing
+        off, and restore them even if the retry fails. Hessians cannot benefit
+        because the double-backward graph retains recomputed activations.
+        """
+        import warnings
+
+        from .._batch import _oom
+
+        if not self._checkpoint_blocks:
+            try:
+                return run()
+            except Exception as error:
+                if not _oom(error) or self.execution_mode != "general":
+                    raise
+                self._checkpoint_blocks = tuple(
+                    block for block in self._model.modules()
+                    if getattr(block, "activation_checkpoint_chunk_size", 0) is None
+                )
+                if not self._checkpoint_blocks:
+                    raise
+            self._release_memory()
+            warnings.warn("AnySolv ran out of memory; retrying with activation checkpointing "
+                          "for this job (same results up to FP32 summation order).",
+                          RuntimeWarning, stacklevel=3)
+        try:
+            for block in self._checkpoint_blocks:
+                block.activation_checkpoint_chunk_size = _CHECKPOINT_EDGE_CHUNK
+            return run()
+        finally:
+            for block in self._checkpoint_blocks:
+                block.activation_checkpoint_chunk_size = None
+
     # ------------------------------------------------------------- evaluation
+    @_model_access()
     def evaluate(self, atoms, need_forces: bool = True):
         """(energy in Hartree, forces in Hartree/Angstrom or None), float64."""
-        use_fast = self._build_data is self._default_build_data
-        data = self._build_batch_data([atoms]) if use_fast else self._data(atoms)
-        if need_forces:
-            with _matmul_precision(self.tf32):
-                out = self._model(data)
-            raw_e = self._unwrap(out["energy"], "energy").reshape(-1)[0]
-            energy_ev = float((raw_e * self._rmsd + self._mean).detach().cpu().double())
-            raw_f = self._unwrap(out["forces"], "forces")
-            forces = (raw_f * self._rmsd).detach().cpu().numpy().astype(np.float64) / EV_PER_HARTREE
-            return energy_ev / EV_PER_HARTREE, forces
-        with self._energy_only_heads(), _matmul_precision(self.tf32), torch.inference_mode():
-            out = self._model(data)
-        raw_e = self._unwrap(out["energy"], "energy").reshape(-1)[0]
-        energy_ev = float((raw_e * self._rmsd + self._mean).detach().cpu().double())
-        return energy_ev / EV_PER_HARTREE, None
+        energies, forces = self._with_checkpointing_retry(
+            lambda: self._evaluate_chunk([atoms], need_forces)
+        )
+        return float(energies[0]), forces[0]
 
+    @torch.inference_mode(False)
+    def _evaluate_chunk(self, members, need_forces):
+        """Keep graph references inside one attempt, including on OOM."""
+        data = self._build_batch_data(members)
+        if self.execution_mode != "general":
+            self._merged_state = self._check_fast_state(members)
+        # Lazy MoE weights must be ordinary tensors for later force autograd.
+        heads = nullcontext() if need_forces else self._energy_only_heads(self._model)
+        compilation = nullcontext()
+        if self.execution_mode == "fast_gpu_fp32":
+            from torch._dynamo import config
+
+            # Pinned AnySolvModel._prepare sets 32 on the first compiled
+            # forward. Keep that policy local even if compilation fails.
+            compilation = config.patch("recompile_limit", 32)
+        with heads, _matmul_precision(self.tf32), torch.set_grad_enabled(need_forces), compilation:
+            out = self._model(data)
+        raw_e = self._unwrap(out["energy"], "energy").reshape(-1)
+        energies = (raw_e * self._rmsd + self._mean).detach().cpu().double().numpy() / EV_PER_HARTREE
+        if energies.shape != (len(members),) or not np.isfinite(energies).all():
+            raise ValueError("Expected one finite AnySolv energy per molecule.")
+        if not need_forces:
+            return energies, [None] * len(members)
+        raw_f = self._unwrap(out["forces"], "forces")
+        forces = (raw_f * self._rmsd).detach().cpu().numpy().astype(np.float64) / EV_PER_HARTREE
+        counts = [len(a) for a in members]
+        if forces.shape != (sum(counts), 3) or not np.isfinite(forces).all():
+            raise ValueError("Expected one finite AnySolv force vector per atom.")
+        if len(members) == 1:
+            return energies, [forces]
+        return energies, list(np.split(forces, np.cumsum(counts)[:-1]))
+
+    @_model_access()
     def evaluate_batch(self, atoms_list, need_forces: bool = True):
         """Batched AnySolv evaluation with memory-bounded chunking and OOM halving."""
         from .._batch import _oom
@@ -509,7 +668,8 @@ class AnySolvCorrection:
         members = list(atoms_list)
         if not members:
             return [], []
-        if len(members) == 1 or self._build_data is not self._default_build_data or self.execution_mode != "general":
+        if len(members) == 1 or self.execution_mode != "general":
+            self._check_fast_state(members)
             es, fs = [], []
             for atoms in members:
                 e, f = self.evaluate(atoms, need_forces=need_forces)
@@ -520,96 +680,154 @@ class AnySolvCorrection:
         # Cap batch by approximate atom-edge workload so large molecules (>=60 atoms)
         # do not spill VRAM on 8 GB GPUs, while small/medium molecules saturate GPU.
         edge_budget = 16000 if need_forces else 40000
-        energies, forces = [None] * len(members), [None] * len(members)
-        start = 0
+        energies, forces = [], []
         cap = min(self._batch_cap, len(members))
-        while start < len(members):
-            # Estimate batch size from atom counts (conservative upper bound on edges)
-            size, used = 0, 0
-            for idx in range(start, min(start + cap, len(members))):
-                n = len(members[idx])
-                cost = max(n, n * min(n, 40))
-                if size and used + cost > edge_budget:
-                    break
-                size += 1
-                used += cost
-            size = max(1, size)
-            chunk = members[start:start + size]
-            oom_hit = False
-            try:
-                data = self._build_batch_data(chunk)
-                if need_forces:
-                    with _matmul_precision(self.tf32):
-                        out = self._model(data)
-                    raw_e = self._unwrap(out["energy"], "energy").reshape(-1)
-                    e_arr = (raw_e * self._rmsd + self._mean).detach().cpu().double().numpy() / EV_PER_HARTREE
-                    raw_f = self._unwrap(out["forces"], "forces")
-                    f_all = (raw_f * self._rmsd).detach().cpu().numpy().astype(np.float64) / EV_PER_HARTREE
-                    offsets = np.cumsum([0] + [len(a) for a in chunk])
-                    chunk_f = [f_all[offsets[i]:offsets[i + 1]].copy() for i in range(len(chunk))]
-                else:
-                    with self._energy_only_heads(), _matmul_precision(self.tf32), torch.inference_mode():
-                        out = self._model(data)
-                    raw_e = self._unwrap(out["energy"], "energy").reshape(-1)
-                    e_arr = (raw_e * self._rmsd + self._mean).detach().cpu().double().numpy() / EV_PER_HARTREE
-                    chunk_f = [None] * len(chunk)
-            except Exception as error:
-                if not _oom(error) or size == 1:
-                    raise
-                oom_hit = True
-            if oom_hit:
-                if str(self.device).startswith("cuda"):
-                    torch.cuda.empty_cache()
-                cap = max(1, size // 2)
-                self._batch_cap = min(self._batch_cap, cap)
+        while len(energies) < len(members):
+            start = len(energies)
+            size = _chunk_size(members, start, cap, edge_budget)
+            if size == 1:
+                # One member: the single-structure path (with its out-of-memory recovery).
+                energy, force = self.evaluate(members[start], need_forces=need_forces)
+                energies.append(energy)
+                forces.append(force)
                 continue
-            for slot, val_e in enumerate(e_arr):
-                energies[start + slot] = float(val_e)
-                forces[start + slot] = chunk_f[slot]
-            start += size
+            chunk = members[start:start + size]
+            try:
+                e_arr, chunk_f = self._evaluate_chunk(chunk, need_forces)
+            except Exception as error:
+                if not _oom(error):
+                    raise
+            else:
+                energies.extend(e_arr.tolist())
+                forces.extend(chunk_f)
+                continue
+            self._release_memory()
+            cap = size // 2
+            self._batch_cap = min(self._batch_cap, cap)
         return energies, forces
 
     def _general_model_for_hessian(self):
         """Return the unmerged FP32 model for exact double-autograd analytic Hessians."""
         if self.execution_mode == "general":
             return self._model
-        key = self._general_cache_key
         with _LOCK:
-            if key not in _MODELS:
-                package = _import_source(self.source_root)
-                data_module = importlib.import_module("anysolv.data")
-                solvent_module = importlib.import_module("anysolv.solvent")
-                model = package.load_model(
-                    self.checkpoint,
-                    device=self.device,
-                    dtype=torch.float32,
-                    inference_settings=package.InferenceSettings(),
-                )
-                _MODELS[key] = (model, data_module.build_atomic_data, solvent_module.get_solvent_vector)
-            return _MODELS[key][0]
+            if self._general_cache_key not in _MODELS:
+                _validate_assets(self.source_root, self.checkpoint)
+            return _general_model(_import_source(self.source_root), self._general_cache_key,
+                                  self.checkpoint, self.device)
 
+    @_model_access()
     def evaluate_hessian(self, atoms) -> np.ndarray:
-        """Analytic correction Hessian (Hartree/Angstrom^2) by double autograd."""
-        use_fast = self._build_data is self._default_build_data
-        saved_model = self._model
-        self._model = self._general_model_for_hessian()
+        """Correction Hessian (Hartree/Angstrom^2), analytic by double autograd.
+
+        Out of memory: central differences of the analytic correction forces
+        (step ``_FD_HESSIAN_STEP``), counted in ``hessian_fallbacks`` so the
+        frequency output names the method.  Activation checkpointing is not
+        tried: it does not lower second-derivative memory (the double-backward
+        graph retains the recomputed activations).
+        """
+        from .._batch import _oom
+
+        self._check_fast_state([atoms])
         try:
-            with self._energy_only_heads(), _matmul_precision(self.tf32), torch.enable_grad():
-                # Graph built under the same precision settings as evaluate().
-                data = self._build_batch_data([atoms]) if use_fast else self._data(atoms)
-                data["pos"].requires_grad_(True)
-                out = self._model(data)
-                energy = self._unwrap(out["energy"], "energy").reshape(-1)[0] * self._rmsd + self._mean
-                (gradient,) = torch.autograd.grad(energy, data["pos"], create_graph=True)
-                chunk = self.hessian_chunk
-                if chunk is None and data["pos"].is_cuda:
-                    # Auto-vmap small/medium graphs where CUDA launch overhead dominates;
-                    # large graphs (>1600 units, e.g. 74-atom glycosides) keep row-by-row.
-                    units = int(data["pos"].shape[0]) + int(data["edge_index"].shape[1])
-                    if units <= 1600:
-                        chunk = min(36, gradient.numel())
-                rows = hessian_rows(gradient.reshape(-1), data["pos"], chunk)
-                hessian_ev = rows.detach().cpu().numpy().astype(np.float64)
-            return 0.5 * (hessian_ev + hessian_ev.T) / EV_PER_HARTREE
-        finally:
-            self._model = saved_model
+            return self._analytic_hessian(atoms)
+        except Exception as error:
+            if not _oom(error):
+                raise
+        self._release_memory()
+        import warnings
+
+        warnings.warn("AnySolv analytic Hessian ran out of memory; using central differences "
+                      f"of AnySolv forces (step {self.hessian_fd_step} Angstrom) for this structure.",
+                      RuntimeWarning, stacklevel=2)
+        hessian = self._central_difference_hessian(atoms)
+        self.hessian_fallbacks += 1
+        return hessian
+
+    def _central_difference_hessian(self, atoms) -> np.ndarray:
+        """Symmetrized central differences of the correction forces (Hartree/Angstrom^2)."""
+        step = self.hessian_fd_step
+        origin = atoms.get_positions()
+        displaced = []
+        for coordinate in range(origin.size):
+            for sign in (1.0, -1.0):
+                member = atoms.copy()
+                positions = origin.copy()
+                positions.reshape(-1)[coordinate] += sign * step
+                member.set_positions(positions, apply_constraint=False)
+                displaced.append(member)
+        _, forces = self.evaluate_batch(displaced, need_forces=True)
+        hessian = np.empty((origin.size, origin.size), dtype=np.float64)
+        for coordinate in range(origin.size):
+            plus, minus = forces[2 * coordinate], forces[2 * coordinate + 1]
+            hessian[:, coordinate] = -(plus - minus).reshape(-1) / (2.0 * step)
+        return 0.5 * (hessian + hessian.T)
+
+    def _analytic_hessian(self, atoms) -> np.ndarray:
+        return self._hessian_chunk([atoms])[0]
+
+    @torch.inference_mode(False)
+    def _hessian_chunk(self, members):
+        """One disjoint graph per attempt. Release it before any smaller retry."""
+        model = self._general_model_for_hessian()
+        with self._energy_only_heads(model), _matmul_precision(self.tf32), torch.enable_grad():
+            data = self._build_batch_data(members)
+            pos = data["pos"].requires_grad_(True)
+            out = model(data)
+            energies = self._unwrap(out["energy"], "energy").reshape(-1)
+            if energies.numel() != len(members):
+                raise ValueError("Expected one AnySolv energy per molecule.")
+            energy = (energies * self._rmsd + self._mean).sum()
+            gradient, = torch.autograd.grad(energy, pos, create_graph=True)
+            counts = [len(atoms) for atoms in members]
+            # Cross-member blocks vanish. Summing equally indexed gradient
+            # entries gives one Hessian row for each molecule per reverse pass.
+            # The acoustic sum rule supplies the last atom's three rows.
+            local = [g[:-1].flatten() if n > 1 else g.flatten()
+                     for g, n in zip(gradient.split(counts), counts)]
+            packed = (local[0] if len(local) == 1 else
+                      torch.nn.utils.rnn.pad_sequence(local).sum(dim=1))
+            chunk = self.hessian_chunk
+            if chunk is None and pos.is_cuda:
+                units = int(pos.shape[0]) + int(data["edge_index"].shape[1])
+                if units <= 1600:
+                    width = 36 if len(members) == 1 else (12 if units <= 800 else 6)
+                    chunk = min(width, packed.numel())
+            rows = hessian_rows(packed, pos, chunk).detach().cpu().double().numpy()
+
+        result = []
+        offset = 0
+        for n, g in zip(counts, local):
+            block = rows[:g.numel(), offset:offset + 3 * n]
+            offset += 3 * n
+            if n > 1:
+                last = -block.reshape(n - 1, 3, 3 * n).sum(axis=0)
+                block = np.vstack((block, last))
+            result.append(0.5 * (block + block.T) / EV_PER_HARTREE)
+        return result
+
+    @_model_access()
+    def evaluate_hessian_batch(self, atoms_list) -> list[np.ndarray]:
+        """Exact block-diagonal batched analytic correction Hessians (Hartree/Angstrom^2)."""
+        from .._batch import _oom
+
+        members = list(atoms_list)
+        self._check_fast_state(members)
+        hessians = []
+        cap = 16
+        while len(hessians) < len(members):
+            start = len(hessians)
+            size = _chunk_size(members, start, cap, 1600)
+            if size == 1:
+                hessians.append(self.evaluate_hessian(members[start]))
+                continue
+            try:
+                hessians.extend(self._hessian_chunk(members[start:start + size]))
+            except Exception as error:
+                if not _oom(error):
+                    raise
+            else:
+                continue
+            self._release_memory()
+            cap = size // 2
+        return hessians

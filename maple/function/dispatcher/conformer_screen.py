@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+from difflib import get_close_matches
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -17,7 +19,7 @@ from maple.function.utility import Molecules
 from ._shared import KCAL_PER_EH, kabsch_align, write_xyz
 from .frequency.frequency import Frequency, HARTREE_TO_KJ_PER_MOL, R_GAS
 from .jobABC import JobABC
-from .optimization.algorithm.TRIC import TRIC
+from .optimization.algorithm.TRIC import BatchTRIC, TRIC
 from .optimization.algorithm.blbfgs import BatchLBFGS
 
 
@@ -58,6 +60,41 @@ def _proper_rmsd(a: Atoms, b: Atoms, heavy_only: bool = True) -> float:
     return float(rmsd)
 
 
+def _validate_screen_params(p: ConformerScreenParams) -> None:
+    """Validate physical domains and integer bounds for ConformerScreenParams."""
+    def _is_num(val) -> bool:
+        return not isinstance(val, bool) and isinstance(val, (int, float, np.number)) and math.isfinite(float(val))
+
+    def _is_int(val) -> bool:
+        return not isinstance(val, bool) and isinstance(val, (int, np.integer))
+
+    opt_method = str(p.opt_method or "lbfgs").strip().lower()
+    if opt_method not in ("lbfgs", "tric", "dlc"):
+        raise ValueError(f"Unsupported screen opt_method={opt_method!r}; expected 'lbfgs', 'tric', or 'dlc'.")
+    if not _is_num(p.temperature) or float(p.temperature) <= 0.0:
+        raise ValueError(f"Screen temperature must be finite and > 0 K; got {p.temperature!r}.")
+    for name in ("energy_window_kcal", "rmsd_tol", "energy_tol_kcal"):
+        val = getattr(p, name)
+        if not _is_num(val) or float(val) < 0.0:
+            raise ValueError(f"Screen {name} must be finite and >= 0; got {val!r}.")
+    if p.freq_window_kcal is not None and (not _is_num(p.freq_window_kcal) or float(p.freq_window_kcal) < 0.0):
+        raise ValueError(f"Screen freq_window_kcal must be finite and >= 0; got {p.freq_window_kcal!r}.")
+    if not _is_int(p.min_keep) or int(p.min_keep) < 1:
+        raise ValueError(f"Screen min_keep must be an integer >= 1; got {p.min_keep!r}.")
+    if not _is_int(p.stage1_max_iter) or int(p.stage1_max_iter) < 0:
+        raise ValueError(f"Screen stage1_max_iter must be an integer >= 0; got {p.stage1_max_iter!r}.")
+    if not _is_int(p.stage3_max_iter) or int(p.stage3_max_iter) < 1:
+        raise ValueError(f"Screen stage3_max_iter must be an integer >= 1; got {p.stage3_max_iter!r}.")
+    if not _is_int(p.ilowfreq) or int(p.ilowfreq) not in (0, 1, 2, 3):
+        raise ValueError(f"Screen ilowfreq must be one of 0, 1, 2, 3; got {p.ilowfreq!r}.")
+    if p.batch_size is not None and (not _is_int(p.batch_size) or int(p.batch_size) < 1):
+        raise ValueError(f"Screen batch_size must be a positive integer; got {p.batch_size!r}.")
+    for name in ("stage1_f_max_th", "stage1_f_rms_th", "stage3_f_max_th", "stage3_f_rms_th", "stage3_dp_max_th", "stage3_dp_rms_th"):
+        val = getattr(p, name)
+        if val is not None and (not _is_num(val) or float(val) <= 0.0):
+            raise ValueError(f"Screen {name} must be finite and > 0; got {val!r}.")
+
+
 def deduplicate_conformers(
     atoms_list: Sequence[Atoms],
     energies_ha: Sequence[float],
@@ -68,14 +105,29 @@ def deduplicate_conformers(
 ) -> Tuple[List[int], Dict[int, int]]:
     """Return unique conformer indices (sorted by energy) and duplicate->canonical mapping."""
     energies = np.asarray(energies_ha, dtype=np.float64)
-    order = np.argsort(energies).tolist()
+    if len(atoms_list) != energies.size:
+        raise ValueError(f"atoms_list length ({len(atoms_list)}) != energies_ha length ({energies.size}).")
+    if not math.isfinite(float(rmsd_tol)) or float(rmsd_tol) < 0.0:
+        raise ValueError(f"rmsd_tol must be finite and >= 0; got {rmsd_tol!r}.")
+    if not math.isfinite(float(energy_tol_kcal)) or float(energy_tol_kcal) < 0.0:
+        raise ValueError(f"energy_tol_kcal must be finite and >= 0; got {energy_tol_kcal!r}.")
+    finite_idx = [i for i in range(energies.size) if math.isfinite(float(energies[i]))]
+    nonfinite_idx = [i for i in range(energies.size) if not math.isfinite(float(energies[i]))]
+    finite_idx.sort(key=lambda i: float(energies[i]))
+    order = finite_idx + nonfinite_idx
     kept: List[int] = []
     dup_map: Dict[int, int] = {}
     for idx in order:
         e_i, at_i = float(energies[idx]), atoms_list[idx]
+        if not math.isfinite(e_i):
+            kept.append(idx)
+            continue
         matched = None
         for k in kept:
-            if abs(e_i - float(energies[k])) * KCAL_PER_EH > energy_tol_kcal:
+            e_k = float(energies[k])
+            if not math.isfinite(e_k):
+                continue
+            if abs(e_i - e_k) * KCAL_PER_EH > energy_tol_kcal:
                 continue
             if _proper_rmsd(at_i, atoms_list[k], heavy_only=heavy_only) <= rmsd_tol:
                 matched = k
@@ -102,7 +154,13 @@ def _resolve_stage3_thresholds(atoms_list: Sequence[Atoms], p: ConformerScreenPa
 
 
 def _boltzmann_weights(energies_ha: Sequence[float], temperature: float) -> np.ndarray:
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float, np.number)) or not math.isfinite(float(temperature)) or float(temperature) <= 0.0:
+        raise ValueError(f"Boltzmann temperature must be finite and > 0 K; got {temperature!r}.")
     e = np.asarray(energies_ha, dtype=np.float64)
+    if e.size == 0:
+        return np.empty(0, dtype=np.float64)
+    if not np.all(np.isfinite(e)):
+        raise ValueError("Boltzmann weights require finite energies (got NaN or Inf).")
     rt_kcal = R_GAS * float(temperature) / 4184.0
     de = (e - np.min(e)) * KCAL_PER_EH
     w = np.exp(-de / rt_kcal)
@@ -199,6 +257,7 @@ def screen_conformers(
     screening (`fast_calc` + `accurate_calc`).
     """
     p = params if params is not None else ConformerScreenParams()
+    _validate_screen_params(p)
     if not atoms_list:
         raise ValueError("atoms_list must be non-empty")
 
@@ -210,8 +269,6 @@ def screen_conformers(
     stage1_calc = fast_calc if fast_calc is not None else target_calc
 
     opt_method = str(p.opt_method or "lbfgs").strip().lower()
-    if opt_method not in ("lbfgs", "tric", "dlc"):
-        raise ValueError(f"Unsupported screen opt_method={opt_method!r}; expected 'lbfgs', 'tric', or 'dlc'.")
 
     base, ext = os.path.splitext(output)
     ext = ext or ".out"
@@ -245,10 +302,13 @@ def screen_conformers(
     unique_s1, dup_s1 = deduplicate_conformers(
         s1_atoms, s1_energies, rmsd_tol=p.rmsd_tol, energy_tol_kcal=p.energy_tol_kcal, heavy_only=p.heavy_only
     )
-    e_min_s1 = float(s1_energies[unique_s1[0]])
-    survivors = [i for i in unique_s1 if (float(s1_energies[i]) - e_min_s1) * KCAL_PER_EH <= p.energy_window_kcal]
+    finite_unique_s1 = [i for i in unique_s1 if math.isfinite(float(s1_energies[i]))]
+    if not finite_unique_s1:
+        raise ValueError("All conformers produced non-finite energies in Stage 1.")
+    e_min_s1 = float(s1_energies[finite_unique_s1[0]])
+    survivors = [i for i in finite_unique_s1 if (float(s1_energies[i]) - e_min_s1) * KCAL_PER_EH <= p.energy_window_kcal]
     if len(survivors) < p.min_keep:
-        survivors = unique_s1[:max(1, min(p.min_keep, len(unique_s1)))]
+        survivors = finite_unique_s1[:max(1, min(p.min_keep, len(finite_unique_s1)))]
     timings["stage2_ms"] = (time.perf_counter() - t0) * 1000.0
 
     # Stage 3: Full-precision tight refinement on unique survivors (BatchLBFGS or TRIC)
@@ -271,27 +331,51 @@ def screen_conformers(
         s3_energies = np.asarray(opt3.results["energy"], dtype=np.float64)
         s3_conv = [bool(c) for c in opt3.results["converged"]]
     else:
-        s3_energies = np.empty(len(s3_atoms), dtype=np.float64)
-        s3_conv = []
         calcs_pool = list(accurate_calcs) if accurate_calcs else [target_calc]
-        for idx, at in enumerate(s3_atoms):
-            at.calc = calcs_pool[idx % len(calcs_pool)]
-            job_t = TRIC(
-                at,
-                output=f"{base}_stage3_{idx + 1:04d}{ext}",
-                paras={"max_iter": p.stage3_max_iter, "verbose": p.verbose, "log_final_paths": False},
+        tric_paras = {
+            "coord_type": opt_method,
+            "max_iter": p.stage3_max_iter,
+            "verbose": p.verbose,
+            "log_final_paths": False,
+        }
+        if len(s3_atoms) > 1:
+            outputs_s3 = [f"{base}_stage3_{idx + 1:04d}{ext}" for idx in range(len(s3_atoms))]
+            for idx, at in enumerate(s3_atoms):
+                at.calc = calcs_pool[idx % len(calcs_pool)]
+            bjob = BatchTRIC(
+                s3_atoms,
+                outputs_s3,
+                paras=tric_paras,
+                batch_size=p.batch_size,
+                calcs=calcs_pool if len(calcs_pool) > 1 else None,
             )
-            job_t.run()
-            s3_energies[idx] = float(job_t.results["energy"])
-            s3_conv.append(bool(job_t.results["converged"]))
+            bjob.run()
+            s3_energies = np.asarray(bjob.results["energy"], dtype=np.float64)
+            s3_conv = [bool(c) for c in bjob.results["converged"]]
+        else:
+            s3_energies = np.empty(len(s3_atoms), dtype=np.float64)
+            s3_conv = []
+            for idx, at in enumerate(s3_atoms):
+                at.calc = calcs_pool[idx % len(calcs_pool)]
+                job_t = TRIC(
+                    at,
+                    output=f"{base}_stage3_{idx + 1:04d}{ext}",
+                    paras=dict(tric_paras),
+                )
+                job_t.run()
+                s3_energies[idx] = float(job_t.results["energy"])
+                s3_conv.append(bool(job_t.results["converged"]))
 
     unique_s3, dup_s3 = deduplicate_conformers(
         s3_atoms, s3_energies, rmsd_tol=p.rmsd_tol, energy_tol_kcal=p.energy_tol_kcal, heavy_only=p.heavy_only
     )
-    final_atoms = [s3_atoms[i] for i in unique_s3]
-    final_orig_indices = [survivors[i] for i in unique_s3]
-    final_energies = [float(s3_energies[i]) for i in unique_s3]
-    final_conv = [s3_conv[i] for i in unique_s3]
+    finite_unique_s3 = [i for i in unique_s3 if math.isfinite(float(s3_energies[i]))]
+    if not finite_unique_s3:
+        raise ValueError("All conformers produced non-finite energies in Stage 3.")
+    final_atoms = [s3_atoms[i] for i in finite_unique_s3]
+    final_orig_indices = [survivors[i] for i in finite_unique_s3]
+    final_energies = [float(s3_energies[i]) for i in finite_unique_s3]
+    final_conv = [s3_conv[i] for i in finite_unique_s3]
     timings["stage3_opt_ms"] = (time.perf_counter() - t0) * 1000.0
 
     # Stage 4 (Optional): Exact analytic Frequency + qRRHO Gibbs Boltzmann weights
@@ -378,10 +462,14 @@ class ConformerScreen(JobABC):
         self.raw_params = dict(params or {})
         self.params = self._build_params(self.raw_params)
 
-    @staticmethod
-    def _build_params(raw: dict) -> ConformerScreenParams:
-        # Map concise CLI aliases onto ConformerScreenParams fields
-        mapped = dict(raw)
+    _PASSTHROUGH_KEYS = frozenset({
+        "model", "model_options", "device", "gpuid", "d4", "pbc", "solv", "level", "task",
+        "f_max_th", "f_rms_th", "dp_max_th", "dp_rms_th",
+    })
+
+    @classmethod
+    def _build_params(cls, raw: dict) -> ConformerScreenParams:
+        # Map concise CLI aliases onto ConformerScreenParams fields and fail closed on unknown keys
         alias_map = {
             "window": "energy_window_kcal",
             "rmsd": "rmsd_tol",
@@ -393,12 +481,27 @@ class ConformerScreen(JobABC):
             "max_iter": "stage3_max_iter",
             "coarse_max_iter": "stage1_max_iter",
         }
-        for short, canonical in alias_map.items():
-            if short in mapped and canonical not in mapped:
-                mapped[canonical] = mapped[short]
         valid_fields = set(ConformerScreenParams.__dataclass_fields__)
-        filtered = {k: v for k, v in mapped.items() if k in valid_fields}
-        return ConformerScreenParams(**filtered)
+        allowed_keys = valid_fields | set(alias_map)
+        unknown = sorted(k for k in raw if k not in allowed_keys and k not in cls._PASSTHROUGH_KEYS)
+        if unknown:
+            key = unknown[0]
+            msg = f"Unknown screen parameter: '{key}'."
+            match = get_close_matches(key, sorted(allowed_keys), n=1, cutoff=0.72)
+            if match:
+                msg += f" Did you mean '{match[0]}'?"
+            raise ValueError(msg)
+        mapped: dict = {}
+        for k, v in raw.items():
+            if k in cls._PASSTHROUGH_KEYS:
+                continue
+            canonical = alias_map.get(k, k)
+            if canonical in mapped and k in alias_map:
+                continue
+            mapped[canonical] = v
+        params = ConformerScreenParams(**mapped)
+        _validate_screen_params(params)
+        return params
 
     def run(self) -> Dict[str, object]:
         with timer("Conformer Screening"):

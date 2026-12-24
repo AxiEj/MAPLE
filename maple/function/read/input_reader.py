@@ -11,6 +11,7 @@ import torch
 from .command_control import CommandControl
 from .filereader import PDBReader, PostReader, XYZReader, XYZTrajReader
 from .header.header import print_banner
+from maple.function.device import canonical_device_name, checked_cuda_name
 from maple.function.dispatcher.md.logger import _backup_file
 from maple.function.timer import timer
 from maple.function.utility import Molecules
@@ -187,11 +188,10 @@ class InputReader:
                 self.model = mv.lower() if mv else None
             self.model_options = self.model_params = mo
 
-            dev_str = params.get("device", "cpu").lower()
-            if dev_str.startswith(("gpu", "cuda")):
-                idx = "".join(c for c in dev_str if c.isdigit()) or "0"
+            dev_str = canonical_device_name(params.get("device", "cpu"), gpuid=params.get("gpuid"))
+            if dev_str.startswith("cuda:"):
                 if torch.cuda.is_available():
-                    self.device = torch.device(f"cuda:{idx}")
+                    self.device = torch.device(checked_cuda_name(dev_str))
                 else:
                     self.log_info(["\nWARNING: CUDA is not available. Falling back to CPU.\n"])
                     self.device = torch.device("cpu")

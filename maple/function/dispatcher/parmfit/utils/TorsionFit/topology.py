@@ -76,19 +76,6 @@ def representative_dihedral_for_torsion_bond(
     return dihedrals[0]
 
 
-def torsion_bond_group_atoms(
-    paramset: RefinementParameterSet,
-    torsion_bond: tuple[int, int],
-    topology_cache=None,
-) -> tuple[int, ...]:
-    atoms = {
-        atom
-        for dihedral in torsion_bond_dihedrals(paramset, torsion_bond, topology_cache=topology_cache)
-        for atom in dihedral.atoms
-    }
-    return tuple(sorted(atoms))
-
-
 def is_ring_bond(paramset: RefinementParameterSet, torsion_bond: tuple[int, int]) -> bool:
     start, end = normalize_torsion_bond(torsion_bond)
     adjacency = paramset.mol2.adjacency

@@ -40,7 +40,8 @@ class TransitionState(JobABC):
                 )
                 result = prfo.run()
                 self.results = prfo.results
-                return result
+                from ..pure_nonmd_status import is_route2_workflow_status_enabled
+                return result if is_route2_workflow_status_enabled(self.atoms) else None
                 
             elif self.method == 'neb':
                 # NEB now accepts Molecules object
@@ -106,7 +107,8 @@ class TransitionState(JobABC):
                 )
                 result = dimer.run()
                 self.results = dimer.results
-                return result
+                from ..pure_nonmd_status import is_route2_workflow_status_enabled
+                return result if is_route2_workflow_status_enabled(atoms_input) else None
                 
             elif self.method == 'autoneb':
                 # AutoNEB: automated multi-step reaction pathway exploration

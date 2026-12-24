@@ -1,7 +1,53 @@
 import re
 import os
+from dataclasses import dataclass
 from difflib import get_close_matches
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
+
+from ..route2_smd_profiles import (
+    PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_WORKFLOW_PROFILE,
+    PURE_TORCH_FP32_V4_WORKFLOW_POLICY,
+    normalize_frequency_method_request,
+    pure_macepolar_expected_device,
+    resolve_route2_smd_profile,
+    route2_smd_profile_spec,
+    route2_workflow_capability_for_params,
+    route2_smd_profiles_for_provider,
+    validate_route2_smd_profile,
+    validate_route2_smd_response_mode,
+)
+from ..route2_model_contracts import (
+    route2_model_family_label,
+    validate_route2_input_model_family,
+)
+from ..route2_solvents import normalize_route2_solvent_name
+
+
+@dataclass(frozen=True, slots=True)
+class CommandControlParseContext:
+    """Authoritative buffered parser diagnostics and normalized task intent."""
+
+    transcript: tuple[str, ...]
+    collection_intent: bool | None
+    task: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CommandControlParseTransaction:
+    control: "CommandControl"
+    context: CommandControlParseContext
+
+
+def command_control_parse_context(
+    error: BaseException,
+) -> CommandControlParseContext | None:
+    context = getattr(error, "_maple_command_control_parse_context", None)
+    return context if isinstance(context, CommandControlParseContext) else None
+
+
+def is_resolved_collection_parse_failure(error: BaseException) -> bool:
+    context = command_control_parse_context(error)
+    return context is not None and context.collection_intent is True
 
 
 class CommandControl:
@@ -123,7 +169,7 @@ class CommandControl:
         "opt": {"lbfgs", "rfo", "sd", "cg", "sdcg", ""},
         "scan": {"lbfgs", "rfo", "sd", "cg", "sdcg"},
         "ts": {"prfo", "string", "neb", "dimer", "autoneb", "dmf"},
-        "freq": {"mw", "nonmw", "both"},
+        "freq": {"mw", "nonmw", "both", "cartesian-curvature"},
         "sp": set(),
         "irc": {"gs", "hpc", "eulerpc", "lqa"},
         "md": {"nve", "nvt", "npt"},
@@ -137,6 +183,7 @@ class CommandControl:
         "d4",
         "pbc",
         "solv",
+        "charge",
         "level",
     }
     LBFGS_PARAMS = {
@@ -203,12 +250,24 @@ class CommandControl:
         "seed",
         "randomize",
         "experimental",
+        "provider",
+        "profile",
+        "response",
+        "standard_state",
+        "cavity_policy",
         "write_shell",
         "shell_cutoff",
         "solvent_pdb",
         # Compatibility aliases / explicit rejections.
         "clash_cutoff",
         "write_cell",
+    }
+    CHARGE_PARAMS = {
+        "source",
+        "method",
+        "mode",
+        "label",
+        "geometry",
     }
     SOLV_REMOVED_PARAMS = {
         "fix_dis": (
@@ -238,10 +297,38 @@ class CommandControl:
         settings_lines: List[str],
         output_path: Optional[str] = None,
     ) -> "CommandControl":
-        params: Dict[str, Any] = {}
-        task: Optional[str] = None
-        seen_keys = set()
+        return cls.parse_transaction(settings_lines, output_path).control
+
+    @classmethod
+    def parse_transaction(
+        cls, settings_lines: List[str], output_path: Optional[str] = None
+    ) -> CommandControlParseTransaction:
+        # The same parser owns the partial settings on failure and the final
+        # settings on success. Never infer output ownership by scanning raw input.
+        control = cls({}, "sp", output_path)
         log_lines = ["Parsing # commands...\n"]
+
+        def context() -> CommandControlParseContext:
+            mode = str(control.params.get("mode", "single")).strip().lower()
+            return CommandControlParseContext(
+                transcript=tuple(log_lines),
+                collection_intent=control.task == "sp" and mode == "collection",
+                task=control.task,
+            )
+
+        try:
+            control._parse_settings(settings_lines, log_lines)
+        except Exception as error:
+            log_lines.append(f"ERROR: {error}\n")
+            setattr(error, "_maple_command_control_parse_context", context())
+            raise
+        return CommandControlParseTransaction(control=control, context=context())
+
+    def _parse_settings(self, settings_lines: List[str], log_lines: List[str]) -> None:
+        params = self.params
+        output_path = self.output_path
+        explicit_task = False
+        seen_keys = set()
 
         for raw in settings_lines:
             line = raw.strip()
@@ -259,57 +346,60 @@ class CommandControl:
             assign_val = match.group(2)
             paren_val = match.group(3)
 
-            if key in cls.SUPPORTED_TASKS:
-                if task and task != key:
-                    cls._log_error(output_path, f"Multiple tasks defined: '{task}' and '{key}'.")
-                    raise ValueError(f"Multiple tasks defined: '{task}' and '{key}'.")
+            if key in self.SUPPORTED_TASKS:
+                if explicit_task and self.task != key:
+                    message = f"Multiple tasks defined: '{self.task}' and '{key}'."
+                    self._log_error(output_path, message)
+                    raise ValueError(message)
 
-                task = key
-                params.update(cls.DEFAULTS.get(key, {}))
-                log_lines.append(f"Task set to '{task}'\n")
+                self.task = key
+                explicit_task = True
+                for default_key, default_value in self.DEFAULTS.get(key, {}).items():
+                    params.setdefault(default_key, default_value)
+                log_lines.append(f"Task set to '{key}'\n")
 
                 inline_md_keys = set()
                 if paren_val:
-                    cls._parse_nested(params, paren_val)
-                    if task == "md":
+                    self._parse_nested(params, paren_val)
+                    if key == "md":
                         inline_md_keys = {
                             kv.split("=", 1)[0].strip().lower()
                             for kv in paren_val.split(",")
                             if "=" in kv
                         }
 
-                if task == "md" and params.get("mdp"):
-                    cls._load_mdp(params, inline_md_keys, output_path)
+                if key == "md" and params.get("mdp"):
+                    self._load_mdp(params, inline_md_keys, output_path)
 
                 continue
 
             if key in seen_keys:
-                cls._log_error(output_path, f"Duplicate parameter: '{key}'.")
+                self._log_error(output_path, f"Duplicate parameter: '{key}'.")
                 raise ValueError(f"Duplicate parameter: '{key}'.")
             seen_keys.add(key)
 
             if paren_val is not None and assign_val is not None:
                 sub = {}
-                cls._parse_nested(sub, paren_val)
-                params[key] = cls._auto_cast(assign_val.strip(), key)
+                self._parse_nested(sub, paren_val)
+                params[key] = self._auto_cast(assign_val.strip(), key)
                 params[f"{key}_options"] = sub
                 log_lines.append(f"Global parameter: {key} = {params[key]} with options {sub}\n")
                 continue
 
             if paren_val:
                 if key == "pbc":
-                    params["pbc"] = cls._parse_pbc(paren_val, output_path)
+                    params["pbc"] = self._parse_pbc(paren_val, output_path)
                     log_lines.append(f"Global parameter: pbc = {params['pbc']}\n")
                     continue
 
                 sub = {}
-                cls._parse_nested(sub, paren_val)
+                self._parse_nested(sub, paren_val)
                 params[key] = sub
                 log_lines.append(f"Global nested parameter: {key} = {sub}\n")
                 continue
 
             if assign_val:
-                value = cls._auto_cast(assign_val.strip(), key)
+                value = self._auto_cast(assign_val.strip(), key)
                 params[key] = value
                 log_lines.append(f"Global parameter: {key} = {value}\n")
                 continue
@@ -317,21 +407,18 @@ class CommandControl:
             params[key] = True
             log_lines.append(f"Global flag: {key} = True\n")
 
-        if not task:
-            task = "sp"
-            params.update(cls.DEFAULTS.get("sp", {}))
+        if not explicit_task:
+            params.update(self.DEFAULTS.get(self.task, {}))
             log_lines.append("No task specified. Defaulting to 'sp'.\n")
 
-        cls._normalize_params(params)
+        self._normalize_params(params)
         if 'batch_size' in params:
             size = params['batch_size']
             if isinstance(size, bool) or not isinstance(size, int) or size < 1:
                 raise ValueError('batch_size must be a positive integer')
-        cls._normalize_method_flags(params, task, output_path)
-        cls._validate(params, task, output_path)
-        cls._log_info(output_path, log_lines)
-
-        return cls(params, task, output_path)
+        self._normalize_method_flags(params, self.task, output_path)
+        self._validate(params, self.task, output_path)
+        self._log_info(output_path, log_lines)
 
     @staticmethod
     def _normalize_key(key: str) -> str:
@@ -434,11 +521,21 @@ class CommandControl:
 
         solv_options = params.get("solv")
         if isinstance(solv_options, dict):
-            for key in ("shape", "explicit", "method", "implicit", "solvent", "clash_method"):
+            for key in (
+                "shape", "explicit", "method", "implicit", "solvent", "clash_method",
+                "provider", "profile", "response", "standard_state",
+                "cavity_policy",
+            ):
                 if key in solv_options and isinstance(solv_options[key], str):
                     solv_options[key] = solv_options[key].lower()
             if solv_options.get("shape") == "box":
                 solv_options["shape"] = "cube"
+
+        charge_options = params.get("charge")
+        if isinstance(charge_options, dict):
+            for key in ("source", "method", "mode", "geometry"):
+                if key in charge_options and isinstance(charge_options[key], str):
+                    charge_options[key] = charge_options[key].lower()
 
         if "ensemble" in params and isinstance(params["ensemble"], str):
             params["ensemble"] = params["ensemble"].lower()
@@ -532,6 +629,15 @@ class CommandControl:
                     cls._raise_unknown_param(
                         output_path, "solvation", key, cls.SOLV_PARAMS
                     )
+        if "charge" in params:
+            charge_params = params["charge"]
+            if not isinstance(charge_params, dict):
+                msg = "Charge settings must use '#charge(key=value,...)' syntax."
+                cls._log_error(output_path, msg)
+                raise ValueError(msg)
+            for key in charge_params:
+                if key not in cls.CHARGE_PARAMS:
+                    cls._raise_unknown_param(output_path, "charge", key, cls.CHARGE_PARAMS)
 
     @classmethod
     def _validate_solvation(
@@ -547,6 +653,7 @@ class CommandControl:
             implicit = solv_params.get("implicit")
             if explicit is None and implicit is None:
                 # Backward-compatible interpretation:
+                #   #solv(method=smd, solvent=water)  -> implicit solvent
                 #   #solv(method=gbsa, solvent=water) -> implicit solvent
                 #   #solv(solvent=water)              -> explicit solvent
                 target = "implicit" if solv_params.get("method") else "explicit"
@@ -572,8 +679,17 @@ class CommandControl:
         if method is not None:
             method = str(method).lower()
             solv_params["method"] = method
-            if method != "gbsa":
-                msg = "Implicit solvation method must be 'gbsa'."
+            if method in {"cosmors", "cosmo-rs", "cosmo_rs"}:
+                msg = (
+                    "COSMO-RS is a separate sigma-profile/statistical-thermodynamics "
+                    "workflow, not a PCM/COSMO continuum-equation switch. Route 2 "
+                    "records it only through a separate version-locked external "
+                    "asset/result boundary."
+                )
+                cls._log_error(output_path, msg)
+                raise ValueError(msg)
+            if method not in {"gbsa", "smd"}:
+                msg = "Implicit solvation method must be 'gbsa' or 'smd'."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
 
@@ -583,38 +699,33 @@ class CommandControl:
             raise ValueError(msg)
 
         if implicit is not None:
-            if method != "gbsa":
-                msg = "Implicit solvation requires method=gbsa."
+            if method not in {"gbsa", "smd"}:
+                msg = "Implicit solvation requires method=gbsa or method=smd."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
-            if str(implicit).lower() in {"", "none"}:
+            if str(implicit).strip().lower() in {"", "none"}:
                 msg = "Implicit solvation requires a real solvent name, not 'none'."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
+            if method == "smd":
+                try:
+                    implicit = normalize_route2_solvent_name(implicit)
+                except ValueError as exc:
+                    msg = str(exc)
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg) from exc
+            else:
+                implicit = str(implicit).strip().lower()
+            solv_params["implicit"] = implicit
             if solv_params.get("experimental") is not True:
                 msg = (
-                    "Implicit GB-polar/QEq solvation is experimental and "
-                    "energy-only; add experimental=true in #solv(...) to "
-                    "request it explicitly."
-                )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
-            if task != "sp":
-                msg = (
-                    "Implicit GB-polar/QEq solvation is currently energy-only "
-                    "and may be used only with task 'sp'."
-                )
-                cls._log_error(output_path, msg)
-                raise ValueError(msg)
-            if params.get("verbose", 0) >= 1:
-                msg = (
-                    "Implicit GB-polar/QEq solvation is energy-only and supports "
-                    "only #sp(verbose=0); verbose=1 requests gradients/forces."
+                    "Implicit-solvation providers are not yet scientifically certified against "
+                    "the public benchmark gate; add experimental=true to acknowledge this status."
                 )
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
             if "pbc" in params:
-                msg = "Implicit GB-polar/QEq solvation is non-periodic; remove #pbc."
+                msg = "Implicit solvation is non-periodic; remove #pbc."
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
 
@@ -642,19 +753,366 @@ class CommandControl:
             if conflicts:
                 msg = (
                     "Explicit-solvent options cannot be combined with implicit "
-                    f"GB-polar solvation: {', '.join(conflicts)}."
+                    f"solvation: {', '.join(conflicts)}."
                 )
                 cls._log_error(output_path, msg)
                 raise ValueError(msg)
+
+            if method == "gbsa":
+                provider = solv_params.get("provider")
+                if provider is not None:
+                    provider = str(provider).strip().lower()
+                    if provider in {"", "none", "null", "false", "0"}:
+                        solv_params.pop("provider", None)
+                        provider = None
+                    else:
+                        solv_params["provider"] = provider
+                if provider not in {None, "maple"}:
+                    msg = (
+                        "method=gbsa uses MAPLE's built-in experimental provider; "
+                        "omit provider or use provider=maple."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if task != "sp":
+                    msg = (
+                        "Implicit GB-polar/QEq solvation is currently energy-only "
+                        "and may be used only with task 'sp'."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if int(params.get("verbose", 0)) >= 1:
+                    msg = (
+                        "Implicit GB-polar/QEq solvation is energy-only and supports "
+                        "only #sp(verbose=0); verbose=1 requests gradients/forces."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                allowed_gbsa_options = {
+                    "method",
+                    "implicit",
+                    "experimental",
+                    "provider",
+                }
+                gbsa_conflicts = sorted(
+                    set(solv_params).difference(allowed_gbsa_options)
+                )
+                if gbsa_conflicts:
+                    msg = (
+                        "Implicit GBSA does not accept Route-2 or explicit-solvent "
+                        "options: " + ", ".join(gbsa_conflicts) + "."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                return
+
+            if method == "smd":
+                provider = str(
+                    solv_params.get("provider", "pcmsolver")
+                ).lower()
+                if provider not in {"pcmsolver", "pyddx", "fc-aswig", "torch"}:
+                    msg = (
+                    "Route 2 provider must be provider=pcmsolver "
+                    "or provider=pyddx or provider=fc-aswig or provider=torch."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                try:
+                    solv_params["profile"] = resolve_route2_smd_profile(
+                        provider,
+                        solv_params.get("profile"),
+                        device=params.get("device", "cpu"),
+                    )
+                except ValueError as exc:
+                    msg = str(exc)
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg) from exc
+                if (
+                    provider == "pcmsolver"
+                    and int(params.get("verbose", 0)) >= 1
+                ):
+                    msg = (
+                        "Route 2 SMD v1 does not provide forces/gradients; "
+                        "the PCMSolver/GePol provider remains energy-only. "
+                        "Use #sp without verbose=1."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if "charge" in params:
+                    msg = (
+                        "Route 2 obtains its electrostatic source from the "
+                        "selected electronic-model adapter; remove #charge(...). "
+                        "MOL2 partial charges are ignored."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                model_name = str(params.get("model") or "").lower()
+                if params.get("d4") is True:
+                    msg = "Route 2 v1 does not compose D4; remove #d4."
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                allowed_smd_options = {
+                    "method",
+                    "implicit",
+                    "experimental",
+                    "provider",
+                    "profile",
+                    "response",
+                    "standard_state",
+                    "cavity_policy",
+                }
+                route_conflicts = sorted(
+                    set(solv_params).difference(allowed_smd_options)
+                )
+                if route_conflicts:
+                    msg = (
+                        "Route 2 SMD does not accept PB/GB or development-backend "
+                        "options: " + ", ".join(route_conflicts) + "."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                profile = str(solv_params["profile"]).lower()
+                supported_profiles = route2_smd_profiles_for_provider(
+                    provider
+                )
+                if profile not in supported_profiles:
+                    supported = ", ".join(
+                        sorted(supported_profiles)
+                    )
+                    msg = (
+                        f"Route 2 provider={provider} profile must be "
+                        f"one of: {supported}."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                try:
+                    profile_spec = validate_route2_smd_profile(
+                        provider,
+                        profile,
+                        solvent=implicit,
+                    )
+                except ValueError as exc:
+                    msg = str(exc)
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg) from exc
+                capability = None
+                is_v4_policy = (
+                    profile_spec.workflow_policy_id
+                    == PURE_TORCH_FP32_V4_WORKFLOW_POLICY
+                )
+                if task == "freq" and "deprecated_alias" in params:
+                    msg = "deprecated_alias is derived internally and cannot be supplied."
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                frequency_request = (
+                    normalize_frequency_method_request(
+                        params.get("method"), pure_torch_v4=is_v4_policy
+                    )
+                    if task == "freq" else None
+                )
+                if profile_spec.workflow_policy_id is not None:
+                    try:
+                        capability = route2_workflow_capability_for_params(
+                            profile_spec, task, params
+                        )
+                    except ValueError as exc:
+                        msg = str(exc)
+                        cls._log_error(output_path, msg)
+                        raise ValueError(msg) from exc
+                    if capability.execution_class == "closed":
+                        msg = (
+                            f"Route 2 profile={profile_spec.name} rejects "
+                            f"task={task}: {capability.reason}."
+                        )
+                        cls._log_error(output_path, msg)
+                        raise ValueError(msg)
+                elif task not in profile_spec.experimental_task_allowlist:
+                    if profile_spec.execution_route == "legacy-additive-correction":
+                        msg = (
+                            "Route 2 SMD remains single-point only while the "
+                            "solution-phase PES validation gate is open."
+                        )
+                    else:
+                        allowed = ", ".join(profile_spec.experimental_task_allowlist)
+                        msg = (
+                            f"Route 2 profile={profile_spec.name} permits only "
+                            f"experimental task(s): {allowed}."
+                        )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if profile_spec.execution_route in {
+                    "pure-frozen-total-pes",
+                    "pure-torch-analytic-total-pes",
+                }:
+                    cls._validate_pure_device(
+                        params, profile_spec, output_path=output_path
+                    )
+                    is_v1 = (
+                        profile_spec.name
+                        == PURE_MACEPOLAR_FROZEN_POINT_L1_DDPCM_SMD_WORKFLOW_PROFILE
+                    )
+                    if task == "opt" and is_v1:
+                        method_name = str(params.get("method") or "lbfgs").lower()
+                        if method_name not in {"lbfgs", "rfo"}:
+                            msg = (
+                                f"Route 2 profile={profile_spec.name} supports OPT "
+                                "only with method=lbfgs or method=rfo."
+                            )
+                            cls._log_error(output_path, msg)
+                            raise ValueError(msg)
+                    elif task == "freq":
+                        if frequency_request is None:
+                            raise RuntimeError(
+                                "frequency request normalization was not performed."
+                            )
+                        allowed_frequency_methods = (
+                            {"mw", "cartesian-curvature", "both"}
+                            if is_v4_policy else {"mw"}
+                        )
+                        if (
+                            frequency_request.canonical_method
+                            not in allowed_frequency_methods
+                        ):
+                            msg = (
+                                f"Route 2 profile={profile_spec.name} supports FREQ "
+                                + (
+                                    "only with its registered frequency methods."
+                                    if is_v4_policy else "only with method=mw."
+                                )
+                            )
+                            cls._log_error(output_path, msg)
+                            raise ValueError(msg)
+                        if params.get("treat_imag_as_real") is not False:
+                            msg = (
+                                f"Route 2 profile={profile_spec.name} requires "
+                                "treat_imag_as_real=false."
+                            )
+                            cls._log_error(output_path, msg)
+                            raise ValueError(msg)
+                    elif (
+                        task == "ts"
+                        and is_v1
+                        and str(params.get("method") or "").lower() != "prfo"
+                    ):
+                        msg = (
+                            f"Route 2 profile={profile_spec.name} supports TS only "
+                            "with method=prfo."
+                        )
+                        cls._log_error(output_path, msg)
+                        raise ValueError(msg)
+                    if profile_spec.workflow_policy_id is None and (
+                        task == "scan"
+                        and str(params.get("method") or "lbfgs").lower() == "rfo"
+                        and str(params.get("mode") or "relaxed").lower() != "rigid"
+                    ):
+                        msg = (
+                            f"Route 2 profile={profile_spec.name} does not support "
+                            "relaxed RFO SCAN because constrained full Hessians are closed."
+                        )
+                        cls._log_error(output_path, msg)
+                        raise ValueError(msg)
+                try:
+                    validate_route2_input_model_family(
+                        model_name,
+                        expected_model_family=(
+                            profile_spec.electronic_model_family
+                        ),
+                    )
+                except ValueError as exc:
+                    msg = str(exc)
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg) from exc
+                if params.get("model_options"):
+                    model_label = route2_model_family_label(
+                        profile_spec.electronic_model_family
+                    )
+                    msg = (
+                        f"Route 2 uses the frozen unmodified {model_label} "
+                        "profile; remove "
+                        "all #model(...) options, including model_path and module."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if provider == "torch" and "response" not in solv_params:
+                    solv_params["response"] = "frozen"
+                response = str(solv_params.get("response", "scf")).lower()
+                try:
+                    response = validate_route2_smd_response_mode(
+                        profile_spec,
+                        response,
+                    )
+                except (TypeError, ValueError) as exc:
+                    msg = str(exc)
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg) from exc
+                cavity_policy = None
+                if provider in {"pyddx", "fc-aswig", "torch"} and "cavity_policy" in solv_params:
+                    msg = (
+                        "Route 2 cavity_policy is specific to the "
+                        "PCMSolver/GePol provider and is not valid for "
+                        f"provider={provider}."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                if provider == "pcmsolver":
+                    if (
+                        profile_spec.uses_intrinsic_pcmsolver_cavity
+                        and "cavity_policy" in solv_params
+                    ):
+                        msg = (
+                            f"Route 2 profile={profile} owns its cavity "
+                            "generation policy; remove cavity_policy."
+                        )
+                        cls._log_error(output_path, msg)
+                        raise ValueError(msg)
+                    if not profile_spec.uses_intrinsic_pcmsolver_cavity:
+                        cavity_policy = str(
+                            solv_params.get(
+                                "cavity_policy",
+                                "warning-fallback",
+                            )
+                        ).lower()
+                        if cavity_policy not in {
+                            "warning-fallback",
+                            "fixed-stability-branch",
+                        }:
+                            msg = (
+                                "Route 2 cavity_policy must be warning-fallback "
+                                "or fixed-stability-branch."
+                            )
+                            cls._log_error(output_path, msg)
+                            raise ValueError(msg)
+                standard_state = str(solv_params.get("standard_state", "1m")).lower()
+                if standard_state != "1m":
+                    msg = (
+                        "Route 2 uses 1 M gas -> 1 M solution with no 1.89 kcal/mol "
+                        "correction; standard_state must be 1m."
+                    )
+                    cls._log_error(output_path, msg)
+                    raise ValueError(msg)
+                solv_params.update(
+                    provider=provider,
+                    profile=profile,
+                    response=response,
+                    standard_state=standard_state,
+                )
+                if (
+                    provider == "pcmsolver"
+                    and "cavity_policy" in solv_params
+                ):
+                    solv_params["cavity_policy"] = cavity_policy
             return
 
         if method is not None:
-            msg = "method=gbsa requires implicit=<solvent>; omit method for explicit solvent."
+            msg = (
+                f"method={method} requires implicit=<solvent>; "
+                "omit method for explicit solvent."
+            )
             cls._log_error(output_path, msg)
             raise ValueError(msg)
 
         if "experimental" in solv_params:
-            msg = "experimental=true is only valid with method=gbsa, implicit=<solvent>."
+            msg = "experimental is only valid with an implicit solvent method."
             cls._log_error(output_path, msg)
             raise ValueError(msg)
 
@@ -855,6 +1313,67 @@ class CommandControl:
                 raise ValueError(msg)
 
     @classmethod
+    def _validate_pure_device(
+        cls,
+        params: Dict[str, Any],
+        profile_spec,
+        *,
+        output_path: Optional[str],
+    ) -> None:
+        """Resolve one pure profile to its exact fail-closed runtime device."""
+
+        expected = pure_macepolar_expected_device(profile_spec)
+        requested = str(params.get("device") or expected).strip().lower()
+        gpuid = params.get("gpuid")
+        if expected == "cpu":
+            if requested != "cpu" or gpuid is not None:
+                msg = (
+                    f"Route 2 profile={profile_spec.name} requires #device=cpu "
+                    "and does not accept gpuid."
+                )
+                cls._log_error(output_path, msg)
+                raise ValueError(msg)
+            params["device"] = "cpu"
+            return
+
+        if requested == "cuda":
+            index = 0 if gpuid is None else gpuid
+        elif requested.startswith("cuda:") and requested[5:].isdigit():
+            index = int(requested[5:])
+            if gpuid is not None and gpuid != index:
+                msg = (
+                    f"Conflicting CUDA index: device={requested} but gpuid={gpuid}."
+                )
+                cls._log_error(output_path, msg)
+                raise ValueError(msg)
+        else:
+            msg = (
+                f"Route 2 profile={profile_spec.name} requires #device=cuda or cuda:N."
+            )
+            cls._log_error(output_path, msg)
+            raise ValueError(msg)
+        if type(index) is not int or index < 0:
+            msg = "CUDA gpuid/index must be a non-negative integer."
+            cls._log_error(output_path, msg)
+            raise ValueError(msg)
+
+        import torch
+
+        if not torch.cuda.is_available():
+            msg = f"Requested cuda:{index}, but CUDA is not available."
+            cls._log_error(output_path, msg)
+            raise ValueError(msg)
+        count = int(torch.cuda.device_count())
+        if index >= count:
+            msg = (
+                f"Requested cuda:{index}, but only {count} CUDA device(s) are available."
+            )
+            cls._log_error(output_path, msg)
+            raise ValueError(msg)
+        params["device"] = f"cuda:{index}"
+
+
+    @classmethod
     def _validate(cls, params: Dict[str, Any], task: str, output_path: Optional[str]) -> None:
         model = params.get("model")
         # Calculator names and class-declared model_options are registry-owned:
@@ -880,7 +1399,35 @@ class CommandControl:
             ):
                 cls._log_error(output_path, "SP verbose must be 0 or 1.")
                 raise ValueError("SP verbose must be 0 or 1.")
-
+            mode = str(params.get("mode", "single")).strip().lower()
+            if mode not in {"single", "trajectory", "collection"}:
+                raise ValueError(
+                    "SP mode must be 'single', 'trajectory', or 'collection'."
+                )
+            params["mode"] = mode
+            if mode == "collection":
+                solv = params.get("solv")
+                profile_name = (
+                    solv.get("profile") if isinstance(solv, dict) else None
+                )
+                profile = (
+                    route2_smd_profile_spec(profile_name)
+                    if profile_name is not None
+                    else None
+                )
+                if (
+                    profile is None
+                    or profile.workflow_policy_id
+                    != PURE_TORCH_FP32_V4_WORKFLOW_POLICY
+                ):
+                    raise ValueError(
+                        "SP mode=collection requires a registered pure Torch V4 profile."
+                    )
+                if params.get("verbose", 0) != 1:
+                    raise ValueError(
+                        "SP mode=collection requires verbose=1 for one same-call "
+                        "energy/force evaluation per frame."
+                    )
         if "method" in params:
             if task == "md":
                 cls._log_error(output_path, "'method' is not valid for MD tasks; use 'ensemble=' instead.")

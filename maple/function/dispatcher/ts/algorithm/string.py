@@ -18,7 +18,6 @@ Units:
 from __future__ import annotations
 import os
 from contextlib import nullcontext
-import copy
 from dataclasses import dataclass
 from typing import List, Tuple, Optional
 
@@ -552,12 +551,16 @@ class GSM(JobABC):
         from .PRFO import PRFO
 
         # Prepare TS guess from HEI
-        ts_guess = copy.deepcopy(images[hei_idx])
+        ts_guess = self._copy_with_inherit(images[hei_idx])
         inherit_attrs(images[0], ts_guess)
 
         # Run PRFO to refine TS
         prfo = PRFO(output=self.output, atoms=ts_guess)
-        ts_opt = prfo.run()
+        from ...pure_nonmd_status import NonMDWorkflowFailure
+        try:
+            ts_opt = prfo.run()
+        except NonMDWorkflowFailure as exc:
+            return dict(exc.status)
         E_TS = prfo.results["energy"]
 
         # Create a path with TS inserted after the original CI (HEI)
@@ -611,8 +614,10 @@ class GSM(JobABC):
 
         # Dump STRING-TS files
         ext = ".pdb" if images_ts and images_ts[0].info.get("pdb_template") else ".xyz"
+        from ...pure_nonmd_status import is_pure_torch_v4
+        v4_candidate = is_pure_torch_v4(images_ts)
         stringts_mep = base_prefix + "_stringts_mep" + ext
-        stringts_ts  = base_prefix + "_stringts_ts" + ext
+        stringts_ts = base_prefix + ("_stringts_candidate" if v4_candidate else "_stringts_ts") + ext
         write_xyz(stringts_mep, images_ts, energies=Es_path, forces=raw_forces)
         write_xyz(stringts_ts, [ts_opt], energies=[E_TS], forces=[prfo.results["forces"]])
 
@@ -639,27 +644,164 @@ class GSM(JobABC):
             if i == hei_idx:
                 log_info([f"{i:4d} {E:12.5f} {dE:11.2f} {maxFp_list[i]:11.5f} {rmsFp_list[i]:10.5f} <= CI\n"], self.output)
             elif i == hei_idx + 1:
-                log_info([f"  TS {E:12.5f} {dE:11.2f} {0.0:11.5f} {0.0:10.5f} <= TS\n"], self.output)
+                label = "CAND" if v4_candidate else "TS"
+                marker = "CANDIDATE" if v4_candidate else "TS"
+                log_info([f"{label:>4s} {E:12.5f} {dE:11.2f} {0.0:11.5f} {0.0:10.5f} <= {marker}\n"], self.output)
             else:
                 log_info([f"{i:4d} {E:12.5f} {dE:11.2f} {maxFp_list[i]:11.5f} {rmsFp_list[i]:10.5f}\n"], self.output)
 
         log_info([
             "\n-----------------------------------------\n",
-            "  REFINED TS STRUCTURE (ANGSTROEM)\n",
+            (
+                "  REFINED CANDIDATE STRUCTURE (ANGSTROEM)\n"
+                if v4_candidate else "  REFINED TS STRUCTURE (ANGSTROEM)\n"
+            ),
             "-----------------------------------------\n",
             *[line + "\n" for line in atoms_to_xyz_lines(ts_opt)]
         ], self.output)
 
         log_info([
             f"\nWrote STRING-TS MEP to: {stringts_mep}\n",
-            f"Wrote TS structure to:  {stringts_ts}\n"
+            f"Wrote {'candidate' if v4_candidate else 'TS structure'} to: {stringts_ts}\n"
         ], self.output)
-
-
-
 
         self.results = {'images': images_ts, 'energy': np.asarray(Es_path), 'forces': raw_forces,
                         'iterations': prfo.results['iterations'], 'converged': prfo.results['converged']}
+        return ts_opt
+
+    def _run_cistring(self, images: List[Atoms], hei_idx: int, base_prefix: str):
+        """Run an E/F-only climbing-image refinement at the current HEI."""
+
+        image = images[hei_idx]
+        left = images[max(0, hei_idx - 1)].get_positions().reshape(-1)
+        right = images[min(len(images) - 1, hei_idx + 1)].get_positions().reshape(-1)
+        tangent = right - left
+        tangent /= max(float(np.linalg.norm(tangent)), 1.0e-16)
+        converged = False
+        max_force = rms_force_value = float("inf")
+        iteration = 0
+        for iteration in range(self.params.max_iter_relax + 1):
+            force = to_numpy_f64(image.get_forces()).reshape(-1)
+            ci_force = force - 2.0 * float(np.dot(force, tangent)) * tangent
+            max_force = float(np.max(np.abs(ci_force)))
+            rms_force_value = float(np.sqrt(np.mean(ci_force * ci_force)))
+            if (max_force <= self.params.cistring_f_max_th and
+                    rms_force_value <= self.params.cistring_f_rms_th):
+                converged = True
+                break
+            if iteration == self.params.max_iter_relax:
+                break
+            step = self.params.lbfgs_max_step * ci_force
+            step_norm = float(np.max(np.abs(step)))
+            if step_norm > self.params.lbfgs_max_step:
+                step *= self.params.lbfgs_max_step / step_norm
+            image.set_positions(image.get_positions() + step.reshape(-1, 3))
+        write_xyz(base_prefix + "_cistring.xyz", images, energies=get_energies(images))
+        return {
+            "converged": converged,
+            "termination_reason": (
+                "force_criteria_satisfied" if converged
+                else "maximum_iterations_reached"
+            ),
+            "iterations": iteration,
+            "final_metrics": {
+                "max_ci_force_hartree_per_angstrom": max_force,
+                "rms_ci_force_hartree_per_angstrom": rms_force_value,
+                "highest_energy_image": hei_idx,
+            },
+        }
+
+    def _dispatch_refinement(self, images: List[Atoms], hei_idx: int, base_prefix: str):
+        """Honor none/cistring/stringts without silently entering PRFO."""
+
+        refine = self.params.refine
+        if refine is None or str(refine).lower() in {"", "none"}:
+            return None
+        refine = str(refine).lower()
+        if refine == "cistring":
+            return self._run_cistring(images, hei_idx, base_prefix)
+        if refine == "stringts":
+            return self.restart_run(images, hei_idx, base_prefix)
+        raise ValueError("STRING refine must be one of: none, cistring, stringts")
+
+    def _relax_string_path(self, images: List[Atoms]) -> dict:
+        """Relax the merged path using E/F projected perpendicular gradients."""
+
+        driver = LBFGSDriver(
+            m=self.params.lbfgs_memory,
+            curvature=self.params.lbfgs_curvature,
+            maxstep=self.params.lbfgs_max_step,
+        )
+
+        def pack():
+            return np.concatenate([
+                image.get_positions().reshape(-1)
+                for image in images[1:-1]
+            ])
+
+        def unpack(vector):
+            offset = 0
+            for image in images[1:-1]:
+                size = 3 * len(image)
+                image.set_positions(vector[offset:offset + size].reshape(-1, 3))
+                offset += size
+
+        def gradient():
+            pieces = []
+            for index in range(1, len(images) - 1):
+                image = images[index]
+                tangent = (
+                    images[index + 1].get_positions()
+                    - images[index - 1].get_positions()
+                ).reshape(-1)
+                tangent /= max(float(np.linalg.norm(tangent)), 1.0e-16)
+                force = project_out_rigidbody_forces(
+                    to_numpy_f64(image.get_forces()),
+                    to_numpy_f64(image.get_positions()),
+                    to_numpy_f64(image.get_masses()),
+                ).reshape(-1)
+                force_perp = force - float(np.dot(force, tangent)) * tangent
+                pieces.append(-force_perp)
+            return np.concatenate(pieces)
+
+        x = pack()
+        g = gradient()
+        iteration = 0
+        while (iteration < self.params.max_iter_relax
+               and not driver.should_stop(
+                   g, self.params.string_f_max_th,
+                   self.params.string_f_rms_th,
+               )):
+            step = driver.step_limit(driver.two_loop(g))
+            x_new = x + step
+            unpack(x_new)
+            if self.params.reparam_every > 0 and (iteration + 1) % self.params.reparam_every == 0:
+                linear_reparam(images)
+                x_new = pack()
+                driver = LBFGSDriver(
+                    m=self.params.lbfgs_memory,
+                    curvature=self.params.lbfgs_curvature,
+                    maxstep=self.params.lbfgs_max_step,
+                )
+            g_new = gradient()
+            driver.update(x_new - x, g_new - g)
+            x, g = x_new, g_new
+            iteration += 1
+        converged = driver.should_stop(
+            g, self.params.string_f_max_th, self.params.string_f_rms_th
+        )
+        return {
+            "converged": converged,
+            "termination_reason": (
+                "path_force_criteria_satisfied" if converged
+                else "maximum_iterations_reached"
+            ),
+            "iterations": iteration,
+            "final_metrics": {
+                "max_projected_force_hartree_per_angstrom": float(np.max(np.abs(g))),
+                "rms_projected_force_hartree_per_angstrom": float(np.sqrt(np.mean(g * g))),
+            },
+        }
 
     # ------------------------------- main flow --------------------------------
 
@@ -956,15 +1098,20 @@ class GSM(JobABC):
                 images[k].set_positions(pos)
             return images
 
+        merge_distance = self._min_image_distance(L[-1], R_[-1])
         images = concat_and_resample(L, R_, self.params.n_images)
-        return self._finish_path(images, base)
+        return self._finish_path(images, base, growth=(it, merge_distance))
 
-    def _finish_path(self, images, base):
+    def _finish_path(self, images, base, growth=None):
+        # growth = (growth iterations, final L/R merge distance in A); None for
+        # a user-supplied path, which has no growth phase.
+        growth_iterations, merge_distance = growth if growth is not None else (0, None)
         for img in images:
             if img.calc is None:
                 img.calc = self.atoms_R.calc
         align_path_inplace(images, mode="chain")
         linear_reparam(images)
+        path_status = self._relax_string_path(images)
 
         # Dump growth-final equal-arc path & HEI
         ext = ".pdb" if images and images[0].info.get("pdb_template") else ".xyz"
@@ -983,7 +1130,55 @@ class GSM(JobABC):
             f"Wrote HEI to:                 {hei_path}\n"
         ], self.output)
 
-        # --- Direct TS refinement via PRFO/RFO on HEI (no CI-STRING / no full relax)
-        self.restart_run(images, hei, base)
-
-        return self.results["images"]
+        # Path results; a stringts refinement (restart_run) replaces them with
+        # the TS refinement results.
+        self.results = {'images': images, 'energy': np.asarray(Es), 'forces': raw_forces,
+                        'iterations': growth_iterations,
+                        'converged': bool(path_status["converged"])}
+        refinement = self._dispatch_refinement(images, hei, base)
+        from ...pure_nonmd_status import (
+            add_v4_outcome_metrics, is_route2_workflow_status_enabled, make_status,
+        )
+        if not is_route2_workflow_status_enabled(images):
+            return self.results["images"]
+        growth_converged = (
+            merge_distance is None or merge_distance <= self.params.merge_threshold
+        )
+        refinement_status = getattr(refinement, "_maple_nonmd_status", refinement)
+        converged = growth_converged and bool(path_status["converged"])
+        reason = (
+            path_status["termination_reason"] if growth_converged
+            else "growth_iteration_cap_reached"
+        )
+        termination_class = "converged" if converged else "bounded_nonconvergence"
+        if refinement_status is not None:
+            converged = converged and bool(refinement_status["converged"])
+            reason = refinement_status["termination_reason"]
+            termination_class = refinement_status.get(
+                "termination_class",
+                "converged" if converged else "bounded_nonconvergence",
+            )
+        final_metrics = {
+            "growth_iterations": growth_iterations,
+            "growth_converged": growth_converged,
+            "highest_energy_image": hei,
+            "image_count": len(images),
+            "merge_distance_angstrom": merge_distance,
+            "path": path_status["final_metrics"],
+        }
+        add_v4_outcome_metrics(
+            images,
+            final_metrics,
+            path_converged=bool(growth_converged and path_status["converged"]),
+        )
+        return make_status(
+            workflow="ts", method=str(self.params.refine or "string"),
+            converged=converged, termination_reason=reason,
+            termination_class=termination_class,
+            iterations=growth_iterations + (
+                int(refinement_status["iterations"])
+                if isinstance(refinement_status, dict) else 0
+            ),
+            final_metrics=final_metrics,
+            atoms=images, path=path_status, refinement=refinement_status,
+        )

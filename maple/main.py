@@ -125,7 +125,8 @@ Examples:
         print(f"Error: {message}", file=sys.stderr)
         sys.exit(1)
 
-    # Run MAPLE engine
+    # Once started, the engine owns calculation errors in the output file.
+    eng = None
     try:
         from maple.function.engine import engine
         eng = engine()
@@ -133,7 +134,8 @@ Examples:
         print(f"\nCalculation completed successfully!")
         print(f"Output written to: {output_file}")
     except Exception as e:
-        _log_error_to_output(output_file, f"Error during calculation: {e}", e)
+        if eng is None:
+            _log_error_to_output(output_file, f"Error during calculation: {e}", e)
         print(f"Error during calculation: {e}", file=sys.stderr)
         traceback.print_exc()
         sys.exit(1)

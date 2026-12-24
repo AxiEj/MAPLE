@@ -64,6 +64,10 @@ remove_com = yes         ; initialization-only: remove COM
 remove_angular = no      ; initialization-only: remove COM + rigid-body rotation (parallel to remove_com, not a switch)
 remove_com_every = 100   ; runtime-only: remove COM every N steps
 remove_angular_every = 0 ; runtime-only: remove COM + rigid-body rotation every N steps (parallel to remove_com_every, not a switch)
+; V-rescale on an isolated (non-periodic) system: set remove_angular = yes and
+; remove_angular_every = 1 (N_f = 3N-6). Global rescaling cannot thermalize the
+; conserved rotation, which otherwise overheats the internal motion by up to
+; (3N-3)/(3N-6). Langevin needs no rotation removal.
 
 init_velocities = yes
 restart     = no         ; resume from checkpoint step

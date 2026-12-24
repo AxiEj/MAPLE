@@ -361,6 +361,99 @@ def calculate_Hessian(atoms: Atoms):
     H = calc.get_hessian(atoms)
     return to_numpy_f64(H)
 
+
+def _is_pure_frozen_total_pes(atoms: Atoms) -> bool:
+    from maple.function.calculator.route2 import (
+        is_pure_mace_polar_workflow_calculator,
+    )
+
+    return is_pure_mace_polar_workflow_calculator(getattr(atoms, "calc", None))
+
+
+def _raise_nonmd_failure(atoms, reason, classification, iterations, metrics):
+    from ...pure_nonmd_status import (
+        NonMDWorkflowFailure, is_route2_workflow_status_enabled, make_status,
+    )
+    if is_route2_workflow_status_enabled(atoms):
+        raise NonMDWorkflowFailure(make_status(
+            workflow="ts", method="prfo", converged=False,
+            termination_reason=reason, termination_class=classification,
+            iterations=iterations, final_metrics=metrics, atoms=atoms,
+        ))
+
+
+def _pure_frozen_ts_postcondition(atoms: Atoms) -> tuple[dict, object]:
+    """Evaluate interval and stored-operator stationary-point claims separately."""
+
+    calc = atoms.calc
+    if not _is_pure_frozen_total_pes(atoms):
+        raise RuntimeError(
+            "pure frozen TS postcondition requires the registered "
+            "PureMACEPolarDDXCalculator."
+        )
+    from ...pure_nonmd_status import is_pure_torch_v4
+    v4 = is_pure_torch_v4(atoms)
+    identified = calc.get_identified_hessian_evaluation(atoms) if v4 else None
+    evaluation = (
+        identified.evaluation if identified is not None
+        else calc.get_hessian_evaluation(atoms)
+    )
+    from maple.solvation.derivatives.molecular_modes import (
+        hessian_numerical_diagnostics,
+        hessian_numerical_summary,
+    )
+
+    computed = None
+    computed_record = None
+    if v4:
+        from maple.solvation.derivatives.computed_stationary import (
+            analyze_identified_hessian,
+            computed_assessment_record,
+        )
+
+        combined = analyze_identified_hessian(atoms, identified)
+        analysis = combined.mode_analysis
+        computed = combined.stationary_assessment
+        computed_record = computed_assessment_record(computed)
+    else:
+        from maple.solvation.derivatives.molecular_modes import analyze_hessian_evaluation
+
+        analysis = analyze_hessian_evaluation(atoms, evaluation)
+    uncertainty = analysis.uncertainty_eV_per_A2_amu
+    eigenvalues = analysis.eigenvalues_eV_per_A2_amu
+    diagnostic = {
+        "optimizer_converged": True,
+        "index_one_resolved": analysis.is_resolved_index_one,
+        "workflow_success": (
+            computed.computed_index_one if computed is not None
+            else analysis.is_resolved_index_one
+        ),
+        "numerical_stationary_point_validated": (
+            computed.computed_index_one if computed is not None else None
+        ),
+        "resolved_negative_count": analysis.resolved_negative_count,
+        "resolved_positive_count": analysis.resolved_positive_count,
+        "uncertain_count": analysis.uncertain_count,
+        "internal_mode_count": analysis.internal_dimension,
+        "rigid_rank": analysis.rigid_rank,
+        "eigenvalues_eV_per_A2_amu": tuple(float(value) for value in eigenvalues),
+        "eigenvalue_intervals_eV_per_A2_amu": (
+            analysis.eigenvalue_intervals_eV_per_A2_amu
+        ),
+        "mode_statuses": analysis.statuses,
+        "richardson_numerical_uncertainty_eV_per_A2_amu": uncertainty,
+        "hessian_evaluation_sha256": evaluation.evaluation_sha256,
+        "hessian_numerics": hessian_numerical_diagnostics(evaluation),
+    }
+    if computed_record is not None:
+        diagnostic["computed_stationary_assessment"] = computed_record
+        diagnostic["hessian_numerical_summary"] = hessian_numerical_summary(evaluation)
+        diagnostic["certificate_status"] = "unavailable"
+        diagnostic["scientific_certified"] = None
+    raw_calc = getattr(calc, "raw_calculator", calc)
+    raw_calc.last_ts_validation = diagnostic
+    return diagnostic, analysis
+
 def _bfgs_update(H: np.ndarray, s: np.ndarray, y: np.ndarray) -> np.ndarray:
     """BFGS update of Hessian approximation."""
     H = to_numpy_f64(H)
@@ -468,6 +561,25 @@ class PRFO(JobABC):
                  output: str,
                  atoms: Atoms,
                  paras: Optional[dict] = None):
+        from maple.function.calculator.route2 import (
+            is_pure_mace_polar_torch_calculator,
+        )
+        from maple.function.route2_smd_profiles import (
+            PURE_TORCH_FP32_V4_WORKFLOW_POLICY,
+        )
+
+        calculator = getattr(atoms, "calc", None)
+        raw_calculator = getattr(calculator, "raw_calculator", calculator)
+        profile = getattr(raw_calculator, "profile_spec", None)
+        if (
+            is_pure_mace_polar_torch_calculator(calculator)
+            and getattr(profile, "workflow_policy_id", None)
+            != PURE_TORCH_FP32_V4_WORKFLOW_POLICY
+        ):
+            raise ValueError(
+                "Torch v3 P-RFO remains closed: analytic mode uncertainty is "
+                "unavailable, so a resolved index-one saddle is not certified."
+            )
         super().__init__(output)
         self.atoms = atoms
 
@@ -486,6 +598,9 @@ class PRFO(JobABC):
         # Mode tracking
         self.tracked_mode_vec_mw = None
         self.tracked_mode_idx = None
+        self.optimizer_converged = False
+        self.workflow_success = False
+        self.mode_analysis = None
     
     def atoms_to_xyz(self, atoms: Atoms) -> str:
         """Convert Atoms object to XYZ format string."""
@@ -687,7 +802,9 @@ class PRFO(JobABC):
         base, _ = os.path.splitext(self.output)
         ext = ".pdb" if atoms.info.get("pdb_template") else ".xyz"
         traj_file = base + "_prfo_traj" + ext
-        ts_file = base + "_prfo_ts" + ext
+        from ...pure_nonmd_status import is_pure_torch_v4
+        v4_numerical = is_pure_torch_v4(atoms)
+        ts_file = base + ("_prfo_candidate" if v4_numerical else "_prfo_ts") + ext
         
         # Log header
         info_message = [
@@ -862,21 +979,199 @@ class PRFO(JobABC):
                     
                     # Check convergence
                     if converged:
+                        self.optimizer_converged = True
+                        if _is_pure_frozen_total_pes(atoms):
+                            # Preserve the converged geometry even if the
+                            # scientific Hessian postcondition rejects it.
+                            write_xyz(
+                                ts_file,
+                                atoms,
+                                energy=E_new,
+                                iteration=iteration + 1,
+                                forces=F_new,
+                            )
+                            try:
+                                diagnostic, self.mode_analysis = (
+                                    _pure_frozen_ts_postcondition(atoms)
+                                )
+                            except Exception as exc:
+                                raw_calc = getattr(atoms.calc, "raw_calculator", atoms.calc)
+                                raw_calc.last_ts_validation = {
+                                    "optimizer_converged": True,
+                                    "index_one_resolved": False,
+                                    "workflow_success": False,
+                                    "postcondition_error": str(exc),
+                                }
+                                log_info(
+                                    [
+                                        "\nTS scientific postcondition failed: ",
+                                        f"{exc}\n",
+                                        f'{"Abnormal Termination".center(70)}\n\n',
+                                    ],
+                                    self.output,
+                                )
+                                _raise_nonmd_failure(
+                                    atoms, "index_one_validation_failed", "validation_failure",
+                                    iteration + 1, raw_calc.last_ts_validation,
+                                )
+                                raise RuntimeError(
+                                    "PRFO optimizer converged, but the pure frozen "
+                                    "TS Hessian postcondition could not be evaluated."
+                                ) from exc
+                            self.workflow_success = bool(
+                                diagnostic["workflow_success"]
+                            )
+                            from maple.solvation.derivatives.molecular_modes import (
+                                hessian_numerical_summary,
+                            )
+                            log_info(
+                                [
+                                    (
+                                        diagnostic.get("hessian_numerical_summary")
+                                        or hessian_numerical_summary(
+                                            atoms.calc.get_hessian_evaluation(atoms)
+                                        )
+                                    ) + "\n"
+                                ],
+                                self.output,
+                            )
+                            if diagnostic.get(
+                                "numerical_stationary_point_validated"
+                            ) is not None:
+                                computed = diagnostic[
+                                    "computed_stationary_assessment"
+                                ]
+                                log_info(
+                                    [
+                                        "Stored-operator numerical stationary-point "
+                                        "assessment\n",
+                                        "  computed_index_one: "
+                                        f"{str(computed['computed_index_one']).lower()}\n",
+                                        "  computed_negative/positive/unresolved: "
+                                        f"{computed['computed_negative_count']}/"
+                                        f"{computed['computed_positive_count']}/"
+                                        f"{computed['computed_unresolved_count']}\n",
+                                        "  independent Hessian uncertainty: unavailable\n",
+                                        "  scientific certification: unavailable\n",
+                                    ],
+                                    self.output,
+                                )
+                            log_info(
+                                [
+                                    "\nPure frozen TS final-mode validation\n",
+                                    "  optimizer_converged: true\n",
+                                    "  index_one_resolved: "
+                                    f"{str(diagnostic['index_one_resolved']).lower()}\n",
+                                    "  resolved_negative_count: "
+                                    f"{diagnostic['resolved_negative_count']}\n",
+                                    "  resolved_positive_count: "
+                                    f"{diagnostic['resolved_positive_count']}\n",
+                                    "  uncertain_count: "
+                                    f"{diagnostic['uncertain_count']}\n",
+                                    (
+                                        "  Numerical uncertainty: "
+                                        if diagnostic[
+                                            "richardson_numerical_uncertainty_eV_per_A2_amu"
+                                        ] is None
+                                        else "  Richardson-derived numerical uncertainty: "
+                                    )
+                                    + (
+                                        "unavailable\n"
+                                        if diagnostic[
+                                            "richardson_numerical_uncertainty_eV_per_A2_amu"
+                                        ] is None
+                                        else (
+                                            f"{diagnostic['richardson_numerical_uncertainty_eV_per_A2_amu']:.8e} "
+                                            "eV/A^2/amu\n"
+                                        )
+                                    ),
+                                ],
+                                self.output,
+                            )
+                            if not self.workflow_success:
+                                from ...pure_nonmd_status import is_pure_torch_v4
+                                v4_numerical = is_pure_torch_v4(atoms)
+                                log_info(
+                                    [
+                                        (
+                                            "TS numerical postcondition failed: the "
+                                            "stored internal Hessian must pass operator "
+                                            "QA and have computed index one. Independent "
+                                            "Hessian uncertainty remains unavailable.\n"
+                                            if v4_numerical else
+                                            "TS scientific postcondition failed: exactly "
+                                            "one resolved-negative internal mode and all "
+                                            "other internal modes resolved-positive are "
+                                            "required.\n"
+                                        ),
+                                        f'{"Abnormal Termination".center(70)}\n\n',
+                                    ],
+                                    self.output,
+                                )
+                                _raise_nonmd_failure(
+                                    atoms, "index_one_validation_failed", "validation_failure",
+                                    iteration + 1, diagnostic,
+                                )
+                                raise RuntimeError(
+                                    "PRFO optimizer converged, but the final pure "
+                                    + (
+                                        "frozen computed Hessian did not pass the "
+                                        "numerical index-one contract."
+                                        if v4_numerical else
+                                        "frozen Hessian is not a resolved index-one saddle."
+                                    )
+                                )
+                        else:
+                            self.workflow_success = True
+
                         info_message = [
                             '\n\n' + '-' * 70 + '\n',
                             f'{"Normal Termination".center(70)}\n\n'
                         ]
                         log_info(info_message, self.output)
-                        
-                        # Write final TS structure
-                        write_xyz(ts_file, atoms, energy=E_new,
-                                iteration=iteration + 1, forces=F_new)
-                        
+                        if not _is_pure_frozen_total_pes(atoms):
+                            # Preserve the legacy ordering: success is logged
+                            # before its final structure is written.
+                            write_xyz(
+                                ts_file,
+                                atoms,
+                                energy=E_new,
+                                iteration=iteration + 1,
+                                forces=F_new,
+                            )
+                        from ...pure_nonmd_status import (
+                            is_route2_workflow_status_enabled, make_status,
+                            optimization_metrics,
+                        )
+                        if is_route2_workflow_status_enabled(atoms):
+                            atoms._maple_nonmd_status = make_status(
+                                workflow="ts", method="prfo", converged=True,
+                                termination_reason=(
+                                    "computed_index_one_stationary_point"
+                                    if diagnostic.get(
+                                        "numerical_stationary_point_validated"
+                                    ) is True else "resolved_index_one_saddle"
+                                ),
+                                iterations=iteration + 1,
+                                final_metrics=dict(
+                                    optimization_metrics(atoms),
+                                    **(diagnostic if _is_pure_frozen_total_pes(atoms) else {}),
+                                ),
+                                atoms=atoms,
+                            )
                         return atoms
             
             iteration += 1
         
         # Maximum iterations reached
+        if _is_pure_frozen_total_pes(atoms):
+            raw_calc = getattr(atoms.calc, "raw_calculator", atoms.calc)
+            raw_calc.last_ts_validation = {
+                "optimizer_converged": False,
+                "index_one_resolved": False,
+                "workflow_success": False,
+                "reason": "maximum_iterations_reached",
+            }
         log_info([f'\n\n{"Maximum Iterations Reached".center(70)}\n\n'],
                 self.output)
         
@@ -887,7 +1182,28 @@ class PRFO(JobABC):
         
         log_info([
             f"\nWrote trajectory to: {traj_file}\n",
-            f"Wrote final TS structure to: {ts_file}\n"
+            (
+                f"Wrote final uncertified candidate to: {ts_file}\n"
+                if v4_numerical else f"Wrote final TS structure to: {ts_file}\n"
+            )
         ], self.output)
-        
+
+        if _is_pure_frozen_total_pes(atoms):
+            final_forces = np.asarray(atoms.get_forces(), dtype=float)
+            _raise_nonmd_failure(
+                atoms, "maximum_iterations_reached", "bounded_nonconvergence", iteration,
+                {
+                    "energy_hartree": float(E_final),
+                    "max_force_hartree_per_angstrom": float(np.max(np.abs(final_forces))),
+                    "rms_force_hartree_per_angstrom": float(np.sqrt(np.mean(final_forces ** 2))),
+                    "optimizer_converged": False,
+                    "index_one_resolved": False,
+                },
+            )
+            raise RuntimeError(
+                "Pure frozen PRFO reached the maximum iteration limit; "
+                "optimizer convergence and the index-one TS postcondition "
+                "were not established."
+            )
+
         return atoms

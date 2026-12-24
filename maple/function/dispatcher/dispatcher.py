@@ -1,15 +1,119 @@
-from typing import List, Union
+from collections.abc import Mapping, MutableMapping
+from dataclasses import dataclass
+from typing import Any, List, Protocol, Union
+import math
 
 from ase import Atoms
 from ..utility import Molecules
 
-from maple.function.timer import timer
 
-class Dispatcher():
-    def __init__(self):
-        pass
+class ParamsCommandControl(Protocol):
+    params: dict[str, Any]
 
-    def __call__(self, commandcontrol: dict, jobtype: int, atoms: Union[Atoms, Molecules, List[Atoms]], output:str, extra:dict=None) -> None:
+
+@dataclass(slots=True)
+class _MappingCommandControl:
+    params: dict[str, Any]
+
+
+def _normalize_command_control(
+    control: ParamsCommandControl | Mapping[str, Any],
+) -> ParamsCommandControl:
+    if isinstance(control, Mapping):
+        return _MappingCommandControl(control if isinstance(control, dict) else dict(control))
+    params = getattr(control, "params", None)
+    if not isinstance(params, MutableMapping):
+        raise TypeError(
+            "commandcontrol must be a mapping or expose mutable mapping params."
+        )
+    normalized = params if isinstance(params, dict) else dict(params)
+    return _MappingCommandControl(normalized)
+
+
+def _apply_v4_irc_threshold_precedence(
+    params, *, explicit, requested_level, method
+):
+    def positive_float(value, *, name):
+        if isinstance(value, bool):
+            raise TypeError(f"{name} must be a finite positive number.")
+        result = float(value)
+        if not math.isfinite(result) or result <= 0.0:
+            raise ValueError(f"{name} must be a finite positive number.")
+        return result
+
+    resolved = {}
+    for key in ("f_max_th", "f_rms_th"):
+        source_value = explicit[key] if key in explicit else params[key]
+        resolved[key] = positive_float(source_value, name=key)
+    level_names = {
+        "extratight", "tight", "medium", "loose", "extraloose", "superloose"
+    }
+    receipt = {
+        "policy": "v4_explicit_over_level",
+        "requested_level": requested_level,
+        "endpoint_localization_candidate_cap": (
+            12 if method in {"hpc", "eulerpc"} else None
+        ),
+    }
+    for key in ("f_max_th", "f_rms_th"):
+        params[key] = resolved[key]
+        source = "explicit" if key in explicit else (
+            f"level:{requested_level}" if requested_level in level_names else "fallback:medium"
+        )
+        receipt[
+            "f_max_hartree_per_angstrom"
+            if key == "f_max_th" else "f_rms_hartree_per_angstrom"
+        ] = float(params[key])
+        receipt["f_max_source" if key == "f_max_th" else "f_rms_source"] = source
+    params["_route2_irc_threshold_receipt"] = receipt
+    return receipt
+
+
+class Dispatcher:
+    def __call__(
+        self, commandcontrol: ParamsCommandControl | Mapping[str, Any], jobtype: str,
+        atoms: Union[Atoms, Molecules, List[Atoms]], output: str, extra: dict | None = None,
+    ) -> object:
+        from .channel import ReportingMode, ThresholdPolicy, prepare_dispatch_request
+        from . import pure_nonmd_status as workflow
+
+        command = _normalize_command_control(commandcontrol)
+        params = command.params
+        request = prepare_dispatch_request(atoms, jobtype, params, extra)
+        reporting = request.family_policy.reporting
+        images = atoms.multiatoms if isinstance(atoms, Molecules) else (
+            atoms if isinstance(atoms, list) else [atoms]
+        )
+        try:
+            self.output = output
+            self.commandcontrol = command
+            if request.threshold_policy is ThresholdPolicy.V4_EXPLICIT_OVER_LEVEL:
+                explicit = {k: params[k] for k in ("f_max_th", "f_rms_th") if k in params}
+                level = params.get("level")
+                self.set_throshould(atoms)
+                params.pop("_route2_irc_threshold_receipt", None)
+                _apply_v4_irc_threshold_precedence(
+                    params, explicit=explicit,
+                    requested_level=str(level).lower() if level not in (None, "") else None,
+                    method=request.normalized_request.method.lower(),
+                )
+                for target in images:
+                    setattr(target, "f_max_th", float(params["f_max_th"]))
+                    setattr(target, "f_rms_th", float(params["f_rms_th"]))
+            else:
+                self.set_throshould(atoms)
+
+            result = self._dispatch_legacy(command, jobtype, atoms, output, extra)
+            if reporting is ReportingMode.NONE:
+                return result
+            result = workflow.check_dispatch_result(request, result, images, jobtype)
+        except Exception as exc:
+            if request.persist_status:
+                workflow.record_dispatch_failure(request, jobtype, atoms, images[0], output, exc)
+            raise
+        return workflow.report_dispatch_result(request, jobtype, atoms, images[0], output, result)
+
+    def _dispatch_legacy(self, commandcontrol: ParamsCommandControl, jobtype: str, atoms: Union[Atoms, Molecules, List[Atoms]], output:str, extra:dict | None=None) -> object:
 
         """
         Dispatches the job based on the job type.
@@ -23,30 +127,54 @@ class Dispatcher():
 
         self.output = output
         self.commandcontrol = commandcontrol
-        self.set_throshould(atoms)
+        params = commandcontrol.params
         if jobtype == 'opt':
             from .optimization import Optimization
 
-            opt = Optimization(output=output, atoms=atoms, params=commandcontrol.params)
+            opt = Optimization(output=output, atoms=atoms, params=params)
             return opt.run()
             
         elif jobtype == 'sp':
             from .sp import SinglePoint
 
-            sp_params = commandcontrol.params if hasattr(commandcontrol, "params") else commandcontrol
+            sp_params = params
 
             # Handle trajectory/multiple structures
             if isinstance(atoms, Molecules):
                 atoms_input = atoms.multiatoms
-                sp = SinglePoint(output=output, atoms=atoms_input, paras=sp_params)
-                sp.run()
+                sp = SinglePoint(
+                    output=output,
+                    atoms=atoms_input,
+                    paras=sp_params,
+                    collection_context=(
+                        extra.get("sp_collection_context")
+                        if isinstance(extra, dict) else None
+                    ),
+                )
+                return sp.run()
             elif isinstance(atoms, list):
-                sp = SinglePoint(output=output, atoms=atoms, paras=sp_params)
-                sp.run()
+                sp = SinglePoint(
+                    output=output,
+                    atoms=atoms,
+                    paras=sp_params,
+                    collection_context=(
+                        extra.get("sp_collection_context")
+                        if isinstance(extra, dict) else None
+                    ),
+                )
+                return sp.run()
             else:
                 # Single structure (backward compatibility)
-                sp = SinglePoint(output=output, atoms=atoms, paras=sp_params)
-                sp.run()
+                sp = SinglePoint(
+                    output=output,
+                    atoms=atoms,
+                    paras=sp_params,
+                    collection_context=(
+                        extra.get("sp_collection_context")
+                        if isinstance(extra, dict) else None
+                    ),
+                )
+                return sp.run()
 
         elif jobtype == 'scan':
             from .scan import Scan
@@ -60,25 +188,27 @@ class Dispatcher():
             if isinstance(atoms, (list, Molecules)):
                 raise NotImplementedError('For scan job, only one Atoms object is allowed.')
 
-            scan = Scan(output=output, atoms=atoms, method=commandcontrol.params.get('method'), constraints=extra['scan'], params=commandcontrol.params)
-            scan.run()
+            method: Any = params.get("method")
+            scan = Scan(output=output, atoms=atoms, method=method, constraints=extra['scan'], params=params)
+            return scan.run()
             
         elif jobtype == 'freq':
             from .frequency import Frequency
-            freq = Frequency(output=output, atoms=atoms, paras=commandcontrol.params)
-            freq.run()
+            freq = Frequency(output=output, atoms=atoms, paras=params)
+            return freq.run()
             
         elif jobtype == 'ts':
             from .ts import TransitionState
             
-            ts = TransitionState(output=output, atoms=atoms, method=commandcontrol.params.get('method'), params=commandcontrol.params)
+            ts = TransitionState(output=output, atoms=atoms, method=params.get('method'), params=params)
             return ts.run()
         
         elif jobtype == 'irc':
             from .irc import IRC
 
-            irc = IRC(output=output, atoms=atoms, method=commandcontrol.params.get('method'), params=commandcontrol.params)
-            irc.run()
+            irc = IRC(output=output, atoms=atoms, method=params.get('method'), params=params)
+            return irc.run()
+
         elif jobtype == 'md':
             from .md.ensemble.nve import NVE
             from .md.ensemble.nvt import NVT
@@ -93,16 +223,16 @@ class Dispatcher():
                     "Provide either 'XYZ <charge> <mult> <path>' or an inline 'charge mult' line before coordinates."
                 )
 
-            ensemble = commandcontrol.params.get('ensemble', 'nve').lower()
+            ensemble = params.get('ensemble', 'nve').lower()
             if ensemble == 'nve':
-                md = NVE(output=output, atoms=atoms, paras=commandcontrol.params)
+                md = NVE(output=output, atoms=atoms, paras=params)
             elif ensemble == 'nvt':
-                md = NVT(output=output, atoms=atoms, paras=commandcontrol.params)
+                md = NVT(output=output, atoms=atoms, paras=params)
             elif ensemble == 'npt':
-                md = NPT(output=output, atoms=atoms, paras=commandcontrol.params)
+                md = NPT(output=output, atoms=atoms, paras=params)
             else:
                 raise ValueError(f"Unknown MD ensemble: '{ensemble}'")
-            md.run()
+            return md.run()
             
         elif jobtype == 'parmfit':
             from .parmfit import Parmfit

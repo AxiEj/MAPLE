@@ -13,26 +13,38 @@ from maple.function.calculator._batch import calculate_batch, _apply_constraints
 from maple.function.calculator._inputs import _state
 
 
-def member_outputs(output, atoms_list, suffixes):
-    """Prepare stable member filenames once, using MAPLE's existing backups."""
-    from maple.function.dispatcher.md.logger import _backup_file
+def member_output_paths(output, count):
+    """Member output filenames of a batch job (``<base>_0001<ext>``, ...)."""
     base, ext = os.path.splitext(output)
-    outputs = [f'{base}_{i + 1:04d}{ext}' for i in range(len(atoms_list))]
+    return [f'{base}_{i + 1:04d}{ext}' for i in range(count)]
+
+
+def member_outputs(output, atoms_list, suffixes, *, exclusive_headers=None):
+    """Prepare numbered logs. Pass a dict for exclusive creation without backups.
+
+    Capture each new header from its open file, not from a later path lookup.
+    """
+    from maple.function.dispatcher.md.logger import _backup_file
+    outputs = member_output_paths(output, len(atoms_list))
     for i, (path, atoms) in enumerate(zip(outputs, atoms_list), start=1):
-        stem = os.path.splitext(path)[0]
-        structure_ext = '.pdb' if atoms.info.get('pdb_template') else '.xyz'
-        filenames = [path] + [stem + suffix if '.' in suffix else stem + suffix + structure_ext
-                              for suffix in suffixes]
-        for filename in filenames:
-            filename = Path(filename)
-            if '*' in filename.name:
-                for existing in filename.parent.glob(filename.name):
-                    _backup_file(existing)
-            else:
-                _backup_file(filename)
+        if exclusive_headers is None:
+            stem = os.path.splitext(path)[0]
+            structure_ext = '.pdb' if atoms.info.get('pdb_template') else '.xyz'
+            filenames = [path] + [stem + suffix if '.' in suffix else stem + suffix + structure_ext
+                                  for suffix in suffixes]
+            for filename in filenames:
+                filename = Path(filename)
+                if '*' in filename.name:
+                    for existing in filename.parent.glob(filename.name):
+                        _backup_file(existing)
+                else:
+                    _backup_file(filename)
         charge, mult = _state(atoms)
-        Path(path).write_text(f'Member {i}\nCharge: {charge:.17g}, '
-                              f'Multiplicity: {int(mult)}\n')
+        with open(path, 'w' if exclusive_headers is None else 'x') as handle:
+            handle.write(f'Member {i}\nCharge: {charge:.17g}, Multiplicity: {int(mult)}\n')
+            if exclusive_headers is not None:
+                handle.flush()
+                exclusive_headers[path] = os.fstat(handle.fileno())
     return outputs
 
 

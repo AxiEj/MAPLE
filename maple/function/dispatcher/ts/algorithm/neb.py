@@ -935,6 +935,7 @@ class NEB(JobABC):
 
         # initial energies / forces for logging & to freeze HEI
         Fp_list, maxfp, hei = self.cineb_forces(images, Es, self.params.k_max, raw_forces)
+        rmsfp = rms_force(Fp_list)
 
         # freeze HEI index for the whole CINEB run
         self._cineb_fixed_hei = hei
@@ -951,21 +952,16 @@ class NEB(JobABC):
             f"CI: {self.params.cineb_f_max_th: .6f}/{self.params.cineb_f_rms_th: .6f}\n"
         ], self.output)
 
-        while iteration < self.params.max_iter:
-            # ===== convergence check at current geometry =====
-            # regular Fp: all internal non-CI images
-            inner_idx = list(range(1, len(images) - 1))
-            regular_flat = []
-            for i in inner_idx:
-                if i == hei:
-                    continue
-                regular_flat.append(Fp_list[i].reshape(-1))
-            Fp_all = np.concatenate(regular_flat) if regular_flat else np.zeros(0, dtype=np.float64)
-
-            # true forces on CI (no projection)
-            F_CI = raw_forces[hei].reshape(-1)
-
-            if driver.ci_should_stop(Fp_all, F_CI):
+        # Evaluate the initial geometry and every accepted step, including
+        # the final one at the iteration limit, exactly once.
+        while True:
+            regular = [
+                Fp_list[i].reshape(-1)
+                for i in range(1, len(images) - 1) if i != hei
+            ]
+            Fp_all = np.concatenate(regular) if regular else np.zeros(0)
+            cineb_converged = driver.ci_should_stop(Fp_all, raw_forces[hei].reshape(-1))
+            if cineb_converged or iteration >= self.params.max_iter:
                 break
 
             # ===== L-BFGS step using CINEB gradient =====
@@ -998,10 +994,8 @@ class NEB(JobABC):
                       f"{maxfp:>11.6f} {rmsfp:>10.6f} {maxF_CI:>10.6f} {rmsF_CI:>10.6f}\n"], self.output)
 
             iteration += 1
-        regular_flat = [Fp_list[i].reshape(-1) for i in range(1, len(images) - 1) if i != hei]
-        Fp_all = np.concatenate(regular_flat) if regular_flat else np.zeros(0)
-        converged = driver.ci_should_stop(Fp_all, raw_forces[hei].reshape(-1))
-        message = (f"\nCINEB converged after {iteration} iterations.\n" if converged else
+
+        message = (f"\nCINEB converged after {iteration} iterations.\n" if cineb_converged else
                    "\nCINEB refinement reached maximum iterations.\n")
         log_info([message], self.output)
 
@@ -1014,22 +1008,56 @@ class NEB(JobABC):
         cineb_hei = base + "_cineb_hei" + ext
         write_xyz(cineb_mep, images, energies=Es, forces=raw_forces)
         write_xyz(cineb_hei, [images[hei]], energies=[Es[hei]], forces=[raw_forces[hei]])
+        from ...pure_nonmd_status import NonMDWorkflowFailure, is_pure_torch_v4
+        v4_candidate = is_pure_torch_v4(images)
+
+        self.results = {
+            'images': images,
+            'energy': np.asarray(Es),
+            'forces': raw_forces,
+            'iterations': iteration,
+            'converged': cineb_converged,
+        }
 
         log_info([
             "\n---------------------------------------------------------------\n",
-            "               INFORMATION ABOUT SADDLE POINT     \n",
+            (
+                "          INFORMATION ABOUT CLIMBING-IMAGE CANDIDATE\n"
+                if v4_candidate
+                else "               INFORMATION ABOUT SADDLE POINT     \n"
+            ),
             "---------------------------------------------------------------\n",
             f"Climbing image                            ....  {hei}\n",
             f"Energy                                    ....  {Es[hei]: .8f} Eh\n",
             f"Max. abs. force                           ....  {maxF_CI: .4e} Eh/Angstrom\n",
             "\n-----------------------------------------\n",
-            "  SADDLE POINT (ANGSTROEM)\n",
+            (
+                "  CLIMBING-IMAGE CANDIDATE (ANGSTROEM)\n"
+                if v4_candidate else "  SADDLE POINT (ANGSTROEM)\n"
+            ),
             "-----------------------------------------\n",
             self.atoms_to_xyz(images[hei])
         ], self.output)
 
+        status = {
+            "converged": cineb_converged,
+            "termination_reason": (
+                "climbing_image_force_criteria_satisfied" if cineb_converged
+                else "maximum_iterations_reached"
+            ),
+            "iterations": iteration,
+            "final_metrics": {
+                "highest_energy_image": hei,
+                "max_projected_force_hartree_per_angstrom": float(maxfp),
+                "rms_projected_force_hartree_per_angstrom": float(rmsfp),
+                "max_climbing_force_hartree_per_angstrom": float(maxF_CI),
+                "rms_climbing_force_hartree_per_angstrom": float(rmsF_CI),
+            },
+            "refinement": None,
+        }
+
         # --- Stage 2: Optional PRFO refinement ---
-        if self.params.refine == 'nebts':
+        if self.params.refine == 'nebts' and cineb_converged:
             from .PRFO import PRFO
 
             # Use CI geometry as TS guess
@@ -1041,7 +1069,12 @@ class NEB(JobABC):
             ts_guess.dp_rms_th = images[0].dp_rms_th
 
             prfo = PRFO(output=self.output, atoms=ts_guess)
-            ts_opt = prfo.run()
+            try:
+                ts_opt = prfo.run()
+            except NonMDWorkflowFailure as exc:
+                status["refinement"] = dict(exc.status)
+                return status
+            status["refinement"] = getattr(ts_opt, "_maple_nonmd_status", None)
 
             E_TS, F_TS = prfo.results["energy"], prfo.results["forces"]
             maxF_TS = np.max(np.linalg.norm(F_TS, axis=1))
@@ -1052,9 +1085,11 @@ class NEB(JobABC):
             Es = list(Es)
             Es.insert(hei + 1, E_TS)
             raw_forces.insert(hei + 1, F_TS)
+            # Images and forces are updated in place; Es is a new list.
+            self.results["energy"] = np.asarray(Es)
 
             nebts_mep = base + "_nebts_mep" + ext
-            nebts_ts = base + "_nebts_ts" + ext
+            nebts_ts = base + ("_nebts_candidate" if v4_candidate else "_nebts_ts") + ext
             write_xyz(nebts_mep, images, energies=Es, forces=raw_forces)
             write_xyz(nebts_ts, [ts_opt], energies=[E_TS], forces=[F_TS])
 
@@ -1069,8 +1104,11 @@ class NEB(JobABC):
             kcal_per_Eh = 627.509
             for i, E in enumerate(Es):
                 dE = (E - Es[0]) * kcal_per_Eh
-                label = " TS" if i == hei + 1 else f"{i:3d}"
-                marker = " <= TS" if i == hei + 1 else (" <= CI" if i == hei else "")
+                candidate_label = " CAND" if v4_candidate else " TS"
+                label = candidate_label if i == hei + 1 else f"{i:3d}"
+                marker = (
+                    " <= CANDIDATE" if v4_candidate else " <= TS"
+                ) if i == hei + 1 else (" <= CI" if i == hei else "")
                 maxF = np.max(np.linalg.norm(raw_forces[i], axis=1))
                 rmsF = np.sqrt(np.mean(np.linalg.norm(raw_forces[i], axis=1) ** 2))
                 log_info([
@@ -1089,11 +1127,7 @@ class NEB(JobABC):
                 f"Wrote TS structure to: {nebts_ts}\n"
             ], self.output)
 
-
-
-        self.results = {'images': images, 'energy': np.asarray(Es), 'forces': raw_forces,
-                        'iterations': iteration, 'converged': converged}
-        return images
+        return status
 
     # ==============================================================
     # IDPP smoothing for initial path
@@ -1508,9 +1542,12 @@ class NEB(JobABC):
             else:
                 log_info([f"   LBFGS {iteration:>4d} {hei:>6d} {dE_hei:>10.6f} {maxfp:>11.6f} {rmsfp:>10.6f}\n"], self.output)
         
-        if iteration == 0 and driver.should_stop(g, self.params.neb_f_max_th, self.params.neb_f_rms_th):
+        neb_converged = driver.should_stop(
+            g, self.params.neb_f_max_th, self.params.neb_f_rms_th
+        )
+        if iteration == 0 and neb_converged:
             log_info(["\nNEB already converged at initial geometry (iteration 0).\n"], self.output)
-        elif iteration == self.params.max_iter:
+        elif not neb_converged:
             log_info(["\nNEB optimization reached maximum iterations.\n"], self.output)
         else:
             log_info([f"\nNEB optimization converged after {iteration} iterations.\n"], self.output)
@@ -1575,13 +1612,54 @@ class NEB(JobABC):
                         'converged': driver.should_stop(g, self.params.neb_f_max_th, self.params.neb_f_rms_th)}
 
         # 3) Optional: CINEB refinement
+        refinement_status = None
         if self.params.refine == 'cineb' or self.params.refine == 'nebts':
-            if iteration == self.params.max_iter:
+            if not neb_converged:
                 log_info([
                     "\nNEB did not converge. Skipping CINEB refinement.\n",
                     "You may try to increase max_iter or check the initial path.\n"
                 ], self.output)
             else:
-                self.restart_run(images, energies=Es)
+                refinement_status = self.restart_run(images, energies=Es)
 
-        return images
+        from ...pure_nonmd_status import (
+            add_v4_outcome_metrics, is_route2_workflow_status_enabled, make_status,
+        )
+        if not is_route2_workflow_status_enabled(images):
+            return images
+        converged = neb_converged
+        reason = "path_force_criteria_satisfied" if converged else "maximum_iterations_reached"
+        if refinement_status is not None:
+            converged = converged and bool(refinement_status["converged"])
+            reason = refinement_status["termination_reason"]
+            if self.params.refine == "nebts" and refinement_status.get("refinement"):
+                ts_status = refinement_status["refinement"]
+                converged = converged and bool(ts_status["converged"])
+                reason = ts_status["termination_reason"]
+        final_metrics = {
+            "highest_energy_image": hei,
+            "max_projected_force_hartree_per_angstrom": float(maxfp),
+            "rms_projected_force_hartree_per_angstrom": float(rmsfp),
+        }
+        add_v4_outcome_metrics(
+            images, final_metrics, path_converged=bool(neb_converged)
+        )
+        return make_status(
+            workflow="ts", method=str(self.params.refine or "neb"),
+            converged=converged, termination_reason=reason,
+            termination_class=(
+                "converged" if converged else (
+                    "validation_failure"
+                    if (self.params.refine == "nebts" and neb_converged
+                        and refinement_status is not None
+                        and refinement_status.get("refinement") is not None
+                        and refinement_status["refinement"].get("termination_class") == "validation_failure")
+                    else "bounded_nonconvergence"
+                )
+            ),
+            iterations=iteration + (
+                int(refinement_status["iterations"]) if refinement_status else 0
+            ),
+            final_metrics=final_metrics,
+            atoms=images, refinement=refinement_status,
+        )

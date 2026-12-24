@@ -11,9 +11,10 @@ from __future__ import annotations
 import numpy as np
 import os
 from dataclasses import dataclass, fields
-from typing import Tuple, Optional, Dict, Tuple as Tup, Literal
+from typing import Callable, Tuple, Optional, Dict, Tuple as Tup, Literal
 from ase import Atoms
 from ..jobABC import JobABC
+from .quantities import FrequencyQuantityResult
 from maple.function.calculator._batch import calculate_batch, hessian_single
 from maple.function.utility import Molecules
 
@@ -38,6 +39,32 @@ CM_TO_M = 1e-2                     # cm⁻¹ -> m⁻¹ conversion factor
 R_GAS = K_B * NA                   # Ideal gas constant (J/mol/K)
 AMU = 1.66053906660e-27            # Atomic mass unit (kg)
 ANG2_TO_M2 = 1e-20                 # Å² -> m² conversion factor
+ELECTRON_VOLT_J = 1.602176634e-19  # Electron volt (J), exact
+HARTREE_TO_EV = 27.211386245988
+HARTREE_J = HARTREE_TO_EV * ELECTRON_VOLT_J
+
+# For a mass-weighted Hessian eigenvalue lambda in energy/(Å² amu),
+# wavenumber = sqrt(|lambda|) * sqrt(energy_J / (AMU * ANG2_TO_M2))
+#              / (2*pi*c), with c converted from m/s to cm/s.
+_ANGULAR_FREQUENCY_TO_WAVENUMBER = 1.0 / (2.0 * np.pi * C * 100.0)
+HARTREE_PER_ANGSTROM2_AMU_TO_CM1 = (
+    np.sqrt(HARTREE_J / (AMU * ANG2_TO_M2))
+    * _ANGULAR_FREQUENCY_TO_WAVENUMBER
+)
+EV_PER_ANGSTROM2_AMU_TO_CM1 = (
+    np.sqrt(ELECTRON_VOLT_J / (AMU * ANG2_TO_M2))
+    * _ANGULAR_FREQUENCY_TO_WAVENUMBER
+)
+
+
+def _eigenvalues_to_wavenumbers(
+    eigenvalues: np.ndarray,
+    conversion_cm1: float,
+) -> np.ndarray:
+    """Convert signed mass-weighted curvatures to signed wavenumbers."""
+    values = np.asarray(eigenvalues)
+    return np.sign(values) * np.sqrt(np.abs(values)) * conversion_cm1
+
 # Grimme (2012), doi:10.1002/chem.201200497: B_av = 10⁻⁴⁴ kg·m².
 GRIMME_BAV_AMU_A2 = 1e-44 / (AMU * ANG2_TO_M2)
 
@@ -237,7 +264,9 @@ class FrequencyBase(JobABC):
         self._print = PrintParams()
 
     # ---------------------- main workflow ----------------------
-    def run(self, hessian=None) -> None:
+    def _execute_hessian(
+        self, hessian_supplier: Callable[[], np.ndarray]
+    ) -> tuple[np.ndarray, np.ndarray, ThermoResults]:
         """
         Execute the full frequency analysis workflow.
 
@@ -251,7 +280,7 @@ class FrequencyBase(JobABC):
         self.log_info([f"Starting frequency analysis calculation, Number of atoms: {len(self.atoms)}"])
 
         try:
-            hessian = self.get_hessian(hessian)
+            hessian = hessian_supplier()
             freqs_cm1, modes_cart = self.compute_frequencies(hessian)
 
             # Handle small imaginary frequencies if requested
@@ -269,10 +298,17 @@ class FrequencyBase(JobABC):
             # verbosity=10: additional summary output with XYZ trajectory
             if self.verbosity == 10:
                 self._write_summary(freqs_cm1, modes_cart, thermo)
+            return freqs_cm1, modes_cart, thermo
 
         except Exception as e:
             self.log_error(f"Frequency analysis failed: {str(e)}")
             raise
+
+    def run(self, hessian=None) -> None:
+        if hessian is None:
+            self._execute_hessian(self.get_hessian)
+        else:
+            self._execute_hessian(lambda: self.get_hessian(hessian))
 
     # ---------------------- helpers ----------------------
     def _parse_device(self, s: str) -> str:
@@ -399,25 +435,13 @@ class FrequencyBase(JobABC):
         # Step 3: Diagonalize mass-weighted Hessian
         evals, evecs_mw = self._eigh(h_mw)
 
-        # Step 4: Convert eigenvalues to frequencies (cm⁻¹)
-        # CRITICAL: Conversion factor for Ha/Angstrom² + amu units
-        # Formula: ν = sqrt(E_h/(amu·Å²)) / (2πc) × 10^8
-        #
-        # Derivation:
-        #   sqrt(Hartree / (amu * Angstrom²))
-        #   = sqrt(4.3597e-18 J / (1.6605e-27 kg * 1e-20 m²))
-        #   = sqrt(2.625e29) s⁻¹
-        #   = 5.124e14 s⁻¹
-        #   Divide by 2πc (in cm/s) and multiply by 10^8:
-        #   = 5.124e14 / (2π * 2.998e10) * 1e8
-        #   = 2721.1383 cm⁻¹
-        #
-        # NOTE: This is different from ORCA's 5140.4867 because:
-        #       - ORCA uses Ha/Bohr² (not Angstrom²)
-        #       - ORCA uses electron mass (not amu)
-        conversion = 2721.1383  # Ha/Angstrom² + amu -> cm⁻¹
-
-        freqs_cm1 = np.sign(evals) * np.sqrt(np.abs(evals)) * conversion
+        # Step 4: Convert eigenvalues to frequencies (cm⁻¹):
+        # nu = sqrt(|lambda| E_h / (amu A^2)) / (2 pi c), i.e. 2720.2286 cm^-1
+        # per sqrt(Hartree/(amu A^2)) from the CODATA constants above.  The
+        # former literal 2721.1383 equals 100 x (eV per Hartree): +0.0334 %.
+        freqs_cm1 = _eigenvalues_to_wavenumbers(
+            evals, HARTREE_PER_ANGSTROM2_AMU_TO_CM1
+        )
 
         # Step 5: Transform eigenvectors back to Cartesian coordinates
         modes_cart = evecs_mw.T * inv_sqrt_m[None, :]
@@ -491,8 +515,9 @@ class FrequencyBase(JobABC):
 
         # This conversion is only valid for mass-weighted systems
         # Using it here gives incorrect results - use MW method instead!
-        conversion = 2721.1383  # Ha/Angstrom² -> cm⁻¹ (assumes unit mass)
-        freqs_cm1 = np.sign(evals) * np.sqrt(np.abs(evals)) * conversion
+        freqs_cm1 = _eigenvalues_to_wavenumbers(
+            evals, HARTREE_PER_ANGSTROM2_AMU_TO_CM1
+        )
 
         modes_cart = evecs.T
         return freqs_cm1, modes_cart
@@ -1107,6 +1132,229 @@ class MWFrequency(FrequencyBase):
         return self._compute_mw(hessian_matrix)
 
 
+class PureFrozenMWFrequency(FrequencyBase):
+    """Internal-mode analysis for the pure frozen total-PES workflow.
+
+    The calculator's Hessian evaluation record carries its own eV-family
+    units (eV/A^2); this job converts it explicitly, independently of the
+    calculator's Hartree ASE results.
+    """
+
+    def _bind_evaluation(self, evaluation, analysis) -> None:
+        self.hessian_evaluation = evaluation
+        self.mode_analysis = analysis
+        calc = self.atoms.calc
+        raw_calc = getattr(calc, "raw_calculator", calc)
+        if raw_calc is None:
+            raise RuntimeError("pure frozen frequency evaluation lost its calculator.")
+        raw_calc.last_frequency_mode_analysis = analysis
+
+    def get_hessian(self) -> np.ndarray:
+        calc = self.atoms.calc
+        from maple.function.calculator.route2 import (
+            is_pure_mace_polar_workflow_calculator,
+        )
+
+        if not is_pure_mace_polar_workflow_calculator(calc):
+            raise RuntimeError(
+                "pure frozen frequency workflow requires the registered "
+                "PureMACEPolarDDXCalculator"
+            )
+        evaluation = calc.get_hessian_evaluation(self.atoms)
+        from maple.solvation.derivatives.molecular_modes import (
+            analyze_hessian_evaluation,
+        )
+
+        analysis = analyze_hessian_evaluation(self.atoms, evaluation)
+        self._bind_evaluation(evaluation, analysis)
+        return evaluation.hessian_eV_per_A2
+
+    def run_prepared(self, evaluation, analysis):
+        """Run the normal MW lifecycle from an already-acquired evaluation."""
+
+        def prepared_hessian() -> np.ndarray:
+            self._bind_evaluation(evaluation, analysis)
+            return evaluation.hessian_eV_per_A2
+
+        return self._execute_hessian(prepared_hessian)
+
+    def compute_frequencies(self, hessian_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        analysis = getattr(self, "mode_analysis", None)
+        if analysis is None:
+            raise RuntimeError("pure frozen Hessian evaluation was not analyzed.")
+        eigenvalues = analysis.eigenvalues_eV_per_A2_amu
+        frequencies = _eigenvalues_to_wavenumbers(
+            eigenvalues,
+            EV_PER_ANGSTROM2_AMU_TO_CM1,
+        )
+        return frequencies, analysis.modes_cartesian
+
+    def _write_output(self, freqs, modes, thermo) -> None:
+        super()._write_output(freqs, modes, thermo)
+        analysis = self.mode_analysis
+        with open(self.output, "a", encoding="utf-8") as stream:
+            stream.write("\n" + "=" * 70 + "\n")
+            stream.write("PURE FROZEN SOLUTION-PES MODE DIAGNOSTICS\n")
+            stream.write("=" * 70 + "\n")
+            from maple.solvation.derivatives.molecular_modes import (
+                hessian_numerical_summary,
+            )
+
+            stream.write(hessian_numerical_summary(self.hessian_evaluation) + "\n")
+            stream.write(
+                f"Rigid rank: {analysis.rigid_rank}; internal modes: "
+                f"{analysis.internal_dimension}\n"
+            )
+            if analysis.uncertainty_eV_per_A2_amu is None:
+                stream.write(
+                    "Numerical uncertainty unavailable; modes are not certified "
+                    "as positive or negative.\n"
+                )
+            else:
+                stream.write(
+                    f"{analysis.uncertainty_label}: "
+                    f"{analysis.uncertainty_eV_per_A2_amu:.8e} eV/A^2/amu\n"
+                )
+            stream.write(
+                "Mode statuses: " + ", ".join(analysis.statuses) + "\n"
+            )
+            stream.write(
+                "WARNING: These are curvature diagnostics for the frozen-source "
+                "solution PES. The inherited ideal-gas RRHO translational, "
+                "rotational, and standard-state terms do not constitute a full "
+                "solution free energy.\n"
+            )
+
+
+class PureTorchV4FrequencyQuantities:
+    """V4-only physical and Cartesian quantities from one analytic Hessian."""
+
+    def __init__(
+        self, *, output: str, atoms: Atoms, method: str,
+        temperature: float, pressure_kpa: float, ilowfreq: int, device: str,
+        deprecated_alias: str | None = None,
+    ):
+        self.output = output
+        self.atoms = atoms
+        self.method = method
+        self.deprecated_alias = deprecated_alias
+        self.temperature = temperature
+        self.pressure_kpa = pressure_kpa
+        self.ilowfreq = ilowfreq
+        self.device = device
+        self.verbosity = 1
+        self.treat_imag_as_real = False
+        self._print = PrintParams()
+
+    @staticmethod
+    def _write_cartesian(stream, result) -> None:
+        stream.write("\n" + "=" * 70 + "\n")
+        stream.write("CARTESIAN CURVATURE DIAGNOSTIC\n")
+        stream.write("=" * 70 + "\n")
+        stream.write("Stored operator: symmetrized full Cartesian Hessian\n")
+        stream.write("Eigenvalue unit: eV/angstrom^2\n")
+        stream.write("Eigenvector basis: full Cartesian 3N\n")
+        stream.write("Thermochemistry available: false\n")
+        stream.write(
+            "Raw maximum antisymmetry diagnostic: "
+            f"{result.raw_maximum_antisymmetry_eV_per_A2:.12e} eV/angstrom^2\n"
+        )
+        stream.write(
+            "Computed-operator QA: "
+            f"passed={str(result.computed_operator_quality_passed).lower()}, "
+            f"normalized residual={result.normalized_eigenpair_residual:.12e}, "
+            f"orthogonality defect={result.eigenvector_orthogonality_defect:.12e}, "
+            f"gate={result.quality_gate:.12e}\n"
+        )
+        stream.write(
+            "Independent Hessian uncertainty: unavailable; "
+            "interval certification: unavailable\n"
+        )
+        stream.write("Cartesian Hessian eigenvalues:\n")
+        for index, value in enumerate(result.eigenvalues_eV_per_A2):
+            stream.write(f"  {index:5d} {value: .12e}\n")
+        stream.write("Cartesian Hessian eigenvectors (columns):\n")
+        np.savetxt(stream, result.eigenvectors_cartesian, fmt="% .12e")
+
+    def run(self):
+        from maple.solvation.derivatives.computed_stationary import _array_sha256
+
+        from .quantities import (
+            PhysicalMassWeightedResult,
+            analyze_cartesian_curvature,
+        )
+
+        calculator = getattr(self.atoms.calc, "raw_calculator", self.atoms.calc)
+        if calculator is None:
+            raise RuntimeError("V4 frequency quantities require a calculator.")
+        context = calculator.get_identified_hessian_evaluation(self.atoms)
+        cartesian = analyze_cartesian_curvature(self.atoms, context)
+        masses_snapshot = np.array(
+            self.atoms.get_masses(), dtype=np.float64, copy=True
+        )
+        physical = None
+        if self.method == "both":
+            from maple.solvation.derivatives.molecular_modes import (
+                analyze_hessian_evaluation,
+            )
+
+            analysis = analyze_hessian_evaluation(self.atoms, context.evaluation)
+            mw_job = PureFrozenMWFrequency(
+                output=self.output,
+                atoms=self.atoms,
+                temperature=self.temperature,
+                pressure_kpa=self.pressure_kpa,
+                ilowfreq=self.ilowfreq,
+                device=self.device,
+            )
+            mw_job.verbosity = self.verbosity
+            mw_job._print = self._print
+            frequencies, modes, thermo = mw_job.run_prepared(
+                context.evaluation, analysis
+            )
+            with open(self.output, "a", encoding="utf-8") as stream:
+                stream.write(
+                    "\nPHYSICAL MASS-WEIGHTED FREQUENCY AND THERMOCHEMISTRY\n"
+                )
+            physical = PhysicalMassWeightedResult(
+                frequencies_cm1=frequencies,
+                modes_cartesian=modes,
+                eigenvalues_eV_per_A2_amu=(
+                    analysis.eigenvalues_eV_per_A2_amu
+                ),
+                rigid_rank=int(analysis.rigid_rank),
+                interval_statuses=tuple(analysis.statuses),
+                uncertainty_eV_per_A2_amu=(
+                    analysis.uncertainty_eV_per_A2_amu
+                ),
+                thermochemistry=tuple(
+                    (field.name, float(getattr(thermo, field.name)))
+                    for field in fields(thermo)
+                ),
+                masses_amu=masses_snapshot,
+                mass_sha256=_array_sha256(masses_snapshot),
+                hessian_sha256=cartesian.hessian_sha256,
+                evaluation_sha256=cartesian.evaluation_sha256,
+                temperature_K=float(mw_job.temperature),
+                pressure_kPa=float(mw_job.pressure_kpa),
+                ilowfreq=int(mw_job.ilowfreq),
+                omega0_cm1=float(mw_job.omega0_cm1),
+                nu_floor_cm1=float(mw_job.nu_floor_cm1),
+                symmetry_number=int(mw_job.symmetry_number),
+            )
+            mode = "a"
+        else:
+            mode = "w"
+        with open(self.output, mode, encoding="utf-8") as stream:
+            self._write_cartesian(stream, cartesian)
+        return FrequencyQuantityResult(
+            canonical_method=self.method,
+            cartesian_curvature=cartesian,
+            physical_mass_weighted=physical,
+            deprecated_alias=self.deprecated_alias,
+        )
+
+
 class NonMWFrequency(FrequencyBase):
     """
     Non-mass-weighted frequency analysis.
@@ -1164,6 +1412,45 @@ class BothFrequency(FrequencyBase):
             self._write_summary(nonmw["freqs_cm1"], nonmw["modes_cart"], nonmw["thermo"],
                                 mode="a", title="NON-MASS-WEIGHTED ANALYSIS")
 
+def route2_frequency_outcome(result, raw_calc):
+    """Status fields of one Route-2 FREQ job from its result and calculator.
+
+    Returns ``(final_metrics, converged, termination_reason,
+    termination_class)``.  A V4/V5 quantity record carries its own metrics; the
+    mass-weighted path reads the calculator's last mode analysis and Hessian
+    record, so a caller running several structures must call this right
+    after each structure's job.
+    """
+    final_metrics = {}
+    if isinstance(result, FrequencyQuantityResult):
+        final_metrics.update(result.to_final_metrics())
+        if not result.cartesian_curvature.computed_operator_quality_passed:
+            return (final_metrics, False, "computed_operator_qa_failed",
+                    "validation_failure")
+        return final_metrics, True, "calculation_completed", None
+    analysis = getattr(raw_calc, "last_frequency_mode_analysis", None)
+    if analysis is not None:
+        final_metrics.update({
+            "rigid_rank": int(analysis.rigid_rank),
+            "internal_mode_count": int(analysis.internal_dimension),
+            "resolved_negative_count": int(analysis.resolved_negative_count),
+            "resolved_positive_count": int(analysis.resolved_positive_count),
+            "uncertain_count": int(analysis.uncertain_count),
+            "eigenvalues_eV_per_A2_amu": [
+                float(value) for value in analysis.eigenvalues_eV_per_A2_amu
+            ],
+        })
+    evaluation = getattr(raw_calc, "last_hessian_evaluation", None)
+    if evaluation is not None:
+        final_metrics["hessian_eV_per_A2"] = (
+            np.asarray(
+                evaluation.hessian_eV_per_A2,
+                dtype=np.float64,
+            ).tolist()
+        )
+    return final_metrics, True, "calculation_completed", None
+
+
 # ======================================================================
 # Front driver 
 # ======================================================================
@@ -1174,6 +1461,10 @@ class Frequency:
         self.params = params if params is not None else FrequencyParams()
         if isinstance(paras, dict):
             user = _select_subdict(paras, ("freq", "frequency", "frequency_analysis"))
+            if "deprecated_alias" in _lower_keys(user):
+                raise ValueError(
+                    "deprecated_alias is derived internally and cannot be supplied."
+                )
             _update_dataclass_from_dict(self.params, user)
 
         # ---- Back-compat: map legacy 'mode' -> 'method' if present ----
@@ -1204,51 +1495,116 @@ class Frequency:
             raise ValueError("temperature must be > 0 K")
         if float(self.params.pressure_kpa) <= 0:
             raise ValueError("pressure_kpa must be > 0 kPa")
-        if str(self.params.method).lower() not in ("mw", "nonmw", "both"):
-            raise ValueError('method must be one of: "mw", "nonmw", "both"')
+        if str(self.params.method).lower() not in (
+            "mw", "nonmw", "both", "cartesian-curvature"
+        ):
+            raise ValueError(
+                'method must be one of: "mw", "nonmw", "both", '
+                '"cartesian-curvature"'
+            )
 
      
   
 
     def _run_single(self, atoms, output, hessian=None):
-        method = self.params.method.lower()
-
-        common_kwargs = dict(
-            output=output,
-            atoms=atoms,
-            temperature=self.params.temperature,
-            pressure_kpa=self.params.pressure_kpa,
-            ilowfreq=self.params.ilowfreq,
-            device=self.params.device,
-            batch_size=self.params.batch_size
+        from maple.function.calculator.route2 import (
+            is_pure_mace_polar_workflow_calculator,
+        )
+        from ..pure_nonmd_status import is_pure_torch_v4
+        from maple.function.route2_smd_profiles import (
+            normalize_frequency_method_request,
         )
 
-        if method == "both":
-            job = BothFrequency(**common_kwargs)
+        pure_frozen_workflow = is_pure_mace_polar_workflow_calculator(atoms.calc)
+        pure_torch_v4 = is_pure_torch_v4(atoms)
+        frequency_request = normalize_frequency_method_request(
+            self.params.method, pure_torch_v4=pure_torch_v4
+        )
+        method = frequency_request.canonical_method
+        if pure_frozen_workflow:
+            if method != "mw" and not (
+                pure_torch_v4 and method in {"cartesian-curvature", "both"}
+            ):
+                raise ValueError(
+                    "pure frozen total-PES FREQ requires method='mw'."
+                )
+            if bool(self.params.treat_imag_as_real):
+                raise ValueError(
+                    "pure frozen total-PES FREQ forbids treat_imag_as_real; "
+                    "raw mode signs and uncertainty must be preserved."
+                )
+
+        if pure_torch_v4 and method in {"cartesian-curvature", "both"}:
+            job = PureTorchV4FrequencyQuantities(
+                method=method,
+                deprecated_alias=frequency_request.deprecated_alias,
+                output=output,
+                atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq,
+                device=self.params.device,
+            )
+        elif pure_frozen_workflow:
+            job = PureFrozenMWFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+            )
+        elif method == "both":
+            job = BothFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+                batch_size=self.params.batch_size,
+            )
         elif method == "nonmw":
-            job = NonMWFrequency(**common_kwargs)
+            job = NonMWFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+                batch_size=self.params.batch_size,
+            )
         else:  # "mw"
-            job = MWFrequency(**common_kwargs)
+            job = MWFrequency(
+                output=output, atoms=atoms,
+                temperature=self.params.temperature,
+                pressure_kpa=self.params.pressure_kpa,
+                ilowfreq=self.params.ilowfreq, device=self.params.device,
+                batch_size=self.params.batch_size,
+            )
         job.verbosity = int(self.params.verbose)
         job.treat_imag_as_real = bool(self.params.treat_imag_as_real)
         # pass print-layer params if available
         if hasattr(self, "print_params"):
             job._print = self.print_params
-        job.run(hessian=hessian)
-        return job.results
+        # Route-2 jobs return their quantity record; estimators publish job.results.
+        self._last_job_result = job.run() if hessian is None else job.run(hessian=hessian)
+        self.mode_analysis = getattr(job, "mode_analysis", None)
+        return getattr(job, "results", None)
 
 
-    def run(self) -> None:
+    def run(self) -> FrequencyQuantityResult | None:
         with timer("Frequency Calculation"):
             if not isinstance(self.atoms, (list, Molecules)):
                 self.results = self._run_single(self.atoms, self.output)
-                return
+                return self._last_job_result
             from collections import OrderedDict
             from pathlib import Path
             from ..optimization.algorithm._common import member_outputs
             from ..md.logger import _backup_file
 
             atoms_list = self.atoms.multiatoms if isinstance(self.atoms, Molecules) else self.atoms
+            from maple.function.calculator.route2 import is_pure_mace_polar_workflow_calculator
+            if any(is_pure_mace_polar_workflow_calculator(a.calc) for a in atoms_list):
+                if self._route2_member_batch(atoms_list):
+                    return self._run_route2_members(atoms_list)
+                raise NotImplementedError(
+                    "Route-2 pure total-PES FREQ evaluates one molecule per job."
+                )
             outputs = member_outputs(self.output, atoms_list, ())
             for output in outputs:
                 _backup_file(Path(os.path.splitext(output)[0] + '.sum'))
@@ -1266,8 +1622,88 @@ class Frequency:
                         file.flush()
                 file.write(f'Frequency analysis completed for {len(atoms_list)} members.\n')
 
+    @staticmethod
+    def _route2_member_batch(atoms_list) -> bool:
+        """Whether every structure uses one calculator of a member-batch profile."""
+        from maple.function.route2_smd_profiles import route2_member_batch_allowed
+
+        calc = atoms_list[0].calc
+        if any(atoms.calc is not calc for atoms in atoms_list):
+            return False
+        raw = getattr(calc, "raw_calculator", calc)
+        spec = getattr(raw, "profile_spec", None)
+        return spec is not None and route2_member_batch_allowed(spec, "freq")
+
+    def _run_route2_members(self, atoms_list):
+        """V5 member batch: one single-structure Route-2 FREQ per member.
+
+        Members run one after another; each Hessian keeps the V5 row-batched
+        (or force-difference fallback) evaluation of a single structure.  A
+        failing member gets the execution-failure status a single job
+        records, and the next member still runs.
+        """
+        from pathlib import Path
+        from ..optimization.algorithm._common import member_outputs
+        from ..md.logger import _backup_file
+        from ..pure_nonmd_status import MemberBatchResult, make_status
+        from maple.function.route2_smd_profiles import (
+            normalize_frequency_method_request,
+        )
+        from maple.solvation.coupling.state_equation import geometry_sha256
+
+        method = normalize_frequency_method_request(
+            self.params.method, pure_torch_v4=True
+        ).canonical_method
+        outputs = member_outputs(self.output, atoms_list, ())
+        for output in outputs:
+            _backup_file(Path(os.path.splitext(output)[0] + '.sum'))
+        self.results = [None] * len(atoms_list)
+        statuses = []
+        with open(self.output, 'a') as file:
+            for index, (atoms, output) in enumerate(zip(atoms_list, outputs)):
+                raw_calc = getattr(atoms.calc, "raw_calculator", atoms.calc)
+                try:
+                    self.results[index] = self._run_single(atoms, output)
+                    result = self._last_job_result
+                    evaluation = getattr(raw_calc, "last_hessian_evaluation", None)
+                    if not isinstance(result, FrequencyQuantityResult) and (
+                        evaluation is None
+                        or evaluation.geometry_sha256 != geometry_sha256(atoms)
+                    ):
+                        raise RuntimeError(
+                            "Member Hessian record does not belong to this member."
+                        )
+                    metrics, converged, reason, termination_class = (
+                        route2_frequency_outcome(result, raw_calc)
+                    )
+                    status = make_status(
+                        workflow="freq", method=method, converged=converged,
+                        termination_reason=reason,
+                        termination_class=termination_class,
+                        iterations=0, final_metrics=metrics, atoms=atoms,
+                    )
+                    note = "frequency analysis completed"
+                except Exception as exc:
+                    # Same record as a failed single-structure FREQ job.
+                    status = make_status(
+                        workflow="freq", method=method, converged=False,
+                        termination_reason="exception", iterations=0,
+                        final_metrics={
+                            "error_type": type(exc).__name__, "error": str(exc),
+                        },
+                        atoms=atoms, executed=False,
+                        termination_class="execution_failure",
+                    )
+                    note = f"frequency analysis failed ({type(exc).__name__}: {exc})"
+                statuses.append(status)
+                file.write(f'Member {index + 1}: {note}; output: {output}\n')
+                file.flush()
+            file.write(f'Frequency analysis finished for {len(atoms_list)} members.\n')
+        return MemberBatchResult(tuple(outputs), tuple(statuses))
+
 # Public API
 __all__ = [
-    'FrequencyBase', 'MWFrequency', 'NonMWFrequency', 'BothFrequency', 'ThermoResults',
+    'FrequencyBase', 'MWFrequency', 'PureFrozenMWFrequency',
+    'PureTorchV4FrequencyQuantities', 'NonMWFrequency', 'BothFrequency', 'ThermoResults',
     'FrequencyParams', 'PrintParams', 'FrequencyDriver'
 ]

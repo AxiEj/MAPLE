@@ -5,12 +5,27 @@ import shutil
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Protocol
 
 import ase
 from ase import Atoms
 
+from ..route2_smd_profiles import (
+    pure_macepolar_allows_charged,
+    route2_max_molecular_mass_da,
+    resolve_route2_smd_profile,
+    Route2SMDProfileSpec,
+    route2_smd_profiles_for_provider,
+    validate_route2_smd_profile,
+    validate_route2_smd_response_mode,
+)
+from ..route2_solvents import normalize_route2_solvent_name
+from ..route2_model_contracts import (
+    route2_model_family_label,
+    validate_route2_input_model_family,
+)
 from .calculator_base import (
+    _IMPLICIT_SOLVENT_FACTORY_TOKEN,
     atoms_has_pbc,
     get_registered_calculator,
     import_calculator_plugin,
@@ -25,6 +40,11 @@ HF_MODEL_REVISION = 'd5d8eb902246fb3f0e3b24e0d4bbcdc12f12e816'
 _COMMON_MODEL_OPTION_KEYS = {'module', 'hessian'}
 
 # Historical public names map to the current artifact and metadata identities.
+_MACE_POLAR_ALIASES = {
+    'macepols': 'mace-polar-1s',
+    'macepolm': 'mace-polar-1m',
+    'macepoll': 'mace-polar-1l',
+}
 MODEL_ALIASES = {
     'aimnet2nse': 'aimnet2-nse',
     'maceoff23s': 'mace-off-23s',
@@ -32,15 +52,17 @@ MODEL_ALIASES = {
     'maceoff23l': 'mace-off-23l',
     'egret': 'egret-1s',
     'maceomol': 'mace-omol-0',
-    'macepols': 'mace-polar-1s',
-    'macepolm': 'mace-polar-1m',
-    'macepoll': 'mace-polar-1l',
+    **_MACE_POLAR_ALIASES,
     'fennix-bio1s': 'fennix-bio-1s',
     'fennix-bio1m': 'fennix-bio-1m',
     'so3lr-t-s': 'so3lr-tauri-s',
     'so3lr-t-m': 'so3lr-tauri-m',
     'so3lr-t-l': 'so3lr-tauri-l',
 }
+
+
+class TextLogSink(Protocol):
+    def __call__(self, text: str) -> None: ...
 
 
 # Static seed map: builtin name → module that registers the calculator class.
@@ -73,9 +95,15 @@ _BUILTIN_NAME_TO_MODULE = {
     'egret-1s': 'maple.function.calculator.mace._mace_calculator',
     'egret-1t': 'maple.function.calculator.mace._mace_calculator',
     'mace-omol-0': 'maple.function.calculator.mace._mace_general_calculator',
-    'mace-polar-1s': 'maple.function.calculator.mace._macepol_calculator',
-    'mace-polar-1m': 'maple.function.calculator.mace._macepol_calculator',
-    'mace-polar-1l': 'maple.function.calculator.mace._macepol_calculator',
+    # Explicit Route-2 SMD requests retain the compact names for the official
+    # upstream checkpoint.  Ordinary requests resolve those historical aliases
+    # to the mainline native calculators at discovery time.
+    'macepols': 'maple.function.calculator.mace._macepol_calculator',
+    'macepolm': 'maple.function.calculator.mace._macepol_calculator',
+    'macepoll': 'maple.function.calculator.mace._macepol_calculator',
+    'mace-polar-1s': 'maple.function.calculator.mace._macepol_native_calculator',
+    'mace-polar-1m': 'maple.function.calculator.mace._macepol_native_calculator',
+    'mace-polar-1l': 'maple.function.calculator.mace._macepol_native_calculator',
     'fennix-bio-1s': 'maple.function.calculator.fennol._fennol_calculator',
     'fennix-bio-1m': 'maple.function.calculator.fennol._fennol_calculator',
     'grace-off-1s': 'maple.function.calculator.grace._grace_calculator',
@@ -153,8 +181,14 @@ class SetCalculator:
         solvent: str = 'None',
         model_options: Optional[dict] = None,
         solvation_options: Optional[dict] = None,
+        charge_options: Optional[dict] = None,
+        log_sink: TextLogSink | None = None,
     ) -> None:
+        if log_sink is not None and not callable(log_sink):
+            raise TypeError('log_sink must be callable or None.')
         self.output = output
+        self._log_sink = log_sink
+        self._log_sink_error: BaseException | None = None
         self.model = str(model).strip().lower()
         self.d4 = d4
         self.device = device
@@ -162,13 +196,18 @@ class SetCalculator:
         self.implicit = normalize_none_option(implicit)
         self.solvent = normalize_none_option(solvent)
         self.model_options = _normalize_model_options(model_options)
-        self.solvation_options = solvation_options or {}
+        atom_info = getattr(atoms, 'info', {}) if atoms is not None else {}
+        if solvation_options is None:
+            solvation_options = atom_info.get('_maple_solvation_options', {})
+        if charge_options is None:
+            charge_options = atom_info.get('_maple_charge_options', {})
+        self.solvation_options = dict(solvation_options)
+        self.charge_options = dict(charge_options)
         self._model_error_logged = False
 
     def set_calculator(self) -> ase.calculators.calculator.Calculator:
         try:
-            calculator = self._build_calculator()
-            return calculator
+            return self._build_calculator()
         except Exception as exc:
             if not self._model_error_logged:
                 self._log_model_error(
@@ -180,7 +219,22 @@ class SetCalculator:
 
     def _build_calculator(self) -> ase.calculators.calculator.Calculator:
         requested_name = self.model
-        self._validate_solvent_config()
+        profile = self._validate_solvent_config()
+        if profile is not None and profile.execution_route != "legacy-additive-correction":
+            from . import route2
+
+            if profile.execution_route == "pure-torch-analytic-total-pes":
+                factory = route2.PureMACEPolarTorchCalculator
+                describe = route2.torch_workflow_info
+            else:
+                factory = route2.PureMACEPolarDDXCalculator
+                describe = route2.ddx_workflow_info
+            calculator = factory(
+                atoms=self.atoms, solvent=self.solvent, device=self.device,
+                model=requested_name, profile_spec=profile,
+            )
+            self.log_info(describe(profile, getattr(calculator, "device", self.device)))
+            return calculator
 
         cls = self._discover_calculator_class(requested_name)
         name = self.model
@@ -221,6 +275,16 @@ class SetCalculator:
 
         resolved_path_str = str(resolved_model_path) if resolved_model_path is not None else None
         kwargs = cls.build_kwargs_from_options(name, options, resolved_model_path=resolved_path_str)
+        if self.implicit == 'smd':
+            kwargs.update(
+                cls.build_implicit_solvent_kwargs(
+                    self.solvation_options,
+                )
+            )
+            kwargs['_implicit_solvent_factory_token'] = (
+                _IMPLICIT_SOLVENT_FACTORY_TOKEN
+            )
+
 
         calculator = cls(
             device=self.device,
@@ -229,6 +293,16 @@ class SetCalculator:
             solvent=self.solvent,
             **kwargs,
         )
+        if self.implicit == 'smd':
+            from .extra_correction.implicit import ImplicitSolvationCorrection
+
+            calculator.solvent_correction = ImplicitSolvationCorrection(
+                self.atoms,
+                self.charge_options,
+                self.solvation_options,
+                output=self.output,
+            )
+            calculator.chargecalc = None
 
         self._apply_hessian_mode(calculator)
         return calculator
@@ -247,11 +321,18 @@ class SetCalculator:
             _plugins_loaded_from_env = True
 
         normalized = name.lower()
+        compact = _compact_model_name(normalized)
+        if compact in _MACE_POLAR_ALIASES:
+            # Select before registry lookup: both implementations may already
+            # be loaded, and their import order must not affect a calculation.
+            normalized = compact if self.implicit == 'smd' else _MACE_POLAR_ALIASES[compact]
+            builtin_name = normalized
+        else:
+            builtin_name = _builtin_canonical_name(normalized)
         module_override = self.model_options.get('module')
         if module_override:
             import_calculator_plugin(str(module_override))
         else:
-            builtin_name = _builtin_canonical_name(normalized)
             builtin_module = _BUILTIN_NAME_TO_MODULE.get(builtin_name)
             if builtin_module is not None:
                 importlib.import_module(builtin_module)
@@ -263,7 +344,6 @@ class SetCalculator:
         except KeyError:
             pass
 
-        builtin_name = _builtin_canonical_name(normalized)
         if builtin_name is not None and builtin_name != normalized:
             importlib.import_module(_BUILTIN_NAME_TO_MODULE[builtin_name])
             cls = get_registered_calculator(builtin_name)
@@ -272,37 +352,165 @@ class SetCalculator:
 
         raise ValueError(f"Unsupported model: '{name}'.")
 
-    def _validate_solvent_config(self) -> None:
+    def _validate_solvent_config(self) -> Route2SMDProfileSpec | None:
         self.implicit, self.solvent = validate_implicit_solvent_choice(
-            self.implicit, self.solvent
+            self.implicit,
+            self.solvent,
         )
         if self.implicit == 'none':
             return
 
-        if self.implicit != 'gbsa':
+        configured_method = str(
+            self.solvation_options.get('method', '')
+        ).strip().lower()
+        if configured_method != self.implicit:
             raise ValueError(
-                "Unsupported implicit solvation method: "
-                f"'{self.implicit}'. Supported experimental method: gbsa."
+                "Implicit-solvent selector mismatch: "
+                f"implicit={self.implicit!r}, solv.method={configured_method!r}."
             )
-
         if self.solvation_options.get('experimental') is not True:
             raise ValueError(
-                "Implicit GB-polar/QEq solvation is experimental and disabled "
-                "by default. Add experimental=true in #solv(...) to request "
-                "energy-only use."
+                "Implicit solvation is an uncertified research path; "
+                "set experimental=true explicitly."
             )
-
-        if self.model_options.get('hessian') is not None:
-            raise ValueError(
-                "Experimental implicit GB-polar solvation does not support "
-                "Hessian/HVP workflows."
-            )
-
         if self.atoms is not None and atoms_has_pbc(self.atoms):
             raise ValueError(
-                "Experimental implicit GB-polar solvation is non-periodic only; "
+                "Implicit solvation is non-periodic only; "
                 "remove #pbc or use a periodic solvent backend."
             )
+
+        if self.implicit == 'gbsa':
+            configured_solvent = normalize_none_option(
+                self.solvation_options.get('implicit', self.solvent)
+            )
+            if configured_solvent != self.solvent:
+                raise ValueError(
+                    "Implicit-solvent selector mismatch: "
+                    f"solvent={self.solvent!r}, "
+                    f"solv.implicit={configured_solvent!r}."
+                )
+            provider = normalize_none_option(
+                self.solvation_options.get('provider')
+            )
+            if provider not in {'none', 'maple'}:
+                raise ValueError(
+                    "method=gbsa uses MAPLE's built-in experimental provider; "
+                    "omit provider or use provider=maple."
+                )
+            if self.model_options.get('hessian') is not None:
+                raise ValueError(
+                    "Experimental implicit GB-polar solvation does not support "
+                    "Hessian/HVP workflows."
+                )
+            return
+
+        if self.implicit != 'smd':
+            raise ValueError(
+                "Unsupported implicit solvation method: "
+                f"{self.implicit!r}; expected 'gbsa' or 'smd'."
+            )
+        self.solvent = normalize_route2_solvent_name(self.solvent)
+        configured_solvent = normalize_route2_solvent_name(
+            self.solvation_options.get('implicit', self.solvent)
+        )
+        if configured_solvent != self.solvent:
+            raise ValueError(
+                "Implicit-solvent selector mismatch: "
+                f"solvent={self.solvent!r}, "
+                f"solv.implicit={configured_solvent!r}."
+            )
+        self.solvation_options['implicit'] = configured_solvent
+        if self.atoms is None:
+            raise ValueError("Implicit solvation requires one molecule.")
+        if self.implicit == 'smd':
+            from .extra_correction.implicit.route2_domain import (
+                validate_route2_domain,
+            )
+
+            if self.d4:
+                raise ValueError("Route 2 v1 does not compose D4.")
+            if self.model_options.get('hessian') is not None:
+                raise ValueError(
+                    "Route 2 SMD does not provide a solution-phase Hessian."
+                )
+            if self.charge_options:
+                raise ValueError(
+                    "Route 2 obtains its electrostatic source from the selected "
+                    "electronic-model adapter; remove #charge(...). MOL2 partial "
+                    "charges are ignored."
+                )
+            provider = str(
+                self.solvation_options.get('provider', 'pcmsolver')
+            ).lower()
+            if provider not in {'pcmsolver', 'pyddx', 'fc-aswig', 'torch'}:
+                raise ValueError(
+                    "Route 2 provider must be pcmsolver, pyddx, fc-aswig, or torch."
+                )
+            profile = resolve_route2_smd_profile(
+                provider,
+                self.solvation_options.get('profile'),
+                device=self.device,
+            )
+            self.solvation_options['profile'] = profile
+            supported_profiles = route2_smd_profiles_for_provider(provider)
+            if profile not in supported_profiles:
+                raise ValueError(
+                    f"Route 2 provider={provider} does not support "
+                    f"profile={profile}."
+                )
+            profile_spec = validate_route2_smd_profile(
+                provider,
+                profile,
+                solvent=self.solvent,
+            )
+            validate_route2_domain(
+                self.atoms,
+                allow_charged=pure_macepolar_allows_charged(profile_spec),
+                max_molecular_mass_da=route2_max_molecular_mass_da(profile_spec),
+            )
+            validate_route2_input_model_family(
+                self.model,
+                expected_model_family=profile_spec.electronic_model_family,
+            )
+            if self.model_options:
+                model_label = route2_model_family_label(
+                    profile_spec.electronic_model_family
+                )
+                raise ValueError(
+                    f"Route 2 uses the frozen unmodified {model_label} profile; "
+                    "custom model options are disabled."
+                )
+            if (
+                "mol2" not in self.atoms.info
+                and profile_spec.uses_gaff2_carbonyl_oxygen
+            ):
+                raise ValueError(
+                    "This Route-2 profile requires one MOL2 molecule with "
+                    "explicit topology/atom types."
+                )
+            if provider == 'torch' and 'response' not in self.solvation_options:
+                self.solvation_options['response'] = 'frozen'
+            response = str(self.solvation_options.get('response', 'scf')).lower()
+            validate_route2_smd_response_mode(profile_spec, response)
+            if (
+                provider in {'pyddx', 'fc-aswig', 'torch'}
+                and 'cavity_policy' in self.solvation_options
+            ):
+                raise ValueError(
+                    "Route 2 cavity_policy is specific to PCMSolver/GePol."
+                )
+            if (
+                provider == 'pcmsolver'
+                and profile_spec.uses_intrinsic_pcmsolver_cavity
+                and 'cavity_policy' in self.solvation_options
+            ):
+                raise ValueError(
+                    f"Route 2 profile={profile} owns its cavity generation "
+                    "policy; remove cavity_policy."
+                )
+            if str(self.solvation_options.get('standard_state', '1m')).lower() != '1m':
+                raise ValueError("Route 2 standard_state must be 1m.")
+            return profile_spec
 
     def _validate_model_options(self, cls) -> None:
         """Fail loudly on misspelled/unsupported model_options for shipped backends."""
@@ -513,12 +721,29 @@ class SetCalculator:
         self.log_error(message)
 
     def log_error(self, error_message: str) -> None:
-        with open(self.output, 'a') as handle:
-            handle.write(f'ERROR: {error_message.rstrip()}\n')
+        self._emit_log(f'ERROR: {error_message.rstrip()}\n')
 
     def log_info(self, info_message: list) -> None:
+        if self._log_sink is not None:
+            self._emit_log(''.join(info_message))
+            return
         with open(self.output, 'a') as handle:
             for line in info_message:
                 handle.write(line)
+
+    def _emit_log(self, text: str) -> None:
+        if self._log_sink is not None:
+            if self._log_sink_error is not None:
+                raise self._log_sink_error
+            try:
+                self._log_sink(text)
+            except BaseException as error:
+                self._log_sink_error = error
+                raise
+            return
+        with open(self.output, 'a') as handle:
+            handle.write(text)
+
+
 # Historical misspelling kept as an alias for one release.
 SetClaculator = SetCalculator

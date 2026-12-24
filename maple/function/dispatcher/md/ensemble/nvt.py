@@ -14,6 +14,8 @@ Integration loop:
     - v-rescale: Velocity Verlet step followed by global velocity rescaling
 """
 
+import warnings
+
 import numpy as np
 from dataclasses import dataclass
 from typing import Optional
@@ -37,9 +39,11 @@ from ..utils import (
     get_n_dof_from_policy,
     get_runtime_dof_policy,
     initialize_velocities,
+    is_linear_molecule,
     HA_PER_ANG_TO_AU,
     lfmiddle_carried_to_standard,
     set_atoms_velocity_representation,
+    restore_last_valid_md_state,
     standard_to_lfmiddle_carried,
     FS_TO_AU,
 )
@@ -253,6 +257,8 @@ class NVT(JobABC):
         )
         self._runtime_n_dof = get_n_dof_from_policy(runtime_policy)
         self._runtime_dof_description = describe_dof_policy(runtime_policy)
+        if self.params.thermostat == 'v-rescale' and not any(atoms.pbc):
+            self._warn_unremoved_rotation_for_vrescale()
 
         if self.params.thermostat == 'langevin':
             self.thermostat = LangevinThermostat(
@@ -280,6 +286,47 @@ class NVT(JobABC):
             verbose=self.params.verbose,
             debug=self.params.debug,
         )
+
+    def _warn_unremoved_rotation_for_vrescale(self) -> None:
+        """Warn when v-rescale on an isolated system keeps the rigid rotation.
+
+        V-rescale (Bussi, Donadio & Parrinello, J. Chem. Phys. 126, 014101
+        (2007)) samples the canonical distribution of the N_f degrees of
+        freedom that the Hamiltonian dynamics exchanges energy among.  In an
+        isolated system the total angular momentum is conserved and a global
+        velocity scaling only multiplies it, so the rigid rotation never
+        exchanges energy with the internal motion (the "flying ice cube"
+        class of artefact; Harvey, Tan & Cheatham, J. Comput. Chem. 19, 726
+        (1998)).  Counting the rotation in N_f puts the target kinetic energy
+        of N_f degrees of freedom into the 3N - 6 internal ones; with zero
+        initial angular momentum the internal temperature is
+        N_f / (3N - 6) times the target (ethanol, N_f = 3N - 3: 343 K for
+        300 K) while the logged temperature looks correct.
+
+        The settings are respected, as in GROMACS: N_f follows the requested
+        COM/rotation removal (GROMACS N_df = 3N - N_c - N_com, N_com = 6 in
+        vacuo), and grompp only notes "Tumbling and flying ice-cubes" for
+        pbc = no without comm-mode = Angular, exempting stochastic dynamics.
+        Likewise only v-rescale is checked here; Langevin friction and noise
+        act on every degree of freedom.
+        """
+        if int(self.params.remove_angular_every) > 0:
+            return
+        n_atoms = len(self.atoms)
+        internal = max(3 * n_atoms - (5 if is_linear_molecule(self.atoms) else 6), 1)
+        factor = self._runtime_n_dof / internal
+        message = (
+            "v-rescale on an isolated (non-periodic) system without runtime rotation "
+            "removal (remove_angular_every = 0). Global velocity scaling cannot exchange "
+            "energy with the conserved rigid-body rotation, so the target kinetic energy "
+            f"of N_f = {self._runtime_n_dof} degrees of freedom goes into {internal} "
+            f"internal ones: the internal temperature can reach {factor:.3f} x "
+            f"{self.params.temperature:.1f} K = {factor * self.params.temperature:.1f} K "
+            "while the logged temperature shows the target. Set remove_angular_every = 1 "
+            "and remove_angular = yes (N_f = 3N-6), or use thermostat = langevin."
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        self.log_info([f"\n*** WARNING (tumbling and flying ice-cubes): {message}\n\n"])
 
     def _prepare_langevin_velocities(
         self,
@@ -394,15 +441,61 @@ class NVT(JobABC):
                     velocity_representation=velocity_representation,
                 )
 
-            final_velocities, final_representation = self._run_simulation(
-                velocities,
-                velocity_representation=velocity_representation,
-                step_offset=step_offset,
-                n_steps=remaining,
-                source_timestep_au=resumed_timestep_au,
-            )
+            try:
+                final_velocities, final_representation = self._run_simulation(
+                    velocities,
+                    velocity_representation=velocity_representation,
+                    step_offset=step_offset,
+                    n_steps=remaining,
+                    source_timestep_au=resumed_timestep_au,
+                )
+            except Exception as exc:
+                from ...pure_nonmd_status import (
+                    NonMDWorkflowFailure, is_route2_workflow_status_enabled,
+                    make_status,
+                )
+                if not is_route2_workflow_status_enabled(self.atoms):
+                    raise
+                progress = dict(getattr(self, "_workflow_progress", {}))
+                restore_last_valid_md_state(self.atoms, progress)
+                raise NonMDWorkflowFailure(make_status(
+                    workflow="md", method="nvt", converged=False,
+                    termination_reason="integration_exception",
+                    termination_class="execution_failure",
+                    iterations=int(progress.get("completed_steps", 0)),
+                    final_metrics={
+                        "requested_steps": int(self.params.steps),
+                        **progress,
+                        "thermostat": self.params.thermostat,
+                        "random_seed": self.params.random_seed,
+                        "error_type": type(exc).__name__, "error": str(exc),
+                    },
+                    atoms=self.atoms,
+                )) from exc
             self.atoms.arrays['velocities'] = final_velocities
             set_atoms_velocity_representation(self.atoms, final_representation)
+            from ...pure_nonmd_status import (
+                is_route2_workflow_status_enabled, make_status,
+            )
+            if is_route2_workflow_status_enabled(self.atoms):
+                progress = dict(getattr(self, "_workflow_progress", {}))
+                success = int(progress.get("completed_steps", 0)) == int(self.params.steps)
+                return make_status(
+                    workflow="md", method="nvt", converged=success,
+                    termination_reason=(
+                        "requested_steps_completed" if success
+                        else "incomplete_trajectory"
+                    ),
+                    termination_class=("converged" if success else "validation_failure"),
+                    iterations=int(progress.get("completed_steps", 0)),
+                    final_metrics={
+                        "requested_steps": int(self.params.steps),
+                        **progress,
+                        "thermostat": self.params.thermostat,
+                        "random_seed": self.params.random_seed,
+                    },
+                    atoms=self.atoms,
+                )
 
     def _log_parameters(self):
         """Log NVT parameters to output."""
@@ -532,6 +625,41 @@ class NVT(JobABC):
 
         integrator = VelocityVerlet(self.atoms, self.params.timestep)
         v = velocities.copy()
+        initial_thermo_velocities = v
+        initial_thermo_representation = velocity_representation
+        if is_langevin:
+            initial_thermo_velocities = lfmiddle_carried_to_standard(
+                self.atoms,
+                v,
+                force_for_conversion,
+                self.thermostat.timestep,
+            )
+            initial_thermo_representation = "standard_synchronized"
+        initial_kinetic = calculate_kinetic_energy(
+            self.atoms, initial_thermo_velocities
+        )
+        initial_potential = self.atoms.get_potential_energy()
+        initial_total = initial_kinetic + initial_potential
+        initial_conserved = float(initial_total) if is_vrescale else None
+        self._workflow_progress = {
+            "completed_steps": 0,
+            "initial_total_energy_hartree": float(initial_total),
+            "final_total_energy_hartree": float(initial_total),
+            "initial_conserved_energy_hartree": initial_conserved,
+            "final_conserved_energy_hartree": initial_conserved,
+            "maximum_conserved_energy_drift_hartree": (
+                0.0 if is_vrescale else None
+            ),
+            "thermodynamic_velocity_representation": (
+                initial_thermo_representation
+            ),
+            "last_valid_step": {
+                "step": int(step_offset),
+                "positions_angstrom": self.atoms.get_positions().tolist(),
+                "velocities_bohr_per_au": np.asarray(v, dtype=float).tolist(),
+                "velocity_representation": velocity_representation,
+            },
+        }
 
         # Cache forces at t=0; reused as first B-step forces each cycle.
         forces = force_for_conversion if force_for_conversion is not None else (
@@ -600,6 +728,50 @@ class NVT(JobABC):
 
             # Conserved energy: H̃ = H − Σ ΔW (V-rescale only)
             conserved = (kinetic_energy + potential_energy - w_bath) if is_vrescale else None
+            conserved_drift = (
+                None if conserved is None else abs(float(conserved - initial_conserved))
+            )
+            reported_temperature = (
+                temperature_sync if temperature_sync is not None else temperature
+            )
+            reported_total_energy = (
+                total_energy_sync
+                if total_energy_sync is not None
+                else kinetic_energy + potential_energy
+            )
+            self._workflow_progress.update({
+                "completed_steps": int(step),
+                "final_total_energy_hartree": float(reported_total_energy),
+                "last_carried_total_energy_hartree": (
+                    float(kinetic_energy + potential_energy)
+                    if total_energy_sync is not None else None
+                ),
+                "final_conserved_energy_hartree": (
+                    None if conserved is None else float(conserved)
+                ),
+                "maximum_conserved_energy_drift_hartree": (
+                    None if conserved_drift is None else max(
+                        float(self._workflow_progress[
+                            "maximum_conserved_energy_drift_hartree"
+                        ]),
+                        conserved_drift,
+                    )
+                ),
+                "last_temperature_K": float(reported_temperature),
+                "last_carried_temperature_K": (
+                    float(temperature) if temperature_sync is not None else None
+                ),
+                "thermodynamic_velocity_representation": (
+                    "standard_synchronized"
+                    if temperature_sync is not None else velocity_representation
+                ),
+                "last_valid_step": {
+                    "step": int(abs_step),
+                    "positions_angstrom": self.atoms.get_positions().tolist(),
+                    "velocities_bohr_per_au": np.asarray(v, dtype=float).tolist(),
+                    "velocity_representation": velocity_representation,
+                },
+            })
 
             self.logger.log_step(
                 step=abs_step,

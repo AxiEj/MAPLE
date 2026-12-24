@@ -1,6 +1,7 @@
 # xyz_reader.py
 
 import os
+from pathlib import Path
 from typing import List, Optional, Tuple, Union
 from ase import Atoms
 from ase.io.extxyz import parse_properties
@@ -77,25 +78,29 @@ def _parse_cell_and_pbc(comment_line: str) -> Tuple[Optional[np.ndarray], Option
     return None, explicit_pbc
 
 
-def _parse_charge_and_mult(comment_line: str) -> Tuple[float, int]:
-    """Read per-structure electronic state from the XYZ comment line."""
+def _parse_charge_and_mult(comment_line: str) -> Tuple[Optional[float], Optional[int]]:
+    """Read per-structure electronic state from the XYZ comment line.
+
+    Absent fields stay ``None``: MAPLE records charge/multiplicity only when the
+    input states them, so Route 2 can require explicit electronic metadata.
+    """
     charge_match = re.search(
         r'\b(?:charge|total_charge)\s*=\s*(?:"([^"]*)"|(\S*))', comment_line, re.IGNORECASE
     )
     mult_match = re.search(
         r'\b(?:mult|multiplicity)\s*=\s*(?:"([^"]*)"|(\S*))', comment_line, re.IGNORECASE
     )
-    charge = 0.0
-    mult = 1.0
+    charge = None
+    mult = None
     if charge_match:
         charge = float(charge_match.group(1) if charge_match.group(1) is not None else charge_match.group(2))
     if mult_match:
         mult = float(mult_match.group(1) if mult_match.group(1) is not None else mult_match.group(2))
-    if not np.isfinite(charge):
+    if charge is not None and not np.isfinite(charge):
         raise ValueError('Charge must be finite')
-    if not np.isfinite(mult) or mult < 1 or not mult.is_integer():
+    if mult is not None and (not np.isfinite(mult) or mult < 1 or not mult.is_integer()):
         raise ValueError('Multiplicity must be a positive integer')
-    return charge, int(mult)
+    return charge, (None if mult is None else int(mult))
 
 
 def _parse_properties(comment_line: str):
@@ -143,7 +148,7 @@ def _case_insensitive_lookup(path: str) -> str:
     return path
 
 
-def _parse_charge_mult(input_str: str) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+def _parse_charge_mult(input_str: str) -> Tuple[str, Optional[int], Optional[int]]:
     """
     Parse input string to extract file path, charge, and multiplicity.
     
@@ -224,7 +229,7 @@ class XYZReader:
         Extra Properties columns remain input arrays, without a calculator.
     """
 
-    def __new__(cls, file_path: str, charge: Optional[int] = None, mult: Optional[int] = None, base_dir: Optional[str] = None) -> Union[Atoms, List[Atoms]]:
+    def __new__(cls, file_path: str, charge: Optional[int] = None, mult: Optional[int] = None, base_dir: Optional[str] = None, *, snapshot_data: bytes | None = None) -> Union[Atoms, List[Atoms]]:
         # Parse input string if charge and mult not explicitly provided
         if charge is None and mult is None:
             parsed_path, parsed_charge, parsed_mult = _parse_charge_mult(file_path)
@@ -241,11 +246,17 @@ class XYZReader:
 
         # Try exact path; if missing, attempt case-insensitive lookup
         resolved = _case_insensitive_lookup(file_path)
-        if not os.path.exists(resolved):
+        if snapshot_data is None and not os.path.exists(resolved):
             raise FileNotFoundError(f"XYZ file not found: {file_path}")
 
-        with open(resolved, 'r', encoding='utf-8', errors='ignore') as f:
-            raw_lines = f.readlines()
+        # Route-2 input snapshots pass the exact bytes that were validated.
+        raw_lines = (
+            snapshot_data.decode("utf-8", errors="ignore").splitlines(keepends=True)
+            if snapshot_data is not None
+            else Path(resolved).read_text(
+                encoding="utf-8", errors="ignore"
+            ).splitlines(keepends=True)
+        )
 
         # Strip only trailing newlines; keep possible internal spaces
         lines = [ln.rstrip('\r\n') for ln in raw_lines]
@@ -324,15 +335,23 @@ class XYZReader:
                 if pbc is not None:
                     atoms.set_pbc(pbc)
 
-                frame_charge = float(frame_charge if charge is None else charge)
-                frame_mult = float(frame_mult if mult is None else mult)
-                if not np.isfinite(frame_charge):
-                    raise ValueError('Charge must be finite')
-                if not np.isfinite(frame_mult) or frame_mult < 1 or not frame_mult.is_integer():
-                    raise ValueError('Multiplicity must be a positive integer')
-                atoms.info['charge'] = frame_charge
-                atoms.info['mult'] = int(frame_mult)
-                atoms.info['spin'] = (frame_mult - 1) / 2
+                # Explicit arguments (block line or 'XYZ q m path') take precedence
+                # over the comment line; nothing is recorded when neither states it.
+                frame_charge = frame_charge if charge is None else charge
+                frame_mult = frame_mult if mult is None else mult
+                if frame_charge is not None:
+                    frame_charge = float(frame_charge)
+                    if not np.isfinite(frame_charge):
+                        raise ValueError('Charge must be finite')
+                    atoms.info['charge'] = (
+                        int(frame_charge) if frame_charge.is_integer() else frame_charge
+                    )
+                if frame_mult is not None:
+                    frame_mult = float(frame_mult)
+                    if not np.isfinite(frame_mult) or frame_mult < 1 or not frame_mult.is_integer():
+                        raise ValueError('Multiplicity must be a positive integer')
+                    atoms.info['mult'] = int(frame_mult)
+                    atoms.info['spin'] = (frame_mult - 1) / 2
                 atoms_list.append(atoms)
             except (ValueError, TypeError, KeyError) as e:
                 raise ValueError(f'XYZ structure {len(atoms_list) + 1} in {resolved}: {e}') from e

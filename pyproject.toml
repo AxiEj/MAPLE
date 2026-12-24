@@ -12,13 +12,40 @@ dependencies = [
     "numpy>=1.20",
     "scipy>=1.7",
 ]
+
+[project.optional-dependencies]
+# Route 2's pyddx/PySCF backend is deliberately an opt-in research runtime:
+# ordinary MAPLE installations do not need compiled continuum libraries.  The
+# exact pins mirror the import guards in ``pyddx_pcm_response.py`` and the SMD
+# provenance contract, so an explicit install produces one coherent Python
+# environment instead of a mixed ``PYTHONPATH`` process.
+route2-pyddx = [
+    "pyddx==0.8.0",
+    "pyscf==2.13.1",
+]
+
 # PyTorch/CUDA and fairchem-core are intentionally not declared here because
 # users must install versions that match their CUDA/CPU runtime before using
 # MAPLE's torch-backed and UMA/PBC-backed models. fairchem-core supplies its
 # own UMA runtime companions such as huggingface-hub and omegaconf.
+# Route-2 users install the contract-pinned mace-torch==0.3.16 themselves. The
+# default energy path needs an external PCMSolver libpcm.so plus matching Python
+# parser. The ``route2-pyddx`` extra supplies the exact pyddx==0.8.0 and
+# pyscf==2.13.1 research runtime; the ASL model weights and continuum runtimes
+# are not redistributed by MAPLE.
 
 [project.scripts]
 maple = "maple.main:main"
 
 [tool.setuptools.packages.find]
 include = ["maple*"]
+
+[tool.setuptools.package-data]
+"maple.solvation.continuum" = ["ddpcm_cuda_kernels.cu"]
+"maple.solvation.surfaces" = ["smooth_sasa_cuda_kernels.cu"]
+
+[tool.pytest.ini_options]
+# Only the active product tests belong to the current checkout.  Closed-negative
+# research and documentation snapshots have their own source-bound replay jobs.
+testpaths = ["tests"]
+norecursedirs = ["archive", "docs", ".git", ".omx", ".omc"]

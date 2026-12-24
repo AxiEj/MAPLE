@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from enum import Enum
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 import ase.calculators.calculator
+
+from ..route2_model_contracts import ROUTE2_MACE_POLAR_PROFILE_BINDING
 
 if TYPE_CHECKING:
     import torch
@@ -51,10 +54,8 @@ _NONE_OPTIONS = {'', 'none', 'null', 'false', '0'}
 
 
 IMPLICIT_SOLVENT_FORCE_ERROR = (
-    "Experimental implicit GB-polar solvation is energy-only. Forces, stress, "
-    "Hessians, and HVPs are disabled because QEq charges are "
-    "geometry-dependent and are not coupled variationally to the solvent "
-    "energy."
+    "The selected implicit-solvent provider does not supply the requested "
+    "energy-consistent derivative."
 )
 IMPLICIT_SOLVENT_DERIVATIVE_PROPERTIES = {
     "forces",
@@ -64,15 +65,26 @@ IMPLICIT_SOLVENT_DERIVATIVE_PROPERTIES = {
     "virial",
     "virials",
     "hessian",
+    "hvp",
 }
+ROUTE2_SMD_CALCULATOR_PROFILE = ROUTE2_MACE_POLAR_PROFILE_BINDING
+_IMPLICIT_SOLVENT_FACTORY_TOKEN = object()
+
+
+class ResultComposition(Enum):
+    NATIVE_PLUS_OPTIONAL_ADDITIVE = "native_plus_optional_additive"
+    COMPLETE_TOTAL_PES = "complete_total_pes"
 
 
 def reject_implicit_solvent_derivatives(calculator, properties):
-    """Fail fast when experimental implicit solvation is asked for derivatives."""
-    if not getattr(calculator, "solvent_correction", None):
-        return _property_list(properties)
+    """Fail fast when a selected provider lacks the requested derivative."""
     normalized = _property_list(properties)
+    correction = getattr(calculator, "solvent_correction", None)
+    if correction is None:
+        return normalized
     requested = {str(prop).lower() for prop in normalized}
+    if "forces" in getattr(correction, "supported_properties", ()):
+        requested.difference_update({"forces", "force"})
     if requested.intersection(IMPLICIT_SOLVENT_DERIVATIVE_PROPERTIES):
         raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
     return normalized
@@ -242,10 +254,29 @@ class CalcABC(ase.calculators.calculator.Calculator):
     # None keeps legacy/plugins permissive. Shipped backends set an explicit
     # tuple so input typos fail before a model is loaded.
     OPTION_KEYS: tuple | None = None
+    RESULT_COMPOSITION = ResultComposition.NATIVE_PLUS_OPTIONAL_ADDITIVE
 
     def __init__(self):
         super().__init__()
         self._input_state = None
+        self.solvent_correction = None
+
+    @property
+    def solvent_correction(self):
+        return self._solvent_correction
+
+    @solvent_correction.setter
+    def solvent_correction(self, correction):
+        """Validate at attachment, before either the provider or ASE cache changes."""
+        composition = self.RESULT_COMPOSITION
+        if not isinstance(composition, ResultComposition):
+            raise ValueError(f"Unknown result composition: {composition!r}.")
+        if correction is not None and composition is ResultComposition.COMPLETE_TOTAL_PES:
+            raise ValueError(
+                "A complete total-PES calculator cannot use an additive solvent correction."
+            )
+        self._solvent_correction = correction
+        self.results = {}
 
     def _calculation_state(self, atoms):
         info = getattr(atoms, 'info', {})
@@ -346,6 +377,11 @@ class CalcABC(ase.calculators.calculator.Calculator):
         """Translate input-header options into ctor kwargs. Backends override."""
         return {}
 
+    @classmethod
+    def build_implicit_solvent_kwargs(cls, solvation_options):
+        """Translate one validated solvation profile into backend kwargs."""
+        return {}
+
     def _finalize_results(self, atoms, *, energy, forces=None, hessian=None, unit=None):
         """Single entry: unit conversion + implicit-solvent + write self.results.
 
@@ -353,31 +389,30 @@ class CalcABC(ase.calculators.calculator.Calculator):
         MODEL_ENERGY_UNIT). This method converts to Hartree, then optionally
         adds the implicit-solvent correction, then writes self.results.
         """
+        # Clear before conversion or solvent evaluation can fail, even for a
+        # direct finalizer call. Publish the total only after both succeed.
+        self.results = {}
         source_unit = unit if unit is not None else self.MODEL_ENERGY_UNIT
         energy_ha, forces_ha = _convert_energy_force_units(
             energy, forces, source_unit=source_unit
         )
 
-        if getattr(self, 'solvent_correction', None) is not None:
-            # GB-polar solvation is energy-only. Reaching here with forces under
-            # active solvent means the calculate()/get_hessian() guards were
-            # bypassed; fail loudly rather than emit a solvent-inconsistent force.
-            if forces_ha is not None:
+        solvation = None
+        if self.solvent_correction is not None:
+            if hessian is not None:
                 raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
-            solvent_energy = self.implicit_solv_energy(atoms)
-            se = solvent_energy.item() if hasattr(solvent_energy, 'item') else float(solvent_energy)
-            energy_ha = energy_ha + se
+            from .extra_correction.implicit.result import compose_solvation
 
-        # Sole results-writing chokepoint for every CalcABC backend: clear first
-        # so an energy-only call cannot inherit stale forces/hessian from a
-        # previous forces/hessian call on the same calculator instance.
-        self.results = {}
+            energy_ha, forces_ha, solvation = compose_solvation(self, atoms, energy_ha, forces_ha)
+
         self.results['energy'] = float(energy_ha)
         self.results['free_energy'] = float(energy_ha)
         if forces_ha is not None:
             self.results['forces'] = forces_ha
         if hessian is not None:
             self.results['hessian'] = hessian
+        if solvation is not None:
+            self.results['solvation'] = solvation
 
     def get_hessian(self, atoms, delta: float = 0.002):
         """Dispatch on self.hessian. Subclasses may override for backend autograd."""
@@ -441,30 +476,27 @@ class CalcABC(ase.calculators.calculator.Calculator):
     def implicit_solv_init(self, implicit: str, solvent: str):
         init_implicit_solvent(self, implicit, solvent, self.device)
     
-    def implicit_solv_energy(self, atoms: ase.Atoms) -> torch.Tensor:
-        """
-        Compute implicit solvent correction energy if applicable.
+    def implicit_solv_energy(self, atoms: ase.Atoms) -> float | torch.Tensor:
+        """Return the solvent correction alone, in Hartree."""
+        correction = self.solvent_correction
+        if correction is None:
+            raise ValueError("No implicit solvent correction is attached.")
+        if hasattr(correction, 'evaluate'):
+            from .extra_correction.implicit.result import evaluate_solvation
 
-        Args:
-            atoms (ase.Atoms): Atomic structure.
-
-        Returns:
-            torch.Tensor: Implicit solvent correction energy in Hartree.
-        """
+            return evaluate_solvation(self, atoms, need_forces=False).energy_hartree
         atoms.atomic_charges = self.chargecalc(
             atoms, total_charge=self._total_charge_from_atoms(atoms)
         )
-        solvent_energy,_ = self.solvent_correction.get_energy(atoms)
+        solvent_energy, _ = correction.get_energy(atoms)
         return solvent_energy
 
-    def implicit_solv_energy_and_force(self, atoms: ase.Atoms) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Compute implicit solvent correction energy and forces if applicable.
+    def implicit_solv_energy_and_force(self, atoms: ase.Atoms) -> tuple[float, np.ndarray]:
+        """Return the solvent correction in Hartree and its forces in Hartree/Å."""
+        reject_implicit_solvent_derivatives(self, "forces")
+        if not hasattr(self.solvent_correction, 'evaluate'):
+            raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
+        from .extra_correction.implicit.result import evaluate_solvation
 
-        Args:
-            atoms (ase.Atoms): Atomic structure.
-
-        Returns:
-            tuple[torch.Tensor, torch.Tensor]: Implicit solvent correction energy in Hartree and forces in Hartree/Å.
-        """
-        raise NotImplementedError(IMPLICIT_SOLVENT_FORCE_ERROR)
+        result = evaluate_solvation(self, atoms, need_forces=True)
+        return result.energy_hartree, np.asarray(result.forces_hartree_per_angstrom)

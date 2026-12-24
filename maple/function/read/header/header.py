@@ -1,8 +1,6 @@
-def print_banner(output_file_name: str) -> None:
-        """
-        Print the MAPLE banner to the output file.
-        """
-        banner = r"""
+def banner_text() -> str:
+        """Return the MAPLE banner without selecting an output transport."""
+        return r"""
 **********************************************************************
 *                                                                    *
 *                        M   A   P   L   E                           *
@@ -18,5 +16,7 @@ def print_banner(output_file_name: str) -> None:
 **********************************************************************
 
 """
+def print_banner(output_file_name: str) -> None:
+        """Print the MAPLE banner to the legacy output file."""
         with open(output_file_name, 'a') as file:
-            file.write(banner + "\n")
+            file.write(banner_text() + "\n")

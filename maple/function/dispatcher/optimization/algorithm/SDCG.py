@@ -456,6 +456,7 @@ class SDCG(JobABC):
         self.results = {'atoms': atoms, 'energy': energy, 'forces': forces,
                         'iterations': 0, 'converged': False}
         while iteration < self.params.max_iter:
+            self.last_iterations = iteration + 1
 
             # Check SD -> CG phase transition
             if self._phase == "sd" and self.params.cg_enabled:
@@ -551,6 +552,8 @@ class SDCG(JobABC):
             )
 
             if converged:
+                self.last_iterations = iteration
+                self.last_converged = True
                 self._finalize_run(
                     energy,
                     f"SDCG converged at iteration {iteration} "
@@ -559,6 +562,8 @@ class SDCG(JobABC):
                 )
                 return atoms
 
+        self.last_iterations = self.params.max_iter
+        self.last_converged = False
         self._finalize_run(
             energy,
             f"SDCG did NOT converge after {self.params.max_iter} iterations "

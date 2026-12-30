@@ -7,6 +7,7 @@ from typing import List, Optional
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from maple.function.read.filereader.pdb_reader import write_pdb_trajectory
 from maple.function.calculator._batch import calculate_batch, _apply_constraints
@@ -147,6 +148,62 @@ def vec1d(x, n_expected: Optional[int] = None) -> np.ndarray:
     if n_expected is not None and v.size != n_expected:
         raise ValueError(f"Expected size {n_expected}, got {v.size}")
     return v
+
+
+# Smallest curvature with a meaningful sign, Hartree/Angstrom^2/amu: 10 cm^-1, as
+# (10/2720.2)^2. Single-precision Hessians have noise of a few cm^-1 in soft modes.
+CURVATURE_TOL = 1.35e-5
+# Eigenvalue given to rigid motion: far above every vibration (H-H is about 3).
+RIGID_SHIFT = 1e3
+
+
+def rigid_motion_basis(atoms) -> np.ndarray:
+    """Orthonormal mass-weighted basis (3N, k) of the motions that are not vibrations.
+
+    Free molecule: three translations and the three (linear: two) rotations.
+    Periodic cell or external field: translations only, a rotation changes the
+    energy. Fixed atoms: their own coordinates; rigid motion is then not free.
+    """
+    n = len(atoms)
+    fixed = [i for c in atoms.constraints if isinstance(c, FixAtoms) for i in c.get_indices()]
+    if atoms.constraints:
+        return np.eye(3 * n)[:, [3 * i + k for i in sorted(set(fixed)) for k in range(3)]]
+    masses = to_numpy_f64(atoms.get_masses())
+    root = np.sqrt(np.where(masses > 0.0, masses, 1.0))[:, None]
+    x = atoms.get_positions() - atoms.get_center_of_mass()
+    motions = [root * np.tile(axis, (n, 1)) for axis in np.eye(3)]
+    in_field = any(key in store for store in (atoms.info, atoms.arrays)
+                   for key in ('external_field', 'external_potential'))
+    if not atoms.pbc.any() and not in_field:
+        motions += [root * np.cross(axis, x) for axis in np.eye(3)]
+    U, sv, _ = np.linalg.svd(np.reshape(motions, (len(motions), -1)).T, full_matrices=False)
+    return U[:, sv > 1e-4 * sv[0]]
+
+
+def remove_rigid_motion(g_mw, H_mw, atoms):
+    """
+    Take translation and rotation out of a mass-weighted gradient and Hessian.
+
+    The energy does not change on rotation, but where the gradient is not zero the
+    Hessian has a curvature of either sign along it. Left in, a rotation can pass
+    for the reaction mode. Rigid motion gets the eigenvalue RIGID_SHIFT instead.
+    """
+    Q = rigid_motion_basis(atoms)
+    HQ = H_mw @ Q
+    H_mw = H_mw - HQ @ Q.T - Q @ HQ.T + Q @ (Q.T @ HQ + RIGID_SHIFT * np.eye(Q.shape[1])) @ Q.T
+    return g_mw - Q @ (Q.T @ g_mw), 0.5 * (H_mw + H_mw.T)
+
+
+def energy_change(E_old, E_new, model_change, g_old, g_new, step) -> float:
+    """Actual energy change of a step, for the comparison with the quadratic model.
+
+    Most potentials evaluate in single precision. A change near that resolution
+    is noise in E_new - E_old; the mean gradient along the step gives it with an
+    error of third order in the step, as the quadratic model itself.
+    """
+    if abs(model_change) > max(1e-5, 10 * np.finfo(np.float32).eps * abs(E_old)):
+        return float(E_new - E_old)
+    return float(0.5 * (g_old + g_new) @ step)
 
 
 def compute_metrics(atoms, step_cart, forces) -> None:

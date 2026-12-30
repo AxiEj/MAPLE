@@ -21,6 +21,7 @@ from maple.function.calculator._batch import energy_forces_single
 
 from .logger import log_info
 from ...jobABC import JobABC
+from ...optimization.algorithm._common import CURVATURE_TOL, energy_change, remove_rigid_motion
 from maple.function.read.filereader.pdb_reader import write_pdb, write_pdb_model
 
 # =============================================================================
@@ -140,13 +141,13 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
     Parameters
     ----------
     H : (n,n) array-like
-        Hessian matrix
+        Hessian matrix (not used if pre_eig is given)
     g : (n,) array-like
         Gradient vector (NOT forces)
     is_ts : bool
         TS mode if True (enables partition into uphill/downhill subspaces)
     target_mode : int or None
-        Uphill mode index in TS mode (defaults to most negative)
+        Uphill mode index in TS mode (defaults to the lowest)
     trust_radius : float
         Trust radius bound measured in coordinates of H,g
     evals_eps : float
@@ -163,12 +164,15 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
     s : (n,) array
         Step in the SAME coordinates as H,g
     """
-    H = to_numpy_f64(H)
-    if H.ndim == 3 and H.shape[0] == 1:
-        H = H[0]
-    if H.ndim != 2 or H.shape[0] != H.shape[1]:
-        raise ValueError(f"H must be square 2D, got shape={H.shape}")
-    n = H.shape[0]
+    if pre_eig is None:
+        H = to_numpy_f64(H)
+        if H.ndim == 3 and H.shape[0] == 1:
+            H = H[0]
+        if H.ndim != 2 or H.shape[0] != H.shape[1]:
+            raise ValueError(f"H must be square 2D, got shape={H.shape}")
+        n = H.shape[0]
+    else:
+        n = len(pre_eig[0])
 
     g = vec1d(g, n)
 
@@ -192,11 +196,7 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
     # Partition into uphill (minus set) and downhill (plus set)
     if is_ts:
         if target_mode is None:
-            neg_idx = int(np.argmin(w))
-            if w[neg_idx] < -1e-6:
-                j = neg_idx
-            else:
-                j = int(np.argmax(np.abs(gp)))
+            j = int(np.argmin(w))
         else:
             j = int(target_mode)
         minus_idx = np.array([j], dtype=int)
@@ -251,8 +251,15 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
     total_unc = norm2_unc_minus + norm2_unc_plus
     R2 = trust_radius * trust_radius
 
-    # Edge case: if total_unc already within R^2
-    if total_unc <= R2:
+    # The Newton step -g/w goes to the stationary point of the quadratic model,
+    # whatever its kind. It climbs the followed mode and descends the others only
+    # if every flipped curvature is positive; if one is not, the step must stay
+    # on the trust radius with mu < min(w_tilde) (trust-region image minimization,
+    # Helgaker, Chem. Phys. Lett. 182, 503 (1991)).
+    def newton_allowed(w_tilde):
+        return w_tilde.size == 0 or float(np.min(w_tilde)) > -CURVATURE_TOL
+
+    if total_unc <= R2 and newton_allowed(wtil_minus) and newton_allowed(wtil_plus):
         s_p = np.zeros(n, dtype=np.float64)
         if minus_idx.size:
             s_p[minus_idx] = s_unc_minus
@@ -285,7 +292,7 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
                          np.sign(w_tilde) * evals_eps, w_tilde)
         s_unc = -num / denom0
         norm2_unc = float(np.dot(s_unc, s_unc))
-        if norm2_unc <= target_norm2:
+        if norm2_unc <= target_norm2 and newton_allowed(w_tilde):
             return 0.0, s_unc
 
         # Bisection for μ
@@ -328,11 +335,24 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
         denom = np.where(np.abs(denom) < evals_eps,
                         np.sign(denom) * evals_eps, denom)
         s_part = -num / denom
+        # No gradient along the wrong-signed mode (a symmetric structure): no mu
+        # reaches the radius, so move along that mode itself. Both signs are equal.
+        missing = target_norm2 - float(np.dot(s_part, s_part))
+        if missing > 1e-6 * target_norm2:
+            k = int(np.argmin(w_tilde))
+            s_part[k] = np.copysign(np.sqrt(missing + s_part[k] ** 2), s_part[k])
         return mu_star, s_part
 
     # Solve for uphill and downhill parts
     mu_minus, s_part_minus = solve_mu_for_norm2(R2_minus, wtil_minus, num_minus)
     mu_plus, s_part_plus = solve_mu_for_norm2(R2_plus, wtil_plus, num_plus)
+    # A part whose Newton step is shorter than its share leaves the rest to the other
+    spare_minus = R2_minus - float(np.dot(s_part_minus, s_part_minus))
+    spare_plus = R2_plus - float(np.dot(s_part_plus, s_part_plus))
+    if spare_minus > 1e-6 * R2 and plus_idx.size:
+        mu_plus, s_part_plus = solve_mu_for_norm2(R2_plus + spare_minus, wtil_plus, num_plus)
+    elif spare_plus > 1e-6 * R2 and minus_idx.size:
+        mu_minus, s_part_minus = solve_mu_for_norm2(R2_minus + spare_plus, wtil_minus, num_minus)
 
     # Assemble full eigen-basis step and rotate back
     s_p = np.zeros(n, dtype=np.float64)
@@ -342,6 +362,38 @@ def prfo_step(H, g, is_ts=False, target_mode=None, trust_radius=0.2,
         s_p[plus_idx] = s_part_plus
 
     return V @ s_p
+
+def follow_mode(w, V, previous):
+    """
+    Index and vector of the mode to climb.
+
+    The mode of the last step is followed by overlap as long as its curvature is
+    negative. Otherwise it is no reaction mode, and the lowest mode is taken.
+    """
+    if previous is not None:
+        overlap = V.T @ previous
+        j = int(np.argmax(np.abs(overlap)))
+        if w[j] < -CURVATURE_TOL:
+            # Keep consistent sign to avoid flips
+            return j, V[:, j] * (-1.0 if overlap[j] < 0 else 1.0)
+    j = int(np.argmin(w))
+    return j, V[:, j].copy()
+
+def model_agreement(w, gp, s_p, uphill, model_change, actual_change):
+    """
+    Agreement of the quadratic model with the actual energy change; 1 is perfect.
+
+    The climbing and the descending part of the model have opposite signs, so the
+    plain ratio actual/model has no meaning near their balance. The error of the
+    model is measured against both parts; too large and too small changes count
+    alike. Arguments are in the eigenbasis of the Hessian.
+    """
+    parts = gp * s_p + 0.5 * w * s_p ** 2
+    up = float(parts[uphill])
+    scale = abs(up) + abs(float(parts.sum()) - up)
+    if scale <= 1e-16:
+        return 1.0  # stationary point: no step, no change
+    return 1.0 - abs(actual_change - model_change) / scale
 
 def calculate_Hessian(atoms: Atoms):
     """
@@ -436,7 +488,7 @@ class PRFOParams:
     
     # Trust region adaptation thresholds
     eta_shrink: float = 0.75               # If rho < eta_shrink -> reject & shrink
-    eta_expand: float = 1.75               # If rho > eta_expand and on boundary -> expand
+    eta_expand: float = 0.75               # If rho > eta_expand and on boundary -> expand
     
     # PRFO step parameters
     evals_eps: float = 1e-10               # Eigenvalue regularization threshold
@@ -643,26 +695,8 @@ class PRFO(JobABC):
         int
             Index of tracked mode
         """
-        if self.tracked_mode_vec_mw is None:
-            # Initialize: track most negative mode or largest gradient
-            neg_idx = int(np.argmin(w_mw))
-            if w_mw[neg_idx] < -1e-6:
-                self.tracked_mode_idx = neg_idx
-            else:
-                self.tracked_mode_idx = int(np.argmax(np.abs(gp_mw)))
-            self.tracked_mode_vec_mw = V_mw[:, self.tracked_mode_idx].copy()
-        else:
-            # Follow mode with maximum overlap
-            overlaps = np.abs(V_mw.T @ self.tracked_mode_vec_mw)
-            self.tracked_mode_idx = int(np.argmax(overlaps))
-            
-            # Keep consistent sign to avoid flips
-            sign_align = np.sign(np.dot(V_mw[:, self.tracked_mode_idx],
-                                       self.tracked_mode_vec_mw))
-            if sign_align == 0.0:
-                sign_align = 1.0
-            self.tracked_mode_vec_mw = \
-                V_mw[:, self.tracked_mode_idx] * sign_align
+        self.tracked_mode_idx, self.tracked_mode_vec_mw = follow_mode(
+            w_mw, V_mw, self.tracked_mode_vec_mw)
         
         return self.tracked_mode_idx
     
@@ -748,7 +782,9 @@ class PRFO(JobABC):
             
             g_mw = vec1d(D * g_cart, n3)
             H_mw = (D[:, None] * H_cart) * D[None, :]
-            
+
+            g_mw, H_mw = remove_rigid_motion(g_mw, H_mw, atoms)
+
             # Eigendecomposition in MW coords
             w_mw, V_mw = np.linalg.eigh(H_mw)
             gp_mw = vec1d(V_mw.T @ g_mw, n3)
@@ -761,6 +797,14 @@ class PRFO(JobABC):
             
             # Update mode tracking
             tracked_mode_idx = self.update_mode_tracking(w_mw, V_mw, gp_mw)
+
+            # At a transition state exactly one curvature is negative and the Newton
+            # step, not only the step that the trust radius allows, is short.
+            newton_cart = D * (V_mw @ (gp_mw / w_mw))
+            n_negative = int(np.sum(w_mw < -CURVATURE_TOL))
+            at_saddle = (n_negative == 1
+                         and abs(newton_cart).max() <= self.params.dp_max_th
+                         and np.sqrt((newton_cart ** 2).mean()) <= self.params.dp_rms_th)
             
             # RS loop: try step with current trust_radius, accept/reject by rho
             accepted = False
@@ -806,10 +850,11 @@ class PRFO(JobABC):
                 s_cart = (atoms.positions - X).reshape(-1)
                 model_change = float(g_cart.dot(s_cart) + .5 * s_cart.dot(H_cart @ s_cart))
                 
-                actual_change = float(E_new - E_old)
-                rho = None
-                if abs(model_change) > 1e-16:
-                    rho = actual_change / model_change
+                g_new_cart = vec1d(-F_new, n3)
+                actual_change = energy_change(E_old, E_new, model_change,
+                                              g_cart, g_new_cart, s_cart)
+                rho = model_agreement(w_mw, gp_mw, V_mw.T @ s_mw, tracked_mode_idx,
+                                      model_change, actual_change)
                 
                 # Accept/reject decision
                 bad_model = (rho is None or rho < self.params.eta_shrink or
@@ -832,8 +877,7 @@ class PRFO(JobABC):
                                          2.0 * trust_radius)
                     
                     # Get new forces for convergence check
-                    g_new_cart = vec1d(-F_new, n3)
-                    if not need_recalc:
+                    if self.params.recalc > 1:
                         y_cart = g_new_cart - g_cart
                         if self.params.hessian_update == "bfgs":
                             H_work = _bfgs_update(H_work, s_cart, y_cart)
@@ -851,8 +895,13 @@ class PRFO(JobABC):
                     self.log_iteration(iteration + 1, atoms, E_new,
                                      model_change, actual_change, rho,
                                      trust_radius, norm_mw, on_boundary)
+                    log_info([f"Negative curvatures before the step: {n_negative} "
+                              "(a transition state has 1)\n"], self.output)
                     
-                    converged = self.check_convergence(atoms)
+                    converged = self.check_convergence(atoms) and at_saddle
+                    if converged and not need_recalc:
+                        # The updated Hessian says so; ask the exact one
+                        converged, H_work = False, None
                     self.results.update(energy=E_new, forces=F_new, iterations=iteration + 1,
                                         converged=converged)
 

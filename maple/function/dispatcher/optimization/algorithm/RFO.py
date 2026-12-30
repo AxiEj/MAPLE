@@ -8,8 +8,11 @@ from ase import Atoms
 from maple.function.calculator._batch import energy_forces_single
 
 from ._common import (
+    CURVATURE_TOL,
     compute_metrics,
+    energy_change,
     is_converged,
+    remove_rigid_motion,
     to_numpy_f64,
     vec1d,
     write_xyz,
@@ -30,7 +33,7 @@ class RFOParams:
 
     # trust-region acceptance thresholds (like PRFO)
     eta_shrink: float = 0.75   # if rho < eta_shrink and not at min radius -> reject & shrink
-    eta_expand: float = 1.75   # if rho > eta_expand and on boundary -> expand
+    eta_expand: float = 0.75   # if rho > eta_expand and on boundary -> expand
 
     # eigen / numerical details
     evals_eps: float = 1e-10   # tiny eigenvalue regularization
@@ -83,6 +86,8 @@ class RFO(JobABC):
         self.results = {'atoms': atoms, 'energy': E, 'forces': F,
                         'iterations': 0, 'converged': False}
 
+        H_cart = None
+
         # main loop
         while iteration < self.params.max_iter:
             X = atoms.get_positions().reshape(-1, 3)
@@ -91,16 +96,19 @@ class RFO(JobABC):
             g_cart = vec1d(-F_cart)  # gradient = -forces (flattened)
 
             # Hessian (Cartesian) -> to numpy
-            H_cart = self._calculate_hessian(atoms)
+            if H_cart is None:  # still valid after a rejected step
+                H_cart = self._calculate_hessian(atoms)
             n3 = H_cart.shape[0]
             if g_cart.size != n3:
                 raise ValueError(f"Gradient size {g_cart.size} != Hessian dim {n3}")
 
             # Mass weighting
             D, g_mw, H_mw = self._mass_weight(H_cart, g_cart, atoms)
+            g_mw, H_mw = remove_rigid_motion(g_mw, H_mw, atoms)
 
             # Build single-shift RFO step in MW coords with trust region
-            s_mw, on_boundary, model_change = self._rfo_step_mw(H_mw, g_mw, self.trust_radius)
+            s_mw, on_boundary, model_change, at_minimum = self._rfo_step_mw(
+                H_mw, g_mw, self.trust_radius)
 
             # Convert step back to Cartesian
             s_cart = vec1d(D * s_mw, n3)
@@ -117,8 +125,9 @@ class RFO(JobABC):
                 raise
             s_cart = (atoms.positions - X).reshape(-1)
 
-            actual_change = float(E_new - E_old)
-            rho = None
+            actual_change = energy_change(E_old, E_new, model_change,
+                                          g_cart, vec1d(-F_new), s_cart)
+            rho = 1.0 if abs(model_change) <= 1e-16 else None  # stationary point: no step
             if abs(model_change) > 1e-16 and np.isfinite(model_change):
                 rho = actual_change / model_change
 
@@ -134,7 +143,6 @@ class RFO(JobABC):
                 compute_metrics(atoms, s_cart, F_new)
 
                 step_norm_mw = float(np.linalg.norm(s_mw))
-                actual_change = float(E_new - E_old)
 
                 self._log_iteration(
                     iteration=iteration + 1,
@@ -150,7 +158,7 @@ class RFO(JobABC):
 
 
                 # trajectory
-                converged = is_converged(atoms)
+                converged = is_converged(atoms) and at_minimum
                 self.results.update(energy=E_new, forces=F_new, iterations=iteration + 1,
                                     converged=converged)
                 write_xyz(
@@ -175,6 +183,7 @@ class RFO(JobABC):
                 # advance
                 E = E_new
                 F = F_new
+                H_cart = None
                 iteration += 1
 
             else:
@@ -219,13 +228,14 @@ class RFO(JobABC):
         H_mw = (D[:, None] * H_cart) * D[None, :]
         return D, g_mw, H_mw
 
-    def _rfo_step_mw(self, H_mw: np.ndarray, g_mw: np.ndarray, trust_radius: float) -> Tuple[np.ndarray, bool, float]:
+    def _rfo_step_mw(self, H_mw: np.ndarray, g_mw: np.ndarray, trust_radius: float) -> Tuple[np.ndarray, bool, float, bool]:
         """
         Single-shift RFO step in mass-weighted coordinates with trust region.
         Returns:
             s_mw        : step in MW coords
             on_boundary : True if ||s_mw|| == trust_radius (within tolerance)
             model_change: quadratic model energy change (g·s + 0.5 s^T H s) in MW coords
+            at_minimum  : True if no curvature is negative
         """
         p = self.params
 
@@ -246,13 +256,17 @@ class RFO(JobABC):
         norm_unc2 = float(np.dot(s_unc, s_unc))
         R2 = trust_radius * trust_radius
 
-        if norm_unc2 <= R2:
+        # The Newton step -g/w leads to a minimum of the quadratic model only if every
+        # curvature is positive; otherwise it climbs the negative ones to a saddle.
+        at_minimum = float(np.min(w)) > -CURVATURE_TOL
+
+        if norm_unc2 <= R2 and at_minimum:
             # inside trust radius: accept unconstrained step
             s = s_unc
             # model change (in MW coords)
             Hs = H_mw @ s
             model_change = float(g_mw.dot(s) + 0.5 * s.dot(Hs))
-            return s, False, model_change
+            return s, False, model_change, at_minimum
 
         # Otherwise, solve for shift μ < min(w) such that ||s(μ)||^2 = R^2
         # s_eig(μ) = - g_proj / (w - μ)
@@ -290,6 +304,12 @@ class RFO(JobABC):
         denom = w - mu_star
         denom = np.where(np.abs(denom) < p.evals_eps, np.sign(denom) * p.evals_eps, denom)
         s_eig = - g_proj / denom
+        # No gradient along the lowest mode (a symmetric structure): no mu reaches
+        # the radius, so move along that mode itself. Both signs are equal.
+        missing = R2 - float(np.dot(s_eig, s_eig))
+        if missing > 1e-6 * R2:
+            k = int(np.argmin(w))
+            s_eig[k] = np.copysign(np.sqrt(missing + s_eig[k] ** 2), s_eig[k])
         s = V @ s_eig
         # Clamp numerically to the boundary (make sure ||s||≈R)
         nrm = float(np.linalg.norm(s))
@@ -299,7 +319,7 @@ class RFO(JobABC):
         # model change (quadratic approximation) in MW coords
         Hs = H_mw @ s
         model_change = float(g_mw.dot(s) + 0.5 * s.dot(Hs))
-        return s, True, model_change
+        return s, True, model_change, at_minimum
 
     def _accept_or_reject(self, rho: Optional[float], on_boundary: bool) -> bool:
         """

@@ -24,7 +24,7 @@ from .neb import (
     NEB, NEBParams, LBFGSDriver,
     neb_forces, rms_force, compute_dynamic_k,
     write_xyz, write_all_images_xyz,
-    to_numpy_f64, vec1d, kabsch_align
+    to_numpy_f64, vec1d, align_to
 )
 from .logger import log_info
 from ...jobABC import JobABC
@@ -42,10 +42,9 @@ class AutoNEBParams:
 
     # ===== Basic NEB settings (inherited concept) =====
     n_images: int = 20                     # Initial number of images (excluding endpoints)
-    k_min: float = 0.03                    # Minimum spring constant
+    k_min: float = 0.1                     # Minimum spring constant
     k_max: float = 0.3                     # Maximum spring constant
     use_dynamic_k: bool = True             # Enable ORCA-style dynamic spring constants
-    k_decay: float = 0.5                   # Dynamic k decay factor
     max_iter: int = 256                    # Maximum iterations per path
     lbfgs_m: int = 10                      # L-BFGS memory size
     step0: float = 2e-2                    # Initial step length
@@ -193,9 +192,7 @@ class AutoNEB(JobABC):
         # Align all images to first one
         ref = to_numpy_f64(images[0].get_positions())
         for i in range(1, len(images)):
-            Q = to_numpy_f64(images[i].get_positions())
-            Q_aligned, _, _, _ = kabsch_align(ref, Q)
-            images[i].set_positions(Q_aligned)
+            align_to(ref, images[i])
 
         # Interpolate if needed
         n_required = self.params.n_images + 2
@@ -374,7 +371,7 @@ class AutoNEB(JobABC):
 
         # Initialize L-BFGS driver if needed
         if not hasattr(node, '_driver') or node._driver is None:
-            node._driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0)
+            node._driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0, stiffness=p.k_min)
             # Restore state if available
             if node.lbfgs_S:
                 node._driver.S = node.lbfgs_S
@@ -390,7 +387,7 @@ class AutoNEB(JobABC):
 
         # Compute NEB forces
         if p.use_dynamic_k:
-            k_springs = compute_dynamic_k(energies, p.k_min, p.k_max, p.k_decay)
+            k_springs = compute_dynamic_k(energies, p.k_min, p.k_max)
         else:
             k_springs = [p.k_max] * len(images)
 
@@ -439,7 +436,7 @@ class AutoNEB(JobABC):
         node.forces = new_forces
 
         if p.use_dynamic_k:
-            k_springs = compute_dynamic_k(new_energies, p.k_min, p.k_max, p.k_decay)
+            k_springs = compute_dynamic_k(new_energies, p.k_min, p.k_max)
 
         new_Fp_list, _, _ = neb_forces(images, new_energies, k_springs=k_springs, raw_forces=new_forces)
 
@@ -845,7 +842,7 @@ class AutoNEB(JobABC):
         ], self.output)
 
         # Initialize L-BFGS driver
-        driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0)
+        driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0, stiffness=p.k_min)
 
         converged = False
         for iteration in range(1, p.final_refine_max_iter + 1):
@@ -856,7 +853,7 @@ class AutoNEB(JobABC):
 
             # Compute spring constants
             if p.use_dynamic_k:
-                k_springs = compute_dynamic_k(energies, p.k_min, p.k_max, p.k_decay)
+                k_springs = compute_dynamic_k(energies, p.k_min, p.k_max)
             else:
                 k_springs = [p.k_max] * n_images
 
@@ -914,7 +911,7 @@ class AutoNEB(JobABC):
             new_energies = list(new_energies)
 
             if p.use_dynamic_k:
-                k_springs = compute_dynamic_k(new_energies, p.k_min, p.k_max, p.k_decay)
+                k_springs = compute_dynamic_k(new_energies, p.k_min, p.k_max)
 
             new_Fp_list, _, _ = neb_forces(ref_images, new_energies, k_springs=k_springs, raw_forces=new_forces)
 
@@ -937,7 +934,7 @@ class AutoNEB(JobABC):
                     ], self.output)
                     ref_images = ref_images[new_start:]
                     n_images = len(ref_images)
-                    driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0)
+                    driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0, stiffness=p.k_min)
 
                 if new_end is not None:
                     log_info([
@@ -946,7 +943,7 @@ class AutoNEB(JobABC):
                     ], self.output)
                     ref_images = ref_images[:new_end + 1]
                     n_images = len(ref_images)
-                    driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0)
+                    driver = LBFGSDriver(m=p.lbfgs_m, curvature=70.0, maxstep=p.step0, stiffness=p.k_min)
 
         if not converged:
             log_info([
@@ -1150,7 +1147,7 @@ class AutoNEB(JobABC):
                 hei = node.hei_idx if node.hei_idx > 0 else 1
 
                 if p.use_dynamic_k:
-                    k_springs = compute_dynamic_k(energies, p.k_min, p.k_max, p.k_decay)
+                    k_springs = compute_dynamic_k(energies, p.k_min, p.k_max)
                 else:
                     k_springs = [p.k_max] * len(node.images)
 

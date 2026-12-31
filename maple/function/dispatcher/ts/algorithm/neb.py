@@ -19,11 +19,13 @@ from typing import List, Tuple, Optional
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 from maple.function.calculator._inputs import _state
 from maple.function.calculator._batch import energy_forces_images
 
 from .logger import log_info
 from ...jobABC import JobABC
+from ...optimization.algorithm._common import rotation_is_free
 
 from maple.function.utility import Molecules
 from maple.function.read.filereader.pdb_reader import write_pdb_model, write_pdb_trajectory
@@ -81,6 +83,23 @@ def kabsch_align(P: np.ndarray, Q: np.ndarray) -> Tuple[np.ndarray, float, np.nd
     diff = P - Q_aligned
     rmsd = float(np.sqrt((diff * diff).sum() / P.shape[0]))
     return Q_aligned, rmsd, R, t
+
+def align_to(ref: np.ndarray, atoms: Atoms) -> float:
+    """
+    Superimpose atoms on the positions ref and return the RMSD.
+
+    With fixed atoms, a periodic cell or an external field a rotation changes the
+    structure or its energy; it then stays in place.
+    """
+    Q = to_numpy_f64(atoms.get_positions())
+    fixed = [i for c in atoms.constraints if isinstance(c, FixAtoms) for i in c.get_indices()]
+    if not np.allclose(Q[fixed], ref[fixed], rtol=0.0, atol=1e-3):
+        raise ValueError("Fixed atoms must be at the same place in all structures of the path")
+    if fixed or not rotation_is_free(atoms):
+        return float(np.sqrt(((Q - ref) ** 2).sum() / len(atoms)))
+    Q_aligned, rmsd, _, _ = kabsch_align(ref, Q)
+    atoms.set_positions(Q_aligned)
+    return rmsd
 
 def write_xyz(filename: str, images: List[Atoms], energies: Optional[List[float]] = None, forces=None):
     """
@@ -229,10 +248,9 @@ def _idpp_targets(P0: np.ndarray, P1: np.ndarray, n_inner: int) -> List[np.ndarr
 class NEBParams:
     batch_size: Optional[int] = None
     n_images: int = 10                     # total images excluding endpoints
-    k_min: float = 0.03                    # minimum spring constant
+    k_min: float = 0.1                     # minimum spring constant, also L-BFGS stiffness
     k_max: float = 0.3                     # maximum spring constant
     use_dynamic_k: bool = True             # enable ORCA-style dynamic spring constants
-    k_decay: float = 0.5                   # decay factor for dynamic k (ORCA default: 0.5)
     max_iter: int = 500 #256
     lbfgs_m: int = 20                      # memory size for L-BFGS
     step0: float = 2e-2                    # initial step length on search direction
@@ -250,74 +268,25 @@ class NEBParams:
     cistep0: float = 5e-3                  # initial step length for CINEB
 
 
-def compute_dynamic_k(energies: List[float], k_min: float, k_max: float, k_decay: float = 0.5) -> List[float]:
+def compute_dynamic_k(energies: List[float], k_min: float, k_max: float) -> List[float]:
     """
-    Compute ORCA-style dynamic spring constants for each internal image.
-    
-    The spring constant for image i is computed as:
-    k_i = k_max - (k_max - k_min) * exp(-decay * ΔE_i / ΔE_max)
-    
-    where:
-    - ΔE_i = max(E_i - E_ref, 0) with E_ref = max(E_{i-1}, E_{i+1})
-    - ΔE_max = max energy barrier along the path
-    
-    This ensures:
-    - Images near the barrier get weaker springs (closer to k_min)
-    - Images far from the barrier get stronger springs (closer to k_max)
-    
-    Parameters
-    ----------
-    energies : List[float]
-        Energies of all images (including endpoints)
-    k_min : float
-        Minimum spring constant (for barrier region)
-    k_max : float
-        Maximum spring constant (for flat regions)
-    k_decay : float
-        Decay factor controlling transition sharpness (ORCA default: 0.5)
-    
-    Returns
-    -------
-    List[float]
-        Spring constants for each image (length = len(energies))
-        Endpoints get k_max by convention (not used in force calculation)
+    Energy-weighted spring constant of each link (image i to image i+1), as in ORCA
+    (Asgeirsson et al., J. Chem. Theory Comput. 17, 4929 (2021)):
+
+    k = k_min + (k_max - k_min) * (E_link - E_ref) / (E_top - E_ref), not below k_min
+
+    E_link is the higher image of the link, E_ref the higher end point and E_top the
+    highest image. Links near the top of the barrier are stiffer, so that images
+    gather there and the tangent of the climbing image is accurate.
     """
-    n_img = len(energies)
-    k_springs = [k_max] * n_img  # initialize with k_max
-    
-    if n_img < 3:
-        return k_springs
-    
-    # Find global energy reference (typically reactant energy)
-    E_ref_global = min(energies[0], energies[-1])
-    
-    # Compute energy barriers for each internal image
-    delta_E = []
-    for i in range(1, n_img - 1):
-        # Local reference: max of neighboring energies
-        E_ref_local = max(energies[i-1], energies[i+1])
-        # Energy rise above local reference
-        dE = max(energies[i] - E_ref_local, 0.0)
-        delta_E.append(dE)
-    
-    # Find maximum barrier
-    delta_E_max = max(delta_E) if delta_E else 1.0
-    
-    # Avoid division by zero
-    if delta_E_max < 1e-10:
-        # Essentially flat path, use k_max everywhere
-        return k_springs
-    
-    # Compute dynamic k for each internal image
-    for idx, dE in enumerate(delta_E):
-        i = idx + 1  # actual image index
-        # Normalized energy barrier
-        dE_norm = dE / delta_E_max
-        # ORCA formula: k decreases exponentially as we approach the barrier
-        k_i = k_max - (k_max - k_min) * np.exp(-k_decay * dE_norm)
-        k_springs[i] = k_i
-    
-    return k_springs
+    if k_min > k_max:
+        raise ValueError(f"k_min ({k_min}) must not be larger than k_max ({k_max})")
+    E = np.asarray(energies, dtype=np.float64)
+    E_ref, E_top = max(E[0], E[-1]), E.max()
+    if E_top <= E_ref:
+        return [k_min] * (len(E) - 1)
+    weight = (np.maximum(E[:-1], E[1:]) - E_ref) / (E_top - E_ref)
+    return (k_min + (k_max - k_min) * np.maximum(weight, 0.0)).tolist()
 
 
 def improved_tangent(Rm1, R, Rp1, Em1, E, Ep1):
@@ -335,9 +304,9 @@ def improved_tangent(Rm1, R, Rp1, Em1, E, Ep1):
     elif Ep < E and E < Em:
         t = dm
     else:
-        dE_plus  = max(Ep - E, 0.0)
-        dE_minus = max(Em - E, 0.0)
-        t = dE_plus * dp + dE_minus * dm
+        # At an extremum the link to the higher neighbour has the larger weight
+        dE_min, dE_max = sorted((abs(Ep - E), abs(Em - E)))
+        t = dE_max * dp + dE_min * dm if Ep > Em else dE_min * dp + dE_max * dm
 
     # normalize
     norm = np.linalg.norm(t)
@@ -410,8 +379,8 @@ def cineb_tangent(Rm1, R, Rp1, Em1, E, Ep1):
 
 def neb_forces(images: List[Atoms], energies: List[float], 
                k_spring: float = None, k_springs: List[float] = None,
-               use_dynamic_k: bool = False, k_min: float = 0.03, 
-               k_max: float = 0.3, k_decay: float = 0.5,
+               use_dynamic_k: bool = False, k_min: float = 0.1,
+               k_max: float = 0.3,
                raw_forces=None) -> Tuple[List[np.ndarray], float, int]:
     """
     Compute NEB projected forces for internal images:
@@ -426,10 +395,10 @@ def neb_forces(images: List[Atoms], energies: List[float],
     k_spring : float, optional
         Single spring constant (used if k_springs is None and use_dynamic_k=False)
     k_springs : List[float], optional
-        Pre-computed spring constants for each image
+        Pre-computed spring constant of each link (image i to image i+1)
     use_dynamic_k : bool
         If True and k_springs is None, compute dynamic spring constants
-    k_min, k_max, k_decay : float
+    k_min, k_max : float
         Parameters for dynamic spring constant calculation
     
     Returns
@@ -459,7 +428,7 @@ def neb_forces(images: List[Atoms], energies: List[float],
     # Determine spring constants
     if k_springs is None:
         if use_dynamic_k:
-            k_springs = compute_dynamic_k(Es, k_min, k_max, k_decay)
+            k_springs = compute_dynamic_k(Es, k_min, k_max)
         else:
             # Use single spring constant for all images
             k_springs = [k_spring if k_spring is not None else k_max] * n_img
@@ -483,10 +452,9 @@ def neb_forces(images: List[Atoms], energies: List[float],
         F_true_perp = F_true_perp.reshape(-1, 3)
 
         # spring force along tangent with dynamic k
-        k_i = k_springs[i]
         d_next = float(np.linalg.norm(Rp1 - R))
         d_prev = float(np.linalg.norm(R - Rm1))
-        F_spring_par = k_i * (d_next - d_prev) * tau_resh
+        F_spring_par = (k_springs[i] * d_next - k_springs[i - 1] * d_prev) * tau_resh
 
         # total projected
         Fp = F_true_perp + F_spring_par
@@ -517,9 +485,17 @@ def rms_force(forces_list: List[np.ndarray]) -> float:
 # =============================================================================
 
 class LBFGSDriver:
-    """Simple L-BFGS optimizer for NEB projected forces (no DIIS / no line search)."""
-    def __init__(self, m=5, curvature=70.0, maxstep=0.2):
+    """
+    Simple L-BFGS optimizer for NEB projected forces (no DIIS / no line search).
+
+    `stiffness` is added to every measured curvature (regularized BFGS: Li, Fukushima,
+    J. Comput. Appl. Math. 129, 15 (2001)). No spring acts across the path. Where the
+    energy is flat, for example along the rotation of a free fragment, a plain step is
+    a small force divided by almost nothing, and the chain coils up.
+    """
+    def __init__(self, m=5, curvature=70.0, maxstep=0.2, stiffness=0.0):
         self.m = m
+        self.stiffness = stiffness
         self.H0 = 1.0 / curvature
         self.maxstep = maxstep
         self.S, self.Y, self.rhos = [], [], []
@@ -542,6 +518,7 @@ class LBFGSDriver:
         return -z
 
     def update(self, s: np.ndarray, y: np.ndarray):
+        y = y + self.stiffness * s
         rho = 1.0 / (np.dot(y, s) + 1e-20)
         self.S.append(s.copy()); self.Y.append(y.copy()); self.rhos.append(rho)
         if len(self.S) > self.m:
@@ -716,10 +693,7 @@ class NEB(JobABC):
         rmsds = []
         # align internal images only (1..N-2)
         for i in range(1, len(images) - 1):
-            Q = to_numpy_f64(images[i].get_positions())
-            Q_aligned, rmsd, _, _ = kabsch_align(ref, Q)
-            images[i].set_positions(Q_aligned)
-            rmsds.append(rmsd)
+            rmsds.append(align_to(ref, images[i]))
         return rmsds
 
 
@@ -846,6 +820,9 @@ class NEB(JobABC):
             coords = [to_numpy_f64(at.get_positions()) for at in images]
             Es = [float(e) for e in energies]
 
+            k_springs = ([k_spring] * n_img if not self.params.use_dynamic_k else
+                         compute_dynamic_k(Es, self.params.k_min, k_spring))
+
             inner_indices = list(range(1, n_img - 1))
 
             # --- choose HEI index: fixed one if present, else dynamic ---
@@ -882,7 +859,7 @@ class NEB(JobABC):
                     F_true_perp = F_true - np.dot(F_true, tau) * tau
                     d_next = float(np.linalg.norm(Rp1 - R))
                     d_prev = float(np.linalg.norm(R - Rm1))
-                    F_spring_par = k_spring * (d_next - d_prev) * tau_resh
+                    F_spring_par = (k_springs[i] * d_next - k_springs[i - 1] * d_prev) * tau_resh
                     Fp = F_true_perp.reshape(-1, 3) + F_spring_par
 
                 forces_proj[i] = Fp
@@ -912,7 +889,8 @@ class NEB(JobABC):
 
         ext = ".pdb" if images and images[0].info.get("pdb_template") else ".xyz"
         traj_file = os.path.splitext(self.output)[0] + "_cineb_traj" + ext
-        driver = LBFGSDriver(m=self.params.lbfgs_m, curvature=70.0, maxstep=self.params.cistep0)
+        driver = LBFGSDriver(m=self.params.lbfgs_m, curvature=70.0, maxstep=self.params.cistep0,
+                             stiffness=self.params.k_min)
         # set convergence thresholds
         driver.fmax_reg = self.params.neb_f_max_th
         driver.frms_reg = self.params.neb_f_rms_th
@@ -1044,6 +1022,7 @@ class NEB(JobABC):
             ts_opt = prfo.run()
 
             E_TS, F_TS = prfo.results["energy"], prfo.results["forces"]
+            converged = converged and prfo.results["converged"]
             maxF_TS = np.max(np.linalg.norm(F_TS, axis=1))
             rmsF_TS = np.sqrt(np.mean(np.linalg.norm(F_TS, axis=1) ** 2))
 
@@ -1272,20 +1251,17 @@ class NEB(JobABC):
         
         # Align product endpoint to reactant
         R_ref = to_numpy_f64(self.atoms_R.get_positions())
-        P = to_numpy_f64(self.atoms_P.get_positions())
-        P_aligned, rmsd_product, _, _ = kabsch_align(R_ref, P)
-        self.atoms_P.set_positions(P_aligned)
+        rmsd_product = align_to(R_ref, self.atoms_P)
         self.input_images[-1] = self.atoms_P  # Update in input list
         
-        log_info([f"Product aligned to reactant. RMSD: {rmsd_product:.6f} Angstrom\n"], self.output)
+        log_info([f"Product aligned to reactant (not with fixed atoms, periodic cell or "
+                  f"external field). RMSD: {rmsd_product:.6f} Angstrom\n"], self.output)
         
         # Align all intermediate input images (if any exist)
         if n_input > 2:
             log_info([f"Aligning {n_input - 2} intermediate input image(s)...\n"], self.output)
             for i in range(1, n_input - 1):
-                Q = to_numpy_f64(self.input_images[i].get_positions())
-                Q_aligned, rmsd_i, _, _ = kabsch_align(R_ref, Q)
-                self.input_images[i].set_positions(Q_aligned)
+                rmsd_i = align_to(R_ref, self.input_images[i])
                 log_info([f"  Image {i} aligned. RMSD: {rmsd_i:.6f} Angstrom\n"], self.output)
         
         log_info(["Input alignment completed.\n"], self.output)
@@ -1406,7 +1382,8 @@ class NEB(JobABC):
         driver = LBFGSDriver(
             m=self.params.lbfgs_m,
             curvature=70.0,
-            maxstep=self.params.step0
+            maxstep=self.params.step0,
+            stiffness=self.params.k_min
         )
         
         self._k_springs_history = []
@@ -1418,8 +1395,7 @@ class NEB(JobABC):
             Es, raw_forces = energy_forces_images(images, self.params.batch_size)
             Fp_list, _, _ = neb_forces(
                 images, Es, use_dynamic_k=self.params.use_dynamic_k,
-                k_min=self.params.k_min, k_max=self.params.k_max,
-                k_decay=self.params.k_decay, raw_forces=raw_forces,
+                k_min=self.params.k_min, k_max=self.params.k_max, raw_forces=raw_forces,
             )
             grads = [(-Fp_list[i]).reshape(-1) for i in range(1, len(images) - 1)]
             return np.concatenate(grads) if grads else np.zeros_like(x_flat)
@@ -1430,7 +1406,7 @@ class NEB(JobABC):
         
         
         if self.params.use_dynamic_k:
-            k_springs = compute_dynamic_k(Es, self.params.k_min, self.params.k_max, self.params.k_decay)
+            k_springs = compute_dynamic_k(Es, self.params.k_min, self.params.k_max)
             self._k_springs_history.append(k_springs.copy())
         else:
             k_springs = [self.params.k_max] * len(images)
@@ -1449,7 +1425,7 @@ class NEB(JobABC):
             k_hei = k_springs[hei]
             log_info([
                 "\nStarting NEB iterations with ORCA-style dynamic spring constants:\n",
-                f"k_min = {self.params.k_min:.4f}, k_max = {self.params.k_max:.4f}, k_decay = {self.params.k_decay:.4f}\n",
+                f"k_min = {self.params.k_min:.4f}, k_max = {self.params.k_max:.4f}\n",
                 "Optim.  Iteration  HEI  E(HEI)-E(0)  max(|Fp|)   RMS(Fp)   k(HEI)\n",
                 f"Convergence thresholds         {self.params.neb_f_max_th: .6f}   {self.params.neb_f_rms_th: .6f}\n",
                 f"Initial {iteration:>4d} {hei:>6d} {dE_hei:>10.6f} {maxfp:>11.6f} {rmsfp:>10.6f}   {k_hei:.4f}\n"
@@ -1485,7 +1461,7 @@ class NEB(JobABC):
             # Reuse the current evaluation for logging.
 
             if self.params.use_dynamic_k:
-                k_springs = compute_dynamic_k(Es, self.params.k_min, self.params.k_max, self.params.k_decay)
+                k_springs = compute_dynamic_k(Es, self.params.k_min, self.params.k_max)
                 self._k_springs_history.append(k_springs.copy())
             else:
                 k_springs = [self.params.k_max] * len(images)

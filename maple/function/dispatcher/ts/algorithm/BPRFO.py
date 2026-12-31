@@ -9,9 +9,13 @@ import os
 import numpy as np
 import torch
 from ase import Atoms
-from .PRFO import PRFO, write_xyz, append_xyz_trajectory
+from .PRFO import (
+    PRFO, append_xyz_trajectory, energy_change, follow_mode, model_agreement, prfo_step,
+    write_xyz,
+)
 from ...optimization.algorithm._common import (
     batch_tensors, batch_results, store_batch_results, member_outputs, compute_metrics,
+    CURVATURE_TOL, curvature_is_known, remove_rigid_motion,
 )
 
 DTYPE = torch.float64
@@ -39,7 +43,7 @@ class BatchPRFO:
                  trust_min: float = 1e-3,
                  trust_max: float = 1.00,
                  eta_shrink: float = 0.75,
-                 eta_expand: float = 1.75,
+                 eta_expand: float = 0.75,
                  max_inner_attempts: int = 10,
                  max_outer_iter: int = 256,
                  device: str = "cuda",
@@ -105,9 +109,14 @@ class BatchPRFO:
         self._rebuild_topology(atoms_list)
         self._init_xyz_paths(all_atoms)
         self.tracked_mode_vec_mw = self.tracked_mode_idx = None
+        self._stationary = torch.zeros(B0, dtype=torch.bool, device=device)
         self._open_log()
         try:
             self._w("# RS-PRFO batched TS search start\n")
+            for b, atoms in enumerate(atoms_list):
+                if not curvature_is_known(atoms):
+                    self._w(f"[{b}] WARNING: a bond, angle or dihedral is fixed. The number of "
+                            "negative curvatures is not checked.\n")
             E_old, F_old, H_old = self._compute_efh(calc, atoms_list)
             store_batch_results(self.results, self._orig_index, atoms_list,
                                 E_old, F_old, 0, torch.zeros(B0, dtype=torch.bool, device=device))
@@ -119,7 +128,8 @@ class BatchPRFO:
                 outer_it += 1
                 real_mask = self._real_mask
                 last_step.zero_()
-                need_recalc = (outer_it == 1) or ((outer_it - 1) % self.recalc == 0)
+                need_recalc = ((outer_it == 1) or ((outer_it - 1) % self.recalc == 0)
+                               or bool(self._stationary.any()))
                 if need_recalc:
                     if outer_it > 1:
                         E_old, F_old, H_old = self._compute_efh(calc, atoms_list)
@@ -129,7 +139,7 @@ class BatchPRFO:
                     H_cart = self._H_work
                     g_cart = -F_old * real_mask.to(DTYPE)
                 self._g_cart_prev = g_cart.clone()
-                H_mw, g_mw = self._mass_weight_hg(H_cart, g_cart, real_mask)
+                H_mw, g_mw = self._mass_weight_hg(H_cart, g_cart, real_mask, atoms_list)
                 w, V, gp = self._eigh_and_track_modes(H_mw, g_mw)
                 self._last_ef = (E_old.clone(), F_old.clone())
                 trust_r, last_step, last_rho, step_accepted = self._inner_rs_prfo_loop(
@@ -137,14 +147,14 @@ class BatchPRFO:
                     trust_r, last_step, real_mask, E_old)
                 E_fin, F_fin = self._last_ef
                 g_new_cart = -F_fin * real_mask.to(DTYPE)
-                if not need_recalc and step_accepted.any():
+                if self.recalc > 1 and step_accepted.any():
                     update_fn = (self._bfgs_update_batched if self.hessian_update == 'bfgs'
                                  else self._bofill_update_batched)
                     self._H_work = update_fn(self._H_work, last_step, self._g_cart_prev,
                                              g_new_cart, real_mask, step_accepted)
                 done = self._check_convergence(outer_it, E_fin, F_fin, atoms_list,
-                                               trust_r, last_step, real_mask, last_rho)
-                done &= step_accepted
+                                               trust_r, last_step, real_mask, last_rho,
+                                               step_accepted)
                 store_batch_results(self.results, self._orig_index, atoms_list,
                                     E_fin, F_fin, outer_it, done)
                 survive_local = (~done).nonzero(as_tuple=False).flatten()
@@ -155,6 +165,7 @@ class BatchPRFO:
                     self.tracked_mode_idx = self.tracked_mode_idx[survive_local]
                     self.tracked_mode_vec_mw = self.tracked_mode_vec_mw[survive_local]
                     self._H_work = self._H_work[survive_local]
+                    self._stationary = self._stationary[survive_local]
                     self._rebuild_topology(atoms_list)
                 E_old, F_old = E_fin[survive_local], F_fin[survive_local]
 
@@ -202,12 +213,19 @@ class BatchPRFO:
         g_cart = -F_raw * real_mask.to(DTYPE)
         return H, g_cart
 
-    def _mass_weight_hg(self, H, g_cart, real_mask):
+    def _mass_weight_hg(self, H, g_cart, real_mask, atoms_list):
         D = self._D
         arange_n = self._arange_n
 
         g_mw = D * g_cart
         H_mw = D.unsqueeze(-1) * H * D.unsqueeze(-2)
+
+        for b, atoms in enumerate(atoms_list):
+            n = 3 * len(atoms)
+            g_b, H_b = remove_rigid_motion(g_mw[b, :n].cpu().numpy(),
+                                           H_mw[b, :n, :n].cpu().numpy(), atoms)
+            g_mw[b, :n] = torch.from_numpy(g_b)
+            H_mw[b, :n, :n] = torch.from_numpy(H_b)
 
         pad_mask = ~real_mask
         if pad_mask.any():
@@ -231,27 +249,13 @@ class BatchPRFO:
         tiny = w.abs() < self.evals_eps
         w = torch.where(tiny, torch.where(w < 0, -self.evals_eps, self.evals_eps), w)
 
-        if self.tracked_mode_vec_mw is None:
-            neg_idx = torch.argmin(w, dim=1)
-            has_neg = w.gather(1, neg_idx[:, None]).squeeze(1) < -1e-6
-            alt_idx = torch.argmax(gp.abs(), dim=1)
-            tracked_idx = torch.where(has_neg, neg_idx, alt_idx)
+        previous = self.tracked_mode_vec_mw
+        followed = [follow_mode(w_b, V_b, None if previous is None else previous[b].cpu().numpy())
+                    for b, (w_b, V_b) in enumerate(zip(w.cpu().numpy(), V.cpu().numpy()))]
+        self.tracked_mode_idx = torch.tensor([j for j, _ in followed], device=w.device)
+        self.tracked_mode_vec_mw = torch.from_numpy(np.array([v for _, v in followed])).to(w.device)
 
-            self.tracked_mode_idx = tracked_idx
-            self.tracked_mode_vec_mw = V.transpose(1, 2)[torch.arange(B, device=V.device), tracked_idx]
-
-        else:
-            overlap = torch.matmul(
-                V.transpose(-1, -2),
-                self.tracked_mode_vec_mw.unsqueeze(-1)
-            ).squeeze(-1)
-
-            idx = torch.argmax(overlap.abs(), dim=-1)
-            signs = torch.sign(overlap.gather(1, idx[:, None]).squeeze(1))
-            signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-
-            self.tracked_mode_idx = idx
-            self.tracked_mode_vec_mw = V.transpose(1, 2)[torch.arange(B, device=V.device), idx] * signs[:, None]
+        self._n_negative = (w < -CURVATURE_TOL).sum(-1)
 
         return w, V, gp
 
@@ -264,12 +268,12 @@ class BatchPRFO:
         device = self.device
         B, n = gp.shape
 
-        minus_mask = torch.nn.functional.one_hot(
-            self.tracked_mode_idx, num_classes=n).to(torch.bool)
-        plus_mask = ~minus_mask
+        eig = list(zip(w.cpu().numpy(), V.cpu().numpy(), gp.cpu().numpy()))
+        modes = self.tracked_mode_idx.cpu().tolist()
 
         accepted = torch.zeros(B, dtype=torch.bool, device=device)
         step_accepted = torch.zeros(B, dtype=torch.bool, device=device)
+        self._step_cut = torch.zeros(B, dtype=torch.bool, device=device)
         last_rho = torch.full((B,), float("nan"), dtype=DTYPE, device=device)
 
         max_attempts = self.max_inner_attempts
@@ -284,46 +288,16 @@ class BatchPRFO:
             if not pend.any():
                 break
 
-            # Build unconstrained steps
-            s_unc_minus = torch.zeros_like(gp)
-            s_unc_plus = torch.zeros_like(gp)
-
-            denom_m0 = -w.masked_select(minus_mask)
-            denom_m0 = torch.where(denom_m0.abs() < 1e-10,
-                                   torch.sign(denom_m0) * 1e-10, denom_m0)
-            s_unc_minus[minus_mask] = -(-gp[minus_mask]) / denom_m0
-
-            denom_p0 = w.masked_select(plus_mask)
-            denom_p0 = torch.where(denom_p0.abs() < 1e-10,
-                                   torch.sign(denom_p0) * 1e-10, denom_p0)
-            s_unc_plus[plus_mask] = -(gp[plus_mask]) / denom_p0
-
-            norm2_minus = (s_unc_minus ** 2).sum(-1)
-            norm2_plus  = (s_unc_plus ** 2).sum(-1)
-            total_unc   = norm2_minus + norm2_plus
-            alpha = torch.where(
-                total_unc > 0,
-                norm2_minus / total_unc,
-                torch.full_like(total_unc, 0.5)
-            ).clamp(0.05, 0.95)
-
-            R2 = trust_r ** 2
-            within_radius = total_unc <= R2
-            constrained = pend & ~within_radius
-            R2_minus = alpha * R2
-            R2_plus  = (1.0 - alpha) * R2
-
-            mu_minus, s_part_minus = self._solve_mu_batched(
-                w, gp, minus_mask, R2_minus, sigma=-1, only=constrained,
-                evals_eps=self.evals_eps, mu_margin=self.mu_margin, max_bisect_it=self.max_bisect_it)
-            mu_plus, s_part_plus = self._solve_mu_batched(
-                w, gp, plus_mask, R2_plus, sigma=+1, only=constrained,
-                evals_eps=self.evals_eps, mu_margin=self.mu_margin, max_bisect_it=self.max_bisect_it)
-
-            s_p = torch.where(within_radius[:, None], s_unc_minus + s_unc_plus,
-                              s_part_minus + s_part_plus)
-            norm_mw = torch.linalg.norm(s_p, dim=-1)
-            s_mw = (V @ s_p.unsqueeze(-1)).squeeze(-1) * real_mask
+            pending = pend.nonzero(as_tuple=False).flatten().cpu().tolist()
+            radii = trust_r.cpu().tolist()
+            s_mw_np = np.zeros((B, n))
+            for b in pending:
+                s_mw_np[b] = prfo_step(
+                    H=None, g=eig[b][2], is_ts=True, target_mode=modes[b],
+                    trust_radius=radii[b], evals_eps=self.evals_eps, mu_margin=self.mu_margin,
+                    max_bisect_it=self.max_bisect_it, pre_eig=eig[b])
+            s_mw = torch.as_tensor(s_mw_np, dtype=DTYPE, device=device) * real_mask
+            norm_mw = torch.linalg.norm(s_mw, dim=-1)
             s_cart = self._D * s_mw
 
             # === OPTIMIZATION #5: Only compute for pending ===
@@ -331,7 +305,6 @@ class BatchPRFO:
             s_try[pend] = s_cart[pend]
 
             # Evaluate only pending members at their trial geometries.
-            pending = pend.nonzero(as_tuple=False).flatten().cpu().tolist()
             step_np = s_try.detach().cpu().numpy()
             for b in pending:
                 atoms = atoms_list[b]
@@ -351,10 +324,15 @@ class BatchPRFO:
             Hs = torch.einsum("bij,bj->bi", H, s_try)
             model_change = (g_cart * s_try).sum(-1) + 0.5 * (s_try * Hs).sum(-1)
             actual_change = (E_new - E_old)
-
             rho = torch.full_like(model_change, float("nan"))
-            ok = (model_change.abs() > 1e-16) & pend
-            rho[ok] = actual_change[ok] / model_change[ok]
+            for k, b in enumerate(pending):
+                m = 3 * len(atoms_list[b])
+                actual_change[b] = energy_change(
+                    float(E_old[b]), float(E_new[b]), float(model_change[b]),
+                    g_cart[b, :m].cpu().numpy(), -F_trial[k, :m].cpu().numpy(), step_np[b, :m])
+                w_b, V_b, gp_b = eig[b]
+                rho[b] = model_agreement(w_b, gp_b, V_b.T @ s_mw_np[b], modes[b],
+                                         float(model_change[b]), float(actual_change[b]))
             last_rho = torch.where(pend, rho, last_rho)
 
             on_boundary = (norm_mw - trust_r).abs() <= (
@@ -372,6 +350,7 @@ class BatchPRFO:
                 trust_r = torch.where(grow, torch.clamp(2 * trust_r, max=self.trust_max), trust_r)
                 last_step[acc] = s_try[acc]
                 step_accepted |= acc
+                self._step_cut |= on_boundary & acc & (norm_mw > self.trust_min * (1.0 + 1e-6))
                 accepted_local = acc.nonzero(as_tuple=False).flatten()
                 store_batch_results(
                     self.results, self._orig_index[accepted_local],
@@ -404,7 +383,7 @@ class BatchPRFO:
     # ===================================================
 
     def _check_convergence(self, it, E_final, F_final, atoms_list,
-                           trust_r, last_step, real_mask, last_rho):
+                           trust_r, last_step, real_mask, last_rho, step_accepted):
 
         device = self.device
         F_final = F_final.to(dtype=DTYPE)
@@ -430,12 +409,20 @@ class BatchPRFO:
         max_dp = last_step.abs().amax(dim=-1)
         rms_dp = torch.sqrt((last_step**2).sum(-1) / L_eff)
 
-        done = (
+        # A step cut by the trust radius is no sign of convergence (see PRFO.run)
+        stationary = (
             (max_f <= f_max_th)
             & (rms_f <= f_rms_th)
             & (max_dp <= dp_max_th)
             & (rms_dp <= dp_rms_th)
+            & ~self._step_cut
+            & step_accepted
         )
+        # The curvatures count only for an exact Hessian at a stationary geometry
+        confirmed = stationary & self._stationary
+        self._stationary = stationary
+        unknown = torch.tensor([not curvature_is_known(at) for at in atoms_list], device=device)
+        done = confirmed & ((self._n_negative == 1) | unknown)
 
         self._w(self._fmt_orca_cycle_table(
             it=it,
@@ -448,98 +435,15 @@ class BatchPRFO:
             dp_max_th=dp_max_th, dp_rms_th=dp_rms_th,
             done=done
         ))
+        for b in (confirmed & ~done).nonzero(as_tuple=False).flatten().cpu().tolist():
+            self._w(f"[{int(self._orig_index[b])}] Not a transition state: "
+                    f"{int(self._n_negative[b])} negative curvatures instead of 1.\n")
 
         return done
 
     # ===================================================
-    # MU SOLVER
+    # HESSIAN UPDATES
     # ===================================================
-
-    @staticmethod
-    @torch.no_grad()
-    def _solve_mu_batched(w, gp, mask, R2, sigma, only,
-                          evals_eps=1e-10, mu_margin=1e-8, max_bisect_it=60):
-        device = w.device
-        B, n = w.shape
-
-        lam_all = (sigma * w)
-        num_all = (sigma * gp)
-
-        mu_out = torch.zeros(B, dtype=DTYPE, device=device)
-        s_part = torch.zeros((B, n), dtype=DTYPE, device=device)
-
-        for b in range(B):
-            if not only[b]:
-                continue
-
-            m_b = mask[b]
-            lam_b = lam_all[b][m_b]
-            num_b = num_all[b][m_b]
-
-            if lam_b.numel() == 0:
-                mu_out[b] = 0
-                continue
-
-            R2_b = float(R2[b].item())
-            denom0 = torch.where(lam_b.abs() < evals_eps,
-                                 torch.sign(lam_b) * evals_eps, lam_b)
-            s_unc = -num_b / denom0
-            norm2_unc = float((s_unc * s_unc).sum().item())
-
-            if norm2_unc <= R2_b:
-                mu_out[b] = 0.0
-                s_tmp = s_unc
-            else:
-                def F(mu_val):
-                    mu_t = torch.tensor(mu_val, dtype=DTYPE, device=device)
-                    denom = lam_b - mu_t
-                    denom = torch.where(
-                        denom.abs() < 1e-12,
-                        torch.sign(denom) * 1e-12,
-                        denom
-                    )
-                    return float(((num_b / denom)**2).sum().item())
-
-                wt_min = float(lam_b.min().item())
-                hi = wt_min - mu_margin
-                if not np.isfinite(F(hi)):
-                    hi = wt_min - 1e-4
-
-                lo = hi - 1
-                Fa = F(lo)
-                it_ex = 0
-                while Fa > R2_b and it_ex < 60:
-                    lo -= max(1.0, abs(lo) * 0.5)
-                    Fa = F(lo)
-                    it_ex += 1
-
-                for _ in range(max_bisect_it):
-                    mid = 0.5 * (lo + hi)
-                    Fm = F(mid)
-                    if abs(Fm - R2_b) <= 1e-12 * max(1, R2_b) or abs(hi - lo) < 1e-12:
-                        lo = hi = mid
-                        break
-                    if Fm > R2_b:
-                        hi = mid
-                    else:
-                        lo = mid
-
-                mu_star = 0.5 * (lo + hi)
-                mu_out[b] = mu_star
-                mu_t = torch.tensor(mu_star, dtype=DTYPE, device=device)
-                denom = lam_b - mu_t
-                denom = torch.where(
-                    denom.abs() < 1e-12,
-                    torch.sign(denom) * 1e-12,
-                    denom
-                )
-                s_tmp = -num_b / denom
-
-            s_full = torch.zeros(n, dtype=DTYPE, device=device)
-            s_full[m_b] = s_tmp
-            s_part[b] = s_full
-
-        return mu_out, s_part
 
     @staticmethod
     @torch.no_grad()

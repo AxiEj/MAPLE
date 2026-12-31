@@ -8,8 +8,12 @@ from ase import Atoms
 from maple.function.calculator._batch import energy_forces_single
 
 from ._common import (
+    CURVATURE_TOL,
     compute_metrics,
+    curvature_is_known,
+    fill_radius,
     is_converged,
+    remove_rigid_motion,
     to_numpy_f64,
     vec1d,
     write_xyz,
@@ -98,9 +102,11 @@ class RFO(JobABC):
 
             # Mass weighting
             D, g_mw, H_mw = self._mass_weight(H_cart, g_cart, atoms)
+            g_mw, H_mw = remove_rigid_motion(g_mw, H_mw, atoms)
 
             # Build single-shift RFO step in MW coords with trust region
-            s_mw, on_boundary, model_change = self._rfo_step_mw(H_mw, g_mw, self.trust_radius)
+            s_mw, on_boundary, model_change, at_minimum = self._rfo_step_mw(
+                H_mw, g_mw, self.trust_radius)
 
             # Convert step back to Cartesian
             s_cart = vec1d(D * s_mw, n3)
@@ -150,7 +156,7 @@ class RFO(JobABC):
 
 
                 # trajectory
-                converged = is_converged(atoms)
+                converged = is_converged(atoms) and at_minimum
                 self.results.update(energy=E_new, forces=F_new, iterations=iteration + 1,
                                     converged=converged)
                 write_xyz(
@@ -219,13 +225,14 @@ class RFO(JobABC):
         H_mw = (D[:, None] * H_cart) * D[None, :]
         return D, g_mw, H_mw
 
-    def _rfo_step_mw(self, H_mw: np.ndarray, g_mw: np.ndarray, trust_radius: float) -> Tuple[np.ndarray, bool, float]:
+    def _rfo_step_mw(self, H_mw: np.ndarray, g_mw: np.ndarray, trust_radius: float) -> Tuple[np.ndarray, bool, float, bool]:
         """
         Single-shift RFO step in mass-weighted coordinates with trust region.
         Returns:
             s_mw        : step in MW coords
             on_boundary : True if ||s_mw|| == trust_radius (within tolerance)
             model_change: quadratic model energy change (g·s + 0.5 s^T H s) in MW coords
+            at_minimum  : True if no curvature is negative, or if the signs say nothing
         """
         p = self.params
 
@@ -246,13 +253,18 @@ class RFO(JobABC):
         norm_unc2 = float(np.dot(s_unc, s_unc))
         R2 = trust_radius * trust_radius
 
-        if norm_unc2 <= R2:
+        # The Newton step -g/w leads to a minimum of the quadratic model only if every
+        # curvature is positive; otherwise it climbs the negative ones to a saddle.
+        newton_allowed = float(np.min(w)) > -CURVATURE_TOL
+        at_minimum = newton_allowed or not curvature_is_known(self.atoms)
+
+        if norm_unc2 <= R2 and newton_allowed:
             # inside trust radius: accept unconstrained step
             s = s_unc
             # model change (in MW coords)
             Hs = H_mw @ s
             model_change = float(g_mw.dot(s) + 0.5 * s.dot(Hs))
-            return s, False, model_change
+            return s, False, model_change, at_minimum
 
         # Otherwise, solve for shift μ < min(w) such that ||s(μ)||^2 = R^2
         # s_eig(μ) = - g_proj / (w - μ)
@@ -289,7 +301,7 @@ class RFO(JobABC):
 
         denom = w - mu_star
         denom = np.where(np.abs(denom) < p.evals_eps, np.sign(denom) * p.evals_eps, denom)
-        s_eig = - g_proj / denom
+        s_eig = fill_radius(- g_proj / denom, w, R2)
         s = V @ s_eig
         # Clamp numerically to the boundary (make sure ||s||≈R)
         nrm = float(np.linalg.norm(s))
@@ -299,7 +311,7 @@ class RFO(JobABC):
         # model change (quadratic approximation) in MW coords
         Hs = H_mw @ s
         model_change = float(g_mw.dot(s) + 0.5 * s.dot(Hs))
-        return s, True, model_change
+        return s, True, model_change, at_minimum
 
     def _accept_or_reject(self, rho: Optional[float], on_boundary: bool) -> bool:
         """

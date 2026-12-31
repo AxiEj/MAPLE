@@ -7,6 +7,7 @@ from typing import List, Optional
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from maple.function.read.filereader.pdb_reader import write_pdb_trajectory
 from maple.function.calculator._batch import calculate_batch, _apply_constraints
@@ -147,6 +148,92 @@ def vec1d(x, n_expected: Optional[int] = None) -> np.ndarray:
     if n_expected is not None and v.size != n_expected:
         raise ValueError(f"Expected size {n_expected}, got {v.size}")
     return v
+
+
+# Smallest curvature with a meaningful sign, Hartree/Angstrom^2/amu: 10 cm^-1, as
+# (10/2720.2)^2. Single-precision Hessians have noise of a few cm^-1 in soft modes.
+CURVATURE_TOL = 1.35e-5
+# Eigenvalue given to rigid motion: far above every vibration (H-H is about 3).
+RIGID_SHIFT = 1e3
+
+
+def curvature_is_known(atoms) -> bool:
+    """False with a fixed bond, angle or dihedral.
+
+    The curvature along such a curved constraint contains the second derivative of the
+    constraint, which the Hessian of the energy does not have; its signs say nothing.
+    """
+    return all(isinstance(c, FixAtoms) for c in atoms.constraints)
+
+
+def rotation_is_free(atoms) -> bool:
+    """The energy does not depend on the orientation: no periodic cell, no external field."""
+    return not (atoms.pbc.any() or 'external_field' in atoms.info or 'external_field' in atoms.arrays)
+
+
+def rigid_motion_basis(g_mw, H_mw, atoms) -> np.ndarray:
+    """Orthonormal mass-weighted basis (3N, k) of the motions that are not vibrations.
+
+    Free molecule: three translations and the three (linear: two) rotations.
+    Periodic cell or external field: a rotation counts only if it costs no energy, as for
+    a molecule far from its images. Then the forces turn along: H (w x r) = w x g, here
+    within 30 cm^-1 (force noise of 1e-5 Hartree/Angstrom gives 10 cm^-1).
+    Fixed atoms: their own coordinates and the rigid motions that leave them in place
+    (one fixed atom: three rotations about it, two: one about their axis).
+    Linear: moment of inertia about the axis below 0.01 amu*Angstrom^2, about one
+    hydrogen 0.1 Angstrom off the axis. Turning about the axis is then a bend.
+    """
+    n = len(atoms)
+    fixed = sorted({i for c in atoms.constraints if isinstance(c, FixAtoms) for i in c.get_indices()})
+    masses = to_numpy_f64(atoms.get_masses())
+    root = np.sqrt(np.where(masses > 0.0, masses, 1.0))[:, None]
+    x = atoms.get_positions() - atoms.get_center_of_mass()
+    motions = np.array([np.tile(axis, (n, 1)) for axis in np.eye(3)]
+                       + [np.cross(axis, x) for axis in np.eye(3)])
+    turns = np.vstack((np.zeros((3, 3)), np.eye(3)))
+    if fixed:
+        _, sv, combinations = np.linalg.svd(motions[:, fixed].reshape(6, -1).T)
+        combinations = combinations[int(np.sum(sv > 1e-6)):]
+        motions, turns = np.tensordot(combinations, motions, 1), combinations @ turns
+    motions = root * motions
+    if not rotation_is_free(atoms):
+        g = g_mw.reshape(n, 3)
+        cost = [np.delete((H_mw @ motion.ravel()).reshape(n, 3) - np.cross(turn, g), fixed, axis=0)
+                for motion, turn in zip(motions, turns)]
+        motions = motions[[np.linalg.norm(c) <= 10 * CURVATURE_TOL * np.linalg.norm(motion)
+                           for c, motion in zip(cost, motions)]]
+    U, sv, _ = np.linalg.svd(motions.reshape(len(motions), 3 * n).T, full_matrices=False)
+    fixed_coordinates = np.eye(3 * n)[:, [3 * i + k for i in fixed for k in range(3)]]
+    # sv: square roots of the total mass and of the moments of inertia
+    return np.hstack((fixed_coordinates, U[:, sv > 0.1]))
+
+
+def remove_rigid_motion(g_mw, H_mw, atoms):
+    """
+    Take translation and rotation out of a mass-weighted gradient and Hessian.
+
+    The energy does not change on rotation, but where the gradient is not zero the
+    Hessian has a curvature of either sign along it. Left in, a rotation can pass
+    for the reaction mode. Rigid motion gets the eigenvalue RIGID_SHIFT instead.
+    """
+    Q = rigid_motion_basis(g_mw, H_mw, atoms)
+    HQ = H_mw @ Q
+    H_mw = H_mw - HQ @ Q.T - Q @ HQ.T + Q @ (Q.T @ HQ + RIGID_SHIFT * np.eye(Q.shape[1])) @ Q.T
+    return g_mw - Q @ (Q.T @ g_mw), 0.5 * (H_mw + H_mw.T)
+
+
+def fill_radius(s_eig, w, radius2):
+    """
+    Complete a step that is too short for the trust radius (eigenbasis of the Hessian).
+
+    Without a gradient along the lowest mode (a symmetric structure) no shift
+    mu < min(w) reaches the radius. The rest then goes along that mode itself.
+    """
+    missing = radius2 - float(np.dot(s_eig, s_eig))
+    if missing > 1e-6 * radius2:
+        k = int(np.argmin(w))
+        s_eig[k] = np.copysign(np.sqrt(missing + s_eig[k] ** 2), s_eig[k])
+    return s_eig
 
 
 def compute_metrics(atoms, step_cart, forces) -> None:
